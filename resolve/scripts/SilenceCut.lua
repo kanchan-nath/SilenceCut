@@ -198,6 +198,16 @@ if not bridge_tool then
   return
 end
 
+local function safe_num(v, fallback)
+  if v == nil then return fallback end
+  return tonumber(v) or fallback
+end
+
+local function safe_str(v, fallback)
+  if v == nil then return fallback or "" end
+  return tostring(v)
+end
+
 local trigger_seq = 1
 local function http_request(method, path, body_table)
   trigger_seq = trigger_seq + 1
@@ -207,8 +217,8 @@ local function http_request(method, path, body_table)
   bridge_tool:SetInput("Body", body_str)
   bridge_tool:SetInput("Port", HOST_PORT)
   bridge_tool:SetInput("Trigger", trigger_seq)
-  local status = tonumber(bridge_tool:GetInput("Status")) or 0
-  local raw = tostring(bridge_tool:GetInput("Response") or "")
+  local status = safe_num(bridge_tool:GetInput("Status"), 0)
+  local raw = safe_str(bridge_tool:GetInput("Response"), "")
   return status, raw
 end
 
@@ -278,8 +288,8 @@ local function handle_get_timeline_snapshot()
   if not proj then error("No active Resolve project.") end
   if not tl then error("No active Resolve timeline.") end
 
-  local tl_fps = tonumber(tl:GetSetting("timelineFrameRate")) or 24.0
-  local tl_start_frame = tonumber(tl:GetStartFrame()) or 0
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
   local v_items = tl:GetItemListInTrack("video", 1) or {}
   local items = json.arr({})
 
@@ -290,29 +300,29 @@ local function handle_get_timeline_snapshot()
     local media_id = ""
     if mpi then
       local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
-      if ok_id and mid then media_id = tostring(mid) end
+      if ok_id and mid ~= nil then media_id = safe_str(mid, "") end
     end
-    local clip_fps = tonumber(props["FPS"]) or tl_fps
-    local file_path = tostring(props["File Path"] or "")
-    local s_frame = tonumber(it:GetStart()) or tl_start_frame
-    local e_frame = tonumber(it:GetEnd()) or tl_start_frame
+    local clip_fps = safe_num(props["FPS"], tl_fps)
+    local file_path = safe_str(props["File Path"], "")
+    local s_frame = safe_num(it:GetStart(), tl_start_frame)
+    local e_frame = safe_num(it:GetEnd(), tl_start_frame)
 
     items[#items + 1] = {
       clip_index = idx - 1,
       media_pool_item_id = media_id,
-      name = tostring(it:GetName() or ("Clip " .. idx)),
+      name = safe_str(it:GetName(), "Clip " .. idx),
       file_path = file_path,
       tl_start = (s_frame - tl_start_frame) / tl_fps,
       tl_end = (e_frame - tl_start_frame) / tl_fps,
-      src_start_frame = tonumber(it:GetSourceStartFrame()) or 0,
-      src_end_frame = tonumber(it:GetSourceEndFrame()) or 0,
+      src_start_frame = safe_num(it:GetSourceStartFrame(), 0),
+      src_end_frame = safe_num(it:GetSourceEndFrame(), 0),
       clip_fps = clip_fps,
     }
   end
 
   return {
-    project_name = tostring(proj:GetName() or ""),
-    timeline_name = tostring(tl:GetName() or ""),
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
     timeline_fps = tl_fps,
     items = items,
   }
@@ -414,7 +424,7 @@ end
 -- ---------------------------------------------------------------------------
 -- Register & single-instance non-blocking polling worker
 -- ---------------------------------------------------------------------------
-local instance_seq = (tonumber(app:GetData("SilenceCut.Seq")) or 0) + 1
+local instance_seq = safe_num(app:GetData("SilenceCut.Seq"), 0) + 1
 app:SetData("SilenceCut.Seq", instance_seq)
 local instance_id = tostring(instance_seq)
 app:SetData("SilenceCut.InstanceId", instance_id)
@@ -423,11 +433,11 @@ app:SetData("SilenceCut.Error", "")
 
 local _, reg_proj, _, reg_tl = get_context()
 local reg_payload = {
-  product = tostring(r.GetProductName and r:GetProductName() or "DaVinci Resolve"),
-  version = tostring(r.GetVersionString and r:GetVersionString() or "21.2.0"),
-  project_name = tostring(reg_proj and reg_proj:GetName() or ""),
-  timeline_name = tostring(reg_tl and reg_tl:GetName() or ""),
-  timeline_fps = reg_tl and (tonumber(reg_tl:GetSetting("timelineFrameRate")) or 24.0) or 24.0,
+  product = safe_str(r.GetProductName and r:GetProductName(), "DaVinci Resolve"),
+  version = safe_str(r.GetVersionString and r:GetVersionString(), "21.2.0"),
+  project_name = reg_proj and safe_str(reg_proj:GetName(), "") or "",
+  timeline_name = reg_tl and safe_str(reg_tl:GetName(), "") or "",
+  timeline_fps = reg_tl and safe_num(reg_tl:GetSetting("timelineFrameRate"), 24.0) or 24.0,
 }
 
 local reg_status, _ = http_request("POST", "/bridge/register", reg_payload)
