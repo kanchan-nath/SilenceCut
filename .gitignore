@@ -27,3 +27,8 @@ tmp/
 # Environment secrets
 .env
 .env.*
+
+# Native C++ OpenFX build artifacts
+resolve/ofx/**/build/
+*.o
+*.ofx

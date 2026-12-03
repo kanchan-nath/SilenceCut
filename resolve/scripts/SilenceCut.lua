@@ -1,0 +1,477 @@
+-- SilenceCut DaVinci Resolve Free 21.2.0 Internal Bridge Worker
+-- Zero UIManager (avoids Studio paywall). Talks to http://127.0.0.1:8420 via ofx.com.silencecut.davinci.bridge.
+
+local HOST_PORT = 8420
+local POLL_WAIT_SEC = 0.35
+local MAX_CONN_FAILURES = 40
+
+-- ---------------------------------------------------------------------------
+-- Minimal pure-Lua JSON codec (Resolve Free sandbox disables require/io/os)
+-- ---------------------------------------------------------------------------
+local json = {}
+local _array_mt = {}
+
+function json.arr(t)
+  return setmetatable(t or {}, _array_mt)
+end
+
+local function _escape_str(s)
+  local repl = {
+    ['"'] = '\\"',
+    ['\\'] = '\\\\',
+    ['\b'] = '\\b',
+    ['\f'] = '\\f',
+    ['\n'] = '\\n',
+    ['\r'] = '\\r',
+    ['\t'] = '\\t',
+  }
+  return '"' .. tostring(s):gsub('[%z\1-\31\\"]', function(c)
+    return repl[c] or string.format("\\u%04x", string.byte(c))
+  end) .. '"'
+end
+
+local function _is_array(t)
+  if getmetatable(t) == _array_mt then return true end
+  local max_i, count = 0, 0
+  for k, _ in pairs(t) do
+    if type(k) ~= "number" or k < 1 or k ~= math.floor(k) then
+      return false
+    end
+    if k > max_i then max_i = k end
+    count = count + 1
+  end
+  return count > 0 and max_i == count
+end
+
+function json.encode(v)
+  local tv = type(v)
+  if tv == "nil" then return "null" end
+  if tv == "boolean" then return v and "true" or "false" end
+  if tv == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return "0" end
+    return tostring(v)
+  end
+  if tv == "string" then return _escape_str(v) end
+  if tv == "table" then
+    if _is_array(v) then
+      local parts = {}
+      for i = 1, #v do parts[i] = json.encode(v[i]) end
+      return "[" .. table.concat(parts, ",") .. "]"
+    else
+      local parts = {}
+      for k, val in pairs(v) do
+        if val ~= nil then
+          parts[#parts + 1] = _escape_str(tostring(k)) .. ":" .. json.encode(val)
+        end
+      end
+      return "{" .. table.concat(parts, ",") .. "}"
+    end
+  end
+  return _escape_str(tostring(v))
+end
+
+local function _skip_ws(s, i)
+  local _, j = s:find("^[ \t\r\n]*", i)
+  return (j or (i - 1)) + 1
+end
+
+local _decode_val
+
+local function _decode_str(s, i)
+  i = i + 1
+  local out = {}
+  local len = #s
+  while i <= len do
+    local c = s:sub(i, i)
+    if c == '"' then
+      return table.concat(out), i + 1
+    elseif c == "\\" then
+      local n = s:sub(i + 1, i + 1)
+      local map = { ['"'] = '"', ['\\'] = '\\', ['/'] = '/', b = '\b', f = '\f', n = '\n', r = '\r', t = '\t' }
+      if map[n] then
+        out[#out + 1] = map[n]
+        i = i + 2
+      elseif n == "u" then
+        local hex = s:sub(i + 2, i + 5)
+        local cp = tonumber(hex, 16) or 32
+        if cp < 128 then
+          out[#out + 1] = string.char(cp)
+        else
+          out[#out + 1] = "?"
+        end
+        i = i + 6
+      else
+        out[#out + 1] = n
+        i = i + 2
+      end
+    else
+      out[#out + 1] = c
+      i = i + 1
+    end
+  end
+  error("unterminated JSON string")
+end
+
+local function _decode_arr(s, i)
+  local res = {}
+  i = _skip_ws(s, i + 1)
+  if s:sub(i, i) == "]" then return res, i + 1 end
+  while true do
+    local val
+    val, i = _decode_val(s, i)
+    res[#res + 1] = val
+    i = _skip_ws(s, i)
+    local c = s:sub(i, i)
+    if c == "]" then return res, i + 1 end
+    if c ~= "," then error("expected ',' or ']' at " .. i) end
+    i = _skip_ws(s, i + 1)
+  end
+end
+
+local function _decode_obj(s, i)
+  local res = {}
+  i = _skip_ws(s, i + 1)
+  if s:sub(i, i) == "}" then return res, i + 1 end
+  while true do
+    if s:sub(i, i) ~= '"' then error("expected object key at " .. i) end
+    local key
+    key, i = _decode_str(s, i)
+    i = _skip_ws(s, i)
+    if s:sub(i, i) ~= ":" then error("expected ':' at " .. i) end
+    i = _skip_ws(s, i + 1)
+    local val
+    val, i = _decode_val(s, i)
+    res[key] = val
+    i = _skip_ws(s, i)
+    local c = s:sub(i, i)
+    if c == "}" then return res, i + 1 end
+    if c ~= "," then error("expected ',' or '}' at " .. i) end
+    i = _skip_ws(s, i + 1)
+  end
+end
+
+_decode_val = function(s, i)
+  i = _skip_ws(s, i)
+  local c = s:sub(i, i)
+  if c == '"' then return _decode_str(s, i) end
+  if c == "{" then return _decode_obj(s, i) end
+  if c == "[" then return _decode_arr(s, i) end
+  if s:sub(i, i + 3) == "true" then return true, i + 4 end
+  if s:sub(i, i + 4) == "false" then return false, i + 5 end
+  if s:sub(i, i + 3) == "null" then return nil, i + 4 end
+  local num_s = s:match("^-?%d+%.?%d*[eE]?[+-]?%d*", i)
+  if num_s and #num_s > 0 then
+    return tonumber(num_s), i + #num_s
+  end
+  error("unexpected JSON char at " .. i .. ": " .. c)
+end
+
+function json.decode(s)
+  if type(s) ~= "string" or #s == 0 then return nil end
+  local val, _ = _decode_val(s, 1)
+  return val
+end
+
+-- ---------------------------------------------------------------------------
+-- Resolve handles & OFX HTTP bridge setup
+-- ---------------------------------------------------------------------------
+local r = resolve or (type(Resolve) == "function" and Resolve()) or nil
+local app = fusion or fu or (r and r:Fusion())
+if not r or not app then
+  print("[SilenceCut] ERROR: Resolve/Fusion handles unavailable.")
+  return
+end
+
+local hidden_comp = app:NewComp(true, false, true)
+if not hidden_comp then
+  app:SetData("SilenceCut.Error", "Failed to create hidden Fusion comp.")
+  print("[SilenceCut] ERROR: Failed to create hidden Fusion comp.")
+  return
+end
+
+local bridge_tool = hidden_comp:AddTool("ofx.com.silencecut.davinci.bridge")
+if not bridge_tool then
+  pcall(function() hidden_comp:Close() end)
+  local msg = "OFX plugin 'ofx.com.silencecut.davinci.bridge' not loaded. Launch Resolve via scripts/launch_resolve_with_silencecut.sh."
+  app:SetData("SilenceCut.Error", msg)
+  print("[SilenceCut] ERROR: " .. msg)
+  return
+end
+
+local trigger_seq = 1
+local function http_request(method, path, body_table)
+  trigger_seq = trigger_seq + 1
+  local body_str = body_table and json.encode(body_table) or ""
+  bridge_tool:SetInput("Method", method)
+  bridge_tool:SetInput("Path", path)
+  bridge_tool:SetInput("Body", body_str)
+  bridge_tool:SetInput("Port", HOST_PORT)
+  bridge_tool:SetInput("Trigger", trigger_seq)
+  local status = tonumber(bridge_tool:GetInput("Status")) or 0
+  local raw = tostring(bridge_tool:GetInput("Response") or "")
+  return status, raw
+end
+
+local function wait_sec(sec)
+  if bmd and type(bmd.wait) == "function" then
+    bmd.wait(sec)
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Resolve timeline helpers
+-- ---------------------------------------------------------------------------
+local function get_context()
+  local pm = r:GetProjectManager()
+  local proj = pm and pm:GetCurrentProject()
+  local mp = proj and proj:GetMediaPool()
+  local tl = proj and proj:GetCurrentTimeline()
+  return pm, proj, mp, tl
+end
+
+local function index_media_pool_folder(folder, by_id, by_path)
+  if not folder then return end
+  local clips = folder:GetClipList() or {}
+  for _, mpi in ipairs(clips) do
+    local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+    if ok_id and mid and #tostring(mid) > 0 then
+      by_id[tostring(mid)] = mpi
+    end
+    local ok_props, props = pcall(function() return mpi:GetClipProperty() end)
+    if ok_props and type(props) == "table" and props["File Path"] and #tostring(props["File Path"]) > 0 then
+      by_path[tostring(props["File Path"])] = mpi
+    end
+  end
+  local subs = folder:GetSubFolderList() or {}
+  for _, sub in ipairs(subs) do
+    index_media_pool_folder(sub, by_id, by_path)
+  end
+end
+
+local function collect_media_lookup(mp, tl)
+  local by_id, by_path = {}, {}
+  if mp then
+    local ok_root, root = pcall(function() return mp:GetRootFolder() end)
+    if ok_root and root then
+      index_media_pool_folder(root, by_id, by_path)
+    end
+  end
+  if tl then
+    local v_items = tl:GetItemListInTrack("video", 1) or {}
+    for _, it in ipairs(v_items) do
+      local mpi = it:GetMediaPoolItem()
+      if mpi then
+        local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+        if ok_id and mid and #tostring(mid) > 0 then by_id[tostring(mid)] = mpi end
+        local ok_props, props = pcall(function() return mpi:GetClipProperty() end)
+        if ok_props and type(props) == "table" and props["File Path"] and #tostring(props["File Path"]) > 0 then
+          by_path[tostring(props["File Path"])] = mpi
+        end
+      end
+    end
+  end
+  return by_id, by_path
+end
+
+local function handle_get_timeline_snapshot()
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local tl_fps = tonumber(tl:GetSetting("timelineFrameRate")) or 24.0
+  local tl_start_frame = tonumber(tl:GetStartFrame()) or 0
+  local v_items = tl:GetItemListInTrack("video", 1) or {}
+  local items = json.arr({})
+
+  for idx, it in ipairs(v_items) do
+    local mpi = it:GetMediaPoolItem()
+    local props = mpi and mpi:GetClipProperty() or {}
+    if type(props) ~= "table" then props = {} end
+    local media_id = ""
+    if mpi then
+      local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+      if ok_id and mid then media_id = tostring(mid) end
+    end
+    local clip_fps = tonumber(props["FPS"]) or tl_fps
+    local file_path = tostring(props["File Path"] or "")
+    local s_frame = tonumber(it:GetStart()) or tl_start_frame
+    local e_frame = tonumber(it:GetEnd()) or tl_start_frame
+
+    items[#items + 1] = {
+      clip_index = idx - 1,
+      media_pool_item_id = media_id,
+      name = tostring(it:GetName() or ("Clip " .. idx)),
+      file_path = file_path,
+      tl_start = (s_frame - tl_start_frame) / tl_fps,
+      tl_end = (e_frame - tl_start_frame) / tl_fps,
+      src_start_frame = tonumber(it:GetSourceStartFrame()) or 0,
+      src_end_frame = tonumber(it:GetSourceEndFrame()) or 0,
+      clip_fps = clip_fps,
+    }
+  end
+
+  return {
+    project_name = tostring(proj:GetName() or ""),
+    timeline_name = tostring(tl:GetName() or ""),
+    timeline_fps = tl_fps,
+    items = items,
+  }
+end
+
+local function handle_create_cut_timeline(payload)
+  local _, proj, mp, cur_tl = get_context()
+  if not proj or not mp then error("Active project or MediaPool unavailable.") end
+
+  local segments = payload.kept_segments or {}
+  if #segments == 0 then error("kept_segments is empty.") end
+
+  local by_id, by_path = collect_media_lookup(mp, cur_tl)
+  local base_name = payload.new_timeline_name
+  if not base_name or #tostring(base_name) == 0 then
+    local src_name = cur_tl and tostring(cur_tl:GetName() or "Timeline") or "Timeline"
+    base_name = src_name .. "_SilenceCut"
+  end
+
+  local target_name = tostring(base_name)
+  local new_tl = mp:CreateEmptyTimeline(target_name)
+  local suffix = 1
+  while not new_tl and suffix <= 50 do
+    target_name = tostring(base_name) .. "_" .. suffix
+    new_tl = mp:CreateEmptyTimeline(target_name)
+    suffix = suffix + 1
+  end
+  if not new_tl then error("Failed to create new timeline: " .. tostring(base_name)) end
+
+  if payload.timeline_fps then
+    pcall(function() new_tl:SetSetting("timelineFrameRate", tostring(payload.timeline_fps)) end)
+  end
+
+  local subclips = {}
+  local missing = 0
+  for _, seg in ipairs(segments) do
+    local mpi = nil
+    if seg.media_pool_item_id and #tostring(seg.media_pool_item_id) > 0 then
+      mpi = by_id[tostring(seg.media_pool_item_id)]
+    end
+    if not mpi and seg.file_path and #tostring(seg.file_path) > 0 then
+      mpi = by_path[tostring(seg.file_path)]
+    end
+    if not mpi and seg.file_path and #tostring(seg.file_path) > 0 then
+      local imported = mp:ImportMedia({ tostring(seg.file_path) }) or {}
+      if imported[1] then
+        mpi = imported[1]
+        by_path[tostring(seg.file_path)] = mpi
+      end
+    end
+    if mpi then
+      subclips[#subclips + 1] = {
+        mediaPoolItem = mpi,
+        startFrame = math.floor(tonumber(seg.start_frame) or 0),
+        endFrame = math.floor(tonumber(seg.end_frame) or 0),
+      }
+    else
+      missing = missing + 1
+    end
+  end
+
+  if #subclips == 0 then error("No kept segments matched any MediaPoolItem.") end
+
+  -- Append in chunks so long timelines stay responsive inside Resolve UI.
+  local appended_count = 0
+  local chunk_size = 50
+  for i = 1, #subclips, chunk_size do
+    local batch = {}
+    for j = i, math.min(#subclips, i + chunk_size - 1) do
+      batch[#batch + 1] = subclips[j]
+    end
+    local ok_app, res = pcall(function() return mp:AppendToTimeline(batch) end)
+    if ok_app and type(res) == "table" then
+      appended_count = appended_count + #res
+    end
+    wait_sec(0.01)
+  end
+
+  return {
+    timeline_name = target_name,
+    requested_segments = #subclips,
+    appended_clips = appended_count,
+    missing_media_items = missing,
+  }
+end
+
+local function dispatch_command(cmd)
+  local action = cmd.action
+  local payload = cmd.payload or {}
+  if action == "get_timeline_snapshot" then
+    return handle_get_timeline_snapshot()
+  elseif action == "create_cut_timeline" then
+    return handle_create_cut_timeline(payload)
+  else
+    error("Unsupported bridge action: " .. tostring(action))
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Register & single-instance non-blocking polling worker
+-- ---------------------------------------------------------------------------
+local instance_seq = (tonumber(app:GetData("SilenceCut.Seq")) or 0) + 1
+app:SetData("SilenceCut.Seq", instance_seq)
+local instance_id = tostring(instance_seq)
+app:SetData("SilenceCut.InstanceId", instance_id)
+app:SetData("SilenceCut.Stop", false)
+app:SetData("SilenceCut.Error", "")
+
+local _, reg_proj, _, reg_tl = get_context()
+local reg_payload = {
+  product = tostring(r.GetProductName and r:GetProductName() or "DaVinci Resolve"),
+  version = tostring(r.GetVersionString and r:GetVersionString() or "21.2.0"),
+  project_name = tostring(reg_proj and reg_proj:GetName() or ""),
+  timeline_name = tostring(reg_tl and reg_tl:GetName() or ""),
+  timeline_fps = reg_tl and (tonumber(reg_tl:GetSetting("timelineFrameRate")) or 24.0) or 24.0,
+}
+
+local reg_status, _ = http_request("POST", "/bridge/register", reg_payload)
+if reg_status == 200 then
+  print("[SilenceCut] Connected to http://127.0.0.1:" .. HOST_PORT .. " (" .. reg_payload.version .. ")")
+else
+  print("[SilenceCut] Waiting for backend at http://127.0.0.1:" .. HOST_PORT .. " (status=" .. tostring(reg_status) .. ")")
+end
+
+local failures = 0
+while true do
+  if app:GetData("SilenceCut.InstanceId") ~= instance_id then break end
+  if app:GetData("SilenceCut.Stop") == true then break end
+
+  local status, body = http_request("GET", "/bridge/next-command?timeout=0", nil)
+  if status == 200 then
+    failures = 0
+    local ok_dec, cmd = pcall(json.decode, body)
+    if ok_dec and type(cmd) == "table" and cmd.action and cmd.action ~= "noop" and cmd.command_id then
+      local ok_run, result_or_err = pcall(dispatch_command, cmd)
+      if ok_run then
+        http_request("POST", "/bridge/result", {
+          command_id = cmd.command_id,
+          ok = true,
+          data = result_or_err,
+        })
+      else
+        http_request("POST", "/bridge/result", {
+          command_id = cmd.command_id,
+          ok = false,
+          error = tostring(result_or_err),
+        })
+      end
+    end
+  else
+    failures = failures + 1
+    if failures >= MAX_CONN_FAILURES then
+      print("[SilenceCut] Backend offline; stopping bridge worker.")
+      break
+    end
+  end
+
+  wait_sec(POLL_WAIT_SEC)
+end
+
+pcall(function() hidden_comp:Close() end)
+print("[SilenceCut] Bridge worker exited cleanly.")

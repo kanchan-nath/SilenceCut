@@ -24,12 +24,11 @@
 
 ---
 
-## 2. Bridge Architecture Implication
+## 2. OpenFX + Hidden Comp Bridge Architecture (Verified)
 
-Because Lua inside Resolve Free `21.2.0` has `io == nil`, `os.execute == nil`, and `require == nil`:
-- SilenceCut uses the **same clean OpenFX + Hidden Comp bridge architecture** verified in Resolve's `Developer/OpenFX/` SDK (`OpenFX-1.4` + `Support` + `clang++ 21.0.0` `arm64`):
-  1. `SilenceCutBridge.ofx.bundle` (tiny open-source C++ OpenFX Generator plugin using POSIX sockets to `127.0.0.1:8420`).
-  2. `SilenceCut.lua` inside `Fusion/Scripts/Utility/` spawns a hidden Fusion comp (`app:NewComp(true, false, true)`), adds the `SilenceCutBridge` OFX tool, and exchanges JSON commands/responses via Fusion tool inputs (`SetInput` / `GetInput`).
+- `app:NewComp(true, false, true)` succeeds silently in Resolve Free `21.2.0`.
+- `comp:AddTool("ofx.com.autocut.davinci.bridge")` returned **`true`** (Fusion registers OpenFX plugins under lowercase `ofx.<kPluginIdentifier>`!).
+- Resolve's `Developer/OpenFX/` SDK (`OpenFX-1.4` + `Support` + `clang++ 21.0.0` `arm64`) is present on disk, enabling a pure C++ `SilenceCutBridge.ofx.bundle` using POSIX sockets to talk to `127.0.0.1:8420` from inside Resolve Free.
 
 ---
 
@@ -37,18 +36,26 @@ Because Lua inside Resolve Free `21.2.0` has `io == nil`, `os.execute == nil`, a
 
 Tested on `Timeline 1` (`timelineFrameRate = 24`) with clip `VID_20261107_145343.mp4` (`mpi_fps = 29.97`, `frames = 311`):
 - `v0:GetStart() = 86400`, `GetEnd() = 86500` (in **timeline FPS `24`**; `86400` = `01:00:00:00`).
-- `v0:GetSourceStartFrame() = 111`, `GetSourceEndFrame() = 235` (in **clip native FPS `29.97`**!).
+- `v0:GetSourceStartFrame() = 111`, `GetSourceEndFrame() = 235` (in **clip native FPS `29.97`**).
 - Calling `mp:AppendToTimeline({ { mediaPoolItem = mpi, startFrame = 111, endFrame = 133 }, { mediaPoolItem = mpi, startFrame = 159, endFrame = 181 } })` produced:
   - `V1[86400..86418 src=111..133]` and `A1[86400..86418 src=111..133]`
   - `V2[86418..86436 src=159..181]` and `A2[86418..86436 src=159..181]`
   - **Both linked video and audio were cut and stacked back-to-back with zero gaps.**
-- **CRITICAL FPS RULE:** `startFrame` / `endFrame` passed to `AppendToTimeline` are in **each clip's native `FPS` (`mpi:GetClipProperty()["FPS"]`)**, NOT the timeline's FPS! Converting `[t_start, t_end]` audio seconds to Resolve subclip frames MUST multiply by `clip_fps` (`29.97` here), not `timeline_fps` (`24`).
-- Multi-clip timelines (`orig_v1_count = 4`, `orig_a1_count = 12`) must iterate **every** timeline item across `V1..Vn` and `A1..An`, not only `v_items[1]`.
+- **CRITICAL FPS RULE:** `startFrame` / `endFrame` passed to `AppendToTimeline` are in **each clip's native `FPS` (`mpi:GetClipProperty()["FPS"]`)**, NOT the timeline's FPS.
+- Multi-clip timelines (`orig_v1_count = 4`, `orig_a1_count = 12`) must iterate **every** timeline item across `V1..Vn` and `A1..An`.
+- Note: `mpi:GetClipProperty("File Path")` can return no value if queried with 0-arg vs key on some items; prefer `local props = mpi:GetClipProperty(); local path = props and props["File Path"]`.
 
 ---
 
-## 4. OGraf Pop-Up Captions Findings (Pending Part 3B Verification)
+## 4. OGraf Pop-Up Captions Insertion & Parameter Mapping (Verified)
 
-- `GetRegList(CT_Tool)` confirmed **`OGrafLoader`** is registered inside Resolve `21.2.0` Free.
-- First test with `SilenceCutSmokePopUp` nested in `Titles/OGraf/SilenceCutSmokePopUp/` returned `nil` for `InsertTitleIntoTimeline("SilenceCut Smoke PopUp")` and `InsertFusionTitleIntoTimeline("SilenceCut Smoke PopUp")`.
-- `06-Packaging-and-Installation.md` places files directly under `Titles/OGraf/` (or `.ograf` ZIP) — Part 3B tests flat placement, `MediaPool.ImportMedia(".ograf")`, and `Text+` + `OGrafLoader` insertion.
+- `InsertTitleIntoTimeline` / `InsertFusionTitleIntoTimeline` returned `nil` for custom OGraf template names.
+- **`MediaPool.ImportMedia({ "/path/to/SilenceCutPopUp.ograf" })` + `MediaPool.AppendToTimeline({ { mediaPoolItem = mpi, trackIndex = 2, recordFrame = ... } })` SUCCEEDED (`imported=1`, `appended=1`)!**
+- The resulting timeline item exposes a Fusion comp (`GetFusionCompCount() == 1`) containing `Template:OGrafLoader` and `MediaOut1:MediaOut`.
+- `OGrafLoader` exposes positional dynamic inputs (`0..19`):
+  - `DynParamText0..19` (`Text`)
+  - `DynParamNum0..19` (`Number`)
+  - `DynParamCheck0..19` (`Number`/Checkbox)
+  - `DynParamCombo0..19` (`Number`/Combo)
+  - `DynParamColor0_R`, `_G`, `_B`, `_A` .. `19` (`Number`)
+  - Plus `TemplatePath`, `GlobalIn`, `GlobalOut`, `TrimIn`, `TrimOut`, `ScheduledActions`.
