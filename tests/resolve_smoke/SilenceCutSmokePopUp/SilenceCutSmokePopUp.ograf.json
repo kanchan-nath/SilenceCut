@@ -1,0 +1,88 @@
+{
+  "$schema": "https://ograf.ebu.io/v1/specification/json-schemas/graphics/schema.json",
+  "id": "silencecut-smoke-popup-v1",
+  "version": "0.1.0",
+  "name": "SilenceCut Smoke PopUp",
+  "description": "Minimal deterministic OGraf pop-up caption smoke test for DaVinci Resolve 21.2.",
+  "author": {
+    "name": "SilenceCut"
+  },
+  "main": "SilenceCutSmokePopUp.js",
+  "supportsRealTime": false,
+  "supportsNonRealTime": true,
+  "stepCount": 1,
+  "actionDurations": [
+    {
+      "type": "playAction",
+      "duration": 150
+    },
+    {
+      "type": "updateAction",
+      "duration": 0
+    },
+    {
+      "type": "stopAction",
+      "duration": 100
+    }
+  ],
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "captionPayload": {
+        "type": "string",
+        "title": "Caption Payload JSON",
+        "default": "{\"words\":[{\"text\":\"Hello\",\"startMs\":0,\"endMs\":500},{\"text\":\"World\",\"startMs\":500,\"endMs\":1200},{\"text\":\"PopUp\",\"startMs\":1200,\"endMs\":2000}]}"
+      },
+      "fontSize": {
+        "type": "integer",
+        "title": "Font Size",
+        "minimum": 24,
+        "maximum": 160,
+        "default": 72
+      },
+      "baseColor": {
+        "type": "string",
+        "title": "Base Text Color",
+        "gddType": "color-rrggbb",
+        "pattern": "^#[0-9a-f]{6}$",
+        "default": "#ffffff"
+      },
+      "highlightColor": {
+        "type": "string",
+        "title": "Highlight Color",
+        "gddType": "color-rrggbb",
+        "pattern": "^#[0-9a-f]{6}$",
+        "default": "#ffe600"
+      },
+      "yPercent": {
+        "type": "integer",
+        "title": "Vertical Position (%)",
+        "minimum": 10,
+        "maximum": 90,
+        "default": 76
+      }
+    },
+    "required": [
+      "captionPayload"
+    ]
+  },
+  "renderRequirements": [
+    {
+      "resolution": {
+        "width": {
+          "ideal": 1920
+        },
+        "height": {
+          "ideal": 1080
+        }
+      },
+      "frameRate": {
+        "ideal": 30
+      }
+    }
+  ],
+  "v_bmd": {
+    "duration": 2
+  }
+}
