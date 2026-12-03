@@ -1,4 +1,4 @@
-"""Core HTTP API routes for health checks, timeline snapshots, silence analysis, and apply."""
+"""Core HTTP API routes for health, timeline, silence removal, and OGraf captions."""
 
 from __future__ import annotations
 
@@ -17,7 +17,19 @@ from app.bridge.manager import (
     BridgeUnavailableError,
     bridge_manager,
 )
-from app.config import MIN_AVAILABLE_RAM_MB, SAMPLE_RATE_HZ, TEMP_ROOT
+from app.config import (
+    MIN_AVAILABLE_RAM_MB,
+    OGRAF_SOURCE_DIR,
+    RESOLVE_OGRAF_DIR,
+    SAMPLE_RATE_HZ,
+    SUPPORTED_WHISPER_MODELS,
+    TEMP_ROOT,
+)
+from app.core.chunker import (
+    build_ograf_caption_payload,
+    chunk_words_into_cues,
+    hex_to_rgb_floats,
+)
 from app.core.ffmpeg_io import (
     cleanup_job_dir,
     compute_waveform_peaks,
@@ -28,12 +40,23 @@ from app.core.silence import (
     detect_speech_intervals,
     map_clip_intervals_to_kept_segments,
 )
+from app.core.transcribe import (
+    InsufficientMemoryError,
+    WhisperUnavailableError,
+    transcribe_wav_local,
+)
 from app.models.schemas import (
+    CaptionApplyRequest,
+    CaptionRechunkRequest,
+    CaptionRechunkResponse,
+    CaptionTranscribeRequest,
+    CaptionTranscribeResponse,
     KeptSegment,
     SilenceAnalyzeRequest,
     SilenceAnalyzeResponse,
     SilenceApplyRequest,
     TimelineSnapshot,
+    WordTiming,
 )
 
 router = APIRouter(prefix="/api", tags=["silencecut"])
@@ -99,16 +122,28 @@ def _downsample_peak_list(peaks: list[float], target_bins: int = 400) -> list[fl
     return compute_waveform_peaks(arr, num_bins=target_bins)
 
 
+def _resolve_ograf_template_path(explicit_path: str | None) -> str:
+    """Resolve the best available SilenceCutPopUp OGraf manifest path for Resolve ImportMedia."""
+    if explicit_path:
+        return explicit_path
+    installed = RESOLVE_OGRAF_DIR / "SilenceCutPopUp" / "SilenceCutPopUp.ograf.json"
+    if installed.is_file():
+        return str(installed)
+    repo_manifest = OGRAF_SOURCE_DIR / "SilenceCutPopUp.ograf.json"
+    return str(repo_manifest)
+
+
 @router.get("/health")
 async def api_health() -> dict[str, Any]:
-    """Return backend liveness, M2 memory/disk headroom, and Resolve bridge status."""
+    """Return backend liveness, M2 memory/disk headroom, Whisper models, and Resolve bridge status."""
     return {
         "status": "ok",
         "service": "SilenceCut",
-        "version": "2.0.0-alpha",
+        "version": "2.0.0",
         "busy": _heavy_job_lock.locked(),
         "system": get_system_health(),
         "bridge": bridge_manager.status(),
+        "whisper_models": SUPPORTED_WHISPER_MODELS,
     }
 
 
@@ -128,7 +163,7 @@ async def get_timeline_snapshot() -> TimelineSnapshot:
 async def analyze_silence(req: SilenceAnalyzeRequest) -> SilenceAnalyzeResponse:
     """Extract audio to /tmp, detect speech across timeline clips or a standalone file, and clean /tmp."""
     if _heavy_job_lock.locked():
-        raise HTTPException(status_code=409, detail="Another analysis job is currently running.")
+        raise HTTPException(status_code=409, detail="Another heavy job is currently running.")
 
     async with _heavy_job_lock:
         _ensure_memory_headroom()
@@ -284,6 +319,217 @@ async def apply_silence_cuts(req: SilenceApplyRequest) -> dict[str, Any]:
             "create_cut_timeline",
             payload=req.model_dump(),
             timeout_sec=120.0,
+        )
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {"status": "ok", **result}
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Local mlx-whisper Transcription & OGraf Pop-Up Captions
+# ---------------------------------------------------------------------------
+
+
+@router.post("/captions/transcribe", response_model=CaptionTranscribeResponse)
+async def transcribe_captions(req: CaptionTranscribeRequest) -> CaptionTranscribeResponse:
+    """Transcribe active Resolve timeline clips or a local file with mlx-whisper and chunk into cues."""
+    if _heavy_job_lock.locked():
+        raise HTTPException(status_code=409, detail="Another heavy job is currently running.")
+
+    async with _heavy_job_lock:
+        job_id = uuid.uuid4().hex[:12]
+        job_dir = TEMP_ROOT / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if req.source_mode == "resolve_timeline":
+                return await _transcribe_resolve_timeline(job_id, job_dir, req)
+            return await _transcribe_single_file(job_id, job_dir, req)
+        except InsufficientMemoryError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except WhisperUnavailableError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+        finally:
+            cleanup_job_dir(job_dir)
+
+
+async def _transcribe_resolve_timeline(
+    job_id: str,
+    job_dir: Path,
+    req: CaptionTranscribeRequest,
+) -> CaptionTranscribeResponse:
+    """Transcribe each clip on Track V1 in timeline order using its timeline offset."""
+    try:
+        raw_snap = await bridge_manager.execute_command("get_timeline_snapshot", timeout_sec=30.0)
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    snapshot = TimelineSnapshot.model_validate(raw_snap)
+    if not snapshot.items:
+        raise HTTPException(status_code=400, detail="Active Resolve timeline has no video clips on V1.")
+
+    all_words: list[WordTiming] = []
+    resolved_key = req.model_key
+    model_repo = SUPPORTED_WHISPER_MODELS[req.model_key]
+    detected_lang = req.language or "en"
+    warning: str | None = None
+    total_duration_sec = 0.0
+
+    for clip in snapshot.items:
+        if not clip.file_path:
+            continue
+        clip_fps = clip.clip_fps if clip.clip_fps > 0 else (snapshot.timeline_fps or 24.0)
+        src_start_sec = max(0.0, clip.src_start_frame / clip_fps)
+        used_frames = max(0, clip.src_end_frame - clip.src_start_frame)
+        if used_frames <= 0:
+            continue
+        clip_duration_sec = used_frames / clip_fps
+        offset_ms = max(0, int(round(clip.tl_start * 1000)))
+        wav_path = job_dir / f"asr_clip_{clip.clip_index}.wav"
+
+        try:
+            await asyncio.to_thread(
+                extract_audio_16k_mono,
+                clip.file_path,
+                wav_path,
+                src_start_sec,
+                clip_duration_sec,
+            )
+            clip_words, resolved_key, model_repo, detected_lang, clip_warn = await asyncio.to_thread(
+                transcribe_wav_local,
+                wav_path,
+                req.model_key,
+                req.language,
+                offset_ms,
+            )
+            if clip_warn and not warning:
+                warning = clip_warn
+            all_words.extend(clip_words)
+            total_duration_sec = max(total_duration_sec, clip.tl_end)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            if isinstance(exc, (InsufficientMemoryError, WhisperUnavailableError)):
+                raise
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+    cues = chunk_words_into_cues(all_words, req.chunking)
+    return CaptionTranscribeResponse(
+        job_id=job_id,
+        timeline_name=snapshot.timeline_name or "Resolve Timeline",
+        model_key=resolved_key,
+        model_repo=model_repo,
+        language=detected_lang,
+        duration_sec=round(total_duration_sec, 3),
+        fps=snapshot.timeline_fps or req.fps,
+        words=all_words,
+        cues=cues,
+        warning=warning,
+    )
+
+
+async def _transcribe_single_file(
+    job_id: str,
+    job_dir: Path,
+    req: CaptionTranscribeRequest,
+) -> CaptionTranscribeResponse:
+    """Transcribe a standalone local media file."""
+    if not req.file_path:
+        raise HTTPException(status_code=400, detail="file_path is required when source_mode='file'.")
+
+    src_path = Path(req.file_path)
+    wav_path = job_dir / "asr_source.wav"
+    try:
+        await asyncio.to_thread(extract_audio_16k_mono, src_path, wav_path, None, None)
+        samples, sr = await asyncio.to_thread(read_wav_float32, wav_path)
+        duration_sec = samples.size / float(sr or SAMPLE_RATE_HZ)
+        words, resolved_key, model_repo, detected_lang, warning = await asyncio.to_thread(
+            transcribe_wav_local,
+            wav_path,
+            req.model_key,
+            req.language,
+            0,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        if isinstance(exc, (InsufficientMemoryError, WhisperUnavailableError)):
+            raise
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    cues = chunk_words_into_cues(words, req.chunking)
+    return CaptionTranscribeResponse(
+        job_id=job_id,
+        timeline_name=src_path.stem,
+        model_key=resolved_key,
+        model_repo=model_repo,
+        language=detected_lang,
+        duration_sec=round(duration_sec, 3),
+        fps=req.fps if req.fps > 0 else 24.0,
+        words=words,
+        cues=cues,
+        warning=warning,
+    )
+
+
+@router.post("/captions/rechunk", response_model=CaptionRechunkResponse)
+async def rechunk_captions(req: CaptionRechunkRequest) -> CaptionRechunkResponse:
+    """Instantly re-group edited word timings into pop-up cues without re-running Whisper."""
+    return CaptionRechunkResponse(cues=chunk_words_into_cues(req.words, req.chunking))
+
+
+@router.post("/captions/apply")
+async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
+    """Place deterministic SilenceCutPopUp OGraf title clips onto Track V2 in DaVinci Resolve."""
+    if not req.cues:
+        raise HTTPException(status_code=400, detail="cues cannot be empty.")
+
+    ograf_path = _resolve_ograf_template_path(req.ograf_path)
+    base_rgb = hex_to_rgb_floats(req.style.base_color)
+    hi_rgb = hex_to_rgb_floats(req.style.highlight_color)
+    stroke_rgb = hex_to_rgb_floats(req.style.stroke_color)
+    box_rgb = hex_to_rgb_floats(req.style.box_color)
+
+    cue_items = [
+        {
+            "index": cue.index,
+            "start_ms": cue.start_ms,
+            "end_ms": max(cue.end_ms, cue.start_ms + 120),
+            "caption_payload": build_ograf_caption_payload(cue, req.style),
+        }
+        for cue in req.cues
+    ]
+
+    bridge_payload = {
+        "ograf_path": ograf_path,
+        "track_index": req.track_index,
+        "timeline_fps": req.timeline_fps,
+        "style": {
+            "font_size": req.style.font_size,
+            "base_rgb": list(base_rgb),
+            "highlight_rgb": list(hi_rgb),
+            "stroke_rgb": list(stroke_rgb),
+            "stroke_width": req.style.stroke_width,
+            "box_enabled": 1 if req.style.box_enabled else 0,
+            "box_rgb": list(box_rgb),
+            "y_percent": req.style.y_percent,
+            "pop_intensity": req.style.pop_intensity,
+            "uppercase": 1 if req.style.uppercase else 0,
+        },
+        "cues": cue_items,
+    }
+
+    try:
+        result = await bridge_manager.execute_command(
+            "insert_captions",
+            payload=bridge_payload,
+            timeout_sec=180.0,
         )
     except BridgeUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
