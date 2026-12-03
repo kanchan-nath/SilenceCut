@@ -411,6 +411,115 @@ local function handle_create_cut_timeline(payload)
   }
 end
 
+local function _set_ograf_color(tool, idx, rgb)
+  if type(rgb) ~= "table" then return end
+  pcall(function() tool:SetInput("DynParamColor" .. idx .. "_R", tonumber(rgb[1]) or 1.0) end)
+  pcall(function() tool:SetInput("DynParamColor" .. idx .. "_G", tonumber(rgb[2]) or 1.0) end)
+  pcall(function() tool:SetInput("DynParamColor" .. idx .. "_B", tonumber(rgb[3]) or 1.0) end)
+  pcall(function() tool:SetInput("DynParamColor" .. idx .. "_A", 1.0) end)
+end
+
+local function _find_ograf_tool(comp)
+  if not comp then return nil end
+  local ok_list, tools = pcall(function() return comp:GetToolList(false, "OGrafLoader") end)
+  if ok_list and type(tools) == "table" and tools[1] then
+    return tools[1]
+  end
+  local ok_all, all_tools = pcall(function() return comp:GetToolList(false) end)
+  if ok_all and type(all_tools) == "table" then
+    for _, t in ipairs(all_tools) do
+      local ok_id, tid = pcall(function() return t:GetAttrs().TOOLS_RegID end)
+      if ok_id and tid == "OGrafLoader" then
+        return t
+      end
+    end
+  end
+  return nil
+end
+
+local function handle_insert_captions(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local cues = payload.cues or {}
+  if #cues == 0 then error("cues is empty.") end
+
+  local ograf_path = safe_str(payload.ograf_path, "")
+  if #ograf_path == 0 then error("ograf_path is required.") end
+
+  local _, by_path = collect_media_lookup(mp, tl)
+  local ograf_mpi = by_path[ograf_path]
+  if not ograf_mpi then
+    local imported = mp:ImportMedia({ ograf_path }) or {}
+    ograf_mpi = imported[1]
+  end
+  if not ograf_mpi then
+    error("Failed to import OGraf template into MediaPool: " .. ograf_path)
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timeline_fps, 24.0))
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local track_index = math.max(1, math.floor(safe_num(payload.track_index, 2)))
+  local style = payload.style or {}
+
+  local cur_v_tracks = safe_num(tl:GetTrackCount("video"), 1)
+  while cur_v_tracks < track_index do
+    pcall(function() tl:AddTrack("video") end)
+    cur_v_tracks = cur_v_tracks + 1
+  end
+
+  local placed = 0
+  local styled = 0
+
+  for _, cue in ipairs(cues) do
+    local start_ms = math.max(0, safe_num(cue.start_ms, 0))
+    local end_ms = math.max(start_ms + 120, safe_num(cue.end_ms, start_ms + 500))
+    local record_frame = tl_start_frame + math.floor((start_ms / 1000.0) * tl_fps)
+    local dur_frames = math.max(2, math.ceil(((end_ms - start_ms) / 1000.0) * tl_fps))
+
+    local clip_info = {
+      mediaPoolItem = ograf_mpi,
+      mediaType = 1,
+      trackIndex = track_index,
+      recordFrame = record_frame,
+      startFrame = 0,
+      endFrame = dur_frames,
+    }
+    local ok_app, items = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
+    if ok_app and type(items) == "table" and items[1] then
+      placed = placed + 1
+      local tl_item = items[1]
+      local ok_comp, comp = pcall(function() return tl_item:GetFusionCompByIndex(1) end)
+      local ograf_tool = ok_comp and _find_ograf_tool(comp) or nil
+      if ograf_tool then
+        pcall(function() ograf_tool:SetInput("DynParamText0", safe_str(cue.caption_payload, "")) end)
+        pcall(function() ograf_tool:SetInput("DynParamNum1", safe_num(style.font_size, 76)) end)
+        _set_ograf_color(ograf_tool, 2, style.base_rgb)
+        _set_ograf_color(ograf_tool, 3, style.highlight_rgb)
+        _set_ograf_color(ograf_tool, 4, style.stroke_rgb)
+        pcall(function() ograf_tool:SetInput("DynParamNum5", safe_num(style.stroke_width, 5)) end)
+        pcall(function() ograf_tool:SetInput("DynParamCheck6", safe_num(style.box_enabled, 0)) end)
+        _set_ograf_color(ograf_tool, 7, style.box_rgb)
+        pcall(function() ograf_tool:SetInput("DynParamNum8", safe_num(style.y_percent, 76)) end)
+        pcall(function() ograf_tool:SetInput("DynParamNum9", safe_num(style.pop_intensity, 1.12)) end)
+        pcall(function() ograf_tool:SetInput("DynParamCheck10", safe_num(style.uppercase, 1)) end)
+        styled = styled + 1
+      end
+    end
+    wait_sec(0.005)
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_index,
+    requested_cues = #cues,
+    placed_cues = placed,
+    styled_cues = styled,
+  }
+end
+
 local function dispatch_command(cmd)
   local action = cmd.action
   local payload = cmd.payload or {}
@@ -418,6 +527,8 @@ local function dispatch_command(cmd)
     return handle_get_timeline_snapshot()
   elseif action == "create_cut_timeline" then
     return handle_create_cut_timeline(payload)
+  elseif action == "insert_captions" then
+    return handle_insert_captions(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end
