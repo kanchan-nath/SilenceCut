@@ -1,0 +1,126 @@
+{
+  "$schema": "https://ograf.ebu.io/v1/specification/json-schemas/graphics/schema.json",
+  "id": "silencecut-popup-captions-v1",
+  "version": "1.0.0",
+  "name": "SilenceCut PopUp Captions",
+  "description": "Deterministic word-level pop-up and active-word highlight captions for DaVinci Resolve 21.2+.",
+  "author": {
+    "name": "SilenceCut"
+  },
+  "main": "SilenceCutPopUp.js",
+  "supportsRealTime": false,
+  "supportsNonRealTime": true,
+  "stepCount": 1,
+  "actionDurations": [
+    {
+      "type": "playAction",
+      "duration": 120
+    },
+    {
+      "type": "updateAction",
+      "duration": 0
+    },
+    {
+      "type": "stopAction",
+      "duration": 80
+    }
+  ],
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "captionPayload": {
+        "type": "string",
+        "title": "Caption Payload JSON",
+        "default": "{\"words\":[{\"text\":\"Build\",\"startMs\":0,\"endMs\":380},{\"text\":\"this\",\"startMs\":380,\"endMs\":760},{\"text\":\"faster\",\"startMs\":760,\"endMs\":1350}],\"style\":{\"preset\":\"hormozi_pop\",\"uppercase\":true,\"popScale\":1.12,\"popDurationMs\":90}}"
+      },
+      "fontSize": {
+        "type": "integer",
+        "title": "Font Size",
+        "minimum": 24,
+        "maximum": 160,
+        "default": 76
+      },
+      "baseColor": {
+        "type": "string",
+        "title": "Base Text Color",
+        "gddType": "color-rrggbb",
+        "pattern": "^#[0-9a-f]{6}$",
+        "default": "#ffffff"
+      },
+      "highlightColor": {
+        "type": "string",
+        "title": "Highlight Color",
+        "gddType": "color-rrggbb",
+        "pattern": "^#[0-9a-f]{6}$",
+        "default": "#ffe600"
+      },
+      "strokeColor": {
+        "type": "string",
+        "title": "Stroke Color",
+        "gddType": "color-rrggbb",
+        "pattern": "^#[0-9a-f]{6}$",
+        "default": "#000000"
+      },
+      "strokeWidth": {
+        "type": "integer",
+        "title": "Stroke Width",
+        "minimum": 0,
+        "maximum": 16,
+        "default": 5
+      },
+      "boxEnabled": {
+        "type": "boolean",
+        "title": "Background Pill Box",
+        "default": false
+      },
+      "boxColor": {
+        "type": "string",
+        "title": "Box Color",
+        "gddType": "color-rrggbb",
+        "pattern": "^#[0-9a-f]{6}$",
+        "default": "#111827"
+      },
+      "yPercent": {
+        "type": "integer",
+        "title": "Vertical Position (%)",
+        "minimum": 10,
+        "maximum": 90,
+        "default": 76
+      },
+      "popIntensity": {
+        "type": "number",
+        "title": "Pop Scale",
+        "minimum": 1.0,
+        "maximum": 1.35,
+        "default": 1.12
+      },
+      "uppercase": {
+        "type": "boolean",
+        "title": "Uppercase",
+        "default": true
+      }
+    },
+    "required": [
+      "captionPayload"
+    ]
+  },
+  "renderRequirements": [
+    {
+      "resolution": {
+        "width": {
+          "ideal": 1920
+        },
+        "height": {
+          "ideal": 1080
+        }
+      },
+      "frameRate": {
+        "ideal": 30
+      }
+    }
+  ],
+  "v_bmd": {
+    "duration": 2
+  }
+}
