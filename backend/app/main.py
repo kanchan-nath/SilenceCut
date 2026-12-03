@@ -13,7 +13,8 @@ from app.api.routes import router as api_router
 from app.bridge.routes import router as bridge_router
 from app.core.ffmpeg_io import cleanup_stale_temp_dirs
 
-FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+FRONTEND_ASSETS_DIR = FRONTEND_DIR / "assets"
 
 
 @asynccontextmanager
@@ -25,27 +26,27 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="SilenceCut Local Engine",
-    version="2.0.0-alpha",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
 app.include_router(api_router)
 app.include_router(bridge_router)
 
-if FRONTEND_DIR.is_dir():
-    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+if FRONTEND_ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_ASSETS_DIR)), name="assets")
 
 
 @app.get("/", include_in_schema=False)
 async def root():
-    """Serve the browser companion UI if built, otherwise return service status JSON."""
+    """Serve the built Vite + TypeScript + Tailwind SPA if present, otherwise status JSON."""
     index_file = FRONTEND_DIR / "index.html"
     if index_file.is_file():
         return FileResponse(index_file)
     return JSONResponse(
         {
             "service": "SilenceCut",
-            "version": "2.0.0-alpha",
+            "version": "2.0.0",
             "status": "running",
             "health_url": "/api/health",
         }
