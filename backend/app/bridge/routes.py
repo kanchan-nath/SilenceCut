@@ -29,3 +29,10 @@ async def post_command_result(payload: BridgeResultRequest) -> dict:
     """Receive command execution results or errors from DaVinci Resolve."""
     accepted = bridge_manager.submit_result(payload)
     return {"status": "ok", "accepted": accepted}
+
+
+@router.post("/debug")
+async def post_bridge_debug(payload: dict) -> dict:
+    """Print diagnostic probe data from Resolve Lua worker to server logs."""
+    print(f"[BRIDGE_DEBUG] {payload}", flush=True)
+    return {"status": "ok"}

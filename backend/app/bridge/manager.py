@@ -90,12 +90,17 @@ class BridgeManager:
     async def next_command(self, timeout_sec: float = 15.0) -> BridgeCommandResponse:
         """Long-poll for the next pending Resolve action, returning noop on timeout."""
         self.touch()
-        clamped = max(0.0, min(25.0, timeout_sec))
         try:
-            cmd = await asyncio.wait_for(self._queue.get(), timeout=clamped)
-        except TimeoutError:
-            self.touch()
-            return BridgeCommandResponse(command_id=None, action="noop", payload={})
+            cmd = self._queue.get_nowait()
+        except asyncio.QueueEmpty:
+            clamped = max(0.0, min(25.0, timeout_sec))
+            if clamped <= 0.0:
+                return BridgeCommandResponse(command_id=None, action="noop", payload={})
+            try:
+                cmd = await asyncio.wait_for(self._queue.get(), timeout=clamped)
+            except TimeoutError:
+                self.touch()
+                return BridgeCommandResponse(command_id=None, action="noop", payload={})
 
         self.touch()
         return BridgeCommandResponse(

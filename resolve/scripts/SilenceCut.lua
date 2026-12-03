@@ -3,7 +3,7 @@
 
 local HOST_PORT = 8420
 local POLL_WAIT_SEC = 0.35
-local MAX_CONN_FAILURES = 40
+local MAX_CONN_FAILURES = 120
 
 -- ---------------------------------------------------------------------------
 -- Minimal pure-Lua JSON codec (Resolve Free sandbox disables require/io/os)
@@ -71,8 +71,9 @@ function json.encode(v)
 end
 
 local function _skip_ws(s, i)
-  local _, j = s:find("^[ \t\r\n]*", i)
-  return (j or (i - 1)) + 1
+  local a, b = s:find("[ \t\r\n]+", i)
+  if a == i then return b + 1 end
+  return i
 end
 
 local _decode_val
@@ -159,9 +160,10 @@ _decode_val = function(s, i)
   if s:sub(i, i + 3) == "true" then return true, i + 4 end
   if s:sub(i, i + 4) == "false" then return false, i + 5 end
   if s:sub(i, i + 3) == "null" then return nil, i + 4 end
-  local num_s = s:match("^-?%d+%.?%d*[eE]?[+-]?%d*", i)
-  if num_s and #num_s > 0 then
-    return tonumber(num_s), i + #num_s
+  local a, b = s:find("-?%d+%.?%d*[eE]?[+-]?%d*", i)
+  if a == i and b >= a then
+    local num_s = s:sub(a, b)
+    return tonumber(num_s), b + 1
   end
   error("unexpected JSON char at " .. i .. ": " .. c)
 end
@@ -440,7 +442,17 @@ local reg_payload = {
   timeline_fps = reg_tl and safe_num(reg_tl:GetSetting("timelineFrameRate"), 24.0) or 24.0,
 }
 
-local reg_status, _ = http_request("POST", "/bridge/register", reg_payload)
+local reg_status, reg_raw = http_request("POST", "/bridge/register", reg_payload)
+local tu_ok, tu_val = pcall(function() return bridge_tool:GetInput("Response", app.TIME_UNDEFINED) end)
+local t0_ok, t0_val = pcall(function() return bridge_tool:GetInput("Response", 0) end)
+http_request("POST", "/bridge/debug", {
+  event = "registered",
+  instance_id = instance_id,
+  reg_status = reg_status,
+  reg_raw = reg_raw,
+  tu_raw = tu_ok and safe_str(tu_val, "") or "err",
+  t0_raw = t0_ok and safe_str(t0_val, "") or "err",
+})
 if reg_status == 200 then
   print("[SilenceCut] Connected to http://127.0.0.1:" .. HOST_PORT .. " (" .. reg_payload.version .. ")")
 else
@@ -456,7 +468,10 @@ while true do
   if status == 200 then
     failures = 0
     local ok_dec, cmd = pcall(json.decode, body)
-    if ok_dec and type(cmd) == "table" and cmd.action and cmd.action ~= "noop" and cmd.command_id then
+    if not ok_dec then
+      http_request("POST", "/bridge/debug", { event = "decode_err", err = tostring(cmd), body = tostring(body):sub(1, 200) })
+    elseif type(cmd) == "table" and cmd.action and cmd.action ~= "noop" and cmd.command_id then
+      http_request("POST", "/bridge/debug", { event = "dispatch", action = cmd.action, command_id = cmd.command_id })
       local ok_run, result_or_err = pcall(dispatch_command, cmd)
       if ok_run then
         http_request("POST", "/bridge/result", {
