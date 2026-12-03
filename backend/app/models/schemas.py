@@ -1,4 +1,4 @@
-"""Pydantic v2 contracts for SilenceCut API and Resolve bridge."""
+"""Pydantic v2 contracts for SilenceCut API, captions, and Resolve bridge."""
 
 from typing import Any, Literal
 from pydantic import BaseModel, Field
@@ -70,6 +70,91 @@ class SilenceApplyRequest(BaseModel):
     timeline_fps: float = Field(default=24.0, gt=0.0)
     kept_segments: list[KeptSegment]
     crossfade_frames: int = Field(default=0, ge=0, le=24)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Local Transcription & OGraf Pop-Up Captions
+# ---------------------------------------------------------------------------
+
+
+class WordTiming(BaseModel):
+    text: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class ChunkingParams(BaseModel):
+    max_words_per_cue: int = Field(default=3, ge=1, le=8)
+    max_chars_per_cue: int = Field(default=26, ge=8, le=64)
+    max_pause_gap_ms: int = Field(default=350, ge=80, le=2000)
+    break_on_punctuation: bool = True
+
+
+class CaptionStyle(BaseModel):
+    preset: Literal["hormozi_pop", "clean_box", "minimal_glow"] = "hormozi_pop"
+    font_size: int = Field(default=76, ge=24, le=160)
+    base_color: str = Field(default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
+    highlight_color: str = Field(default="#ffe600", pattern=r"^#[0-9a-fA-F]{6}$")
+    stroke_color: str = Field(default="#000000", pattern=r"^#[0-9a-fA-F]{6}$")
+    stroke_width: int = Field(default=5, ge=0, le=16)
+    box_enabled: bool = False
+    box_color: str = Field(default="#111827", pattern=r"^#[0-9a-fA-F]{6}$")
+    y_percent: int = Field(default=76, ge=10, le=90)
+    pop_intensity: float = Field(default=1.12, ge=1.0, le=1.35)
+    uppercase: bool = True
+
+
+class CaptionCue(BaseModel):
+    index: int = Field(ge=0)
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    text: str
+    words: list[WordTiming] = Field(default_factory=list)
+
+
+class CaptionTranscribeRequest(BaseModel):
+    source_mode: Literal["resolve_timeline", "file"] = "resolve_timeline"
+    file_path: str | None = None
+    model_key: Literal["small", "large-v3-turbo-q4"] = "small"
+    language: str | None = None
+    fps: float = Field(default=24.0, gt=0.0)
+    chunking: ChunkingParams = Field(default_factory=ChunkingParams)
+
+
+class CaptionTranscribeResponse(BaseModel):
+    job_id: str
+    timeline_name: str
+    model_key: str
+    model_repo: str
+    language: str
+    duration_sec: float
+    fps: float
+    words: list[WordTiming]
+    cues: list[CaptionCue]
+    warning: str | None = None
+
+
+class CaptionRechunkRequest(BaseModel):
+    words: list[WordTiming]
+    chunking: ChunkingParams = Field(default_factory=ChunkingParams)
+
+
+class CaptionRechunkResponse(BaseModel):
+    cues: list[CaptionCue]
+
+
+class CaptionApplyRequest(BaseModel):
+    cues: list[CaptionCue]
+    style: CaptionStyle = Field(default_factory=CaptionStyle)
+    track_index: int = Field(default=2, ge=1, le=8)
+    timeline_fps: float = Field(default=24.0, gt=0.0)
+    ograf_path: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Resolve Bridge Contracts
+# ---------------------------------------------------------------------------
 
 
 class BridgeRegisterRequest(BaseModel):
