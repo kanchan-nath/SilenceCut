@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# macOS
+.DS_Store
+*.log
+
+# Temp media & model caches
+tmp/
+.cache/
+*.wav
+*.mp4
+*.mov
+*.mkv
+*.srt
+
+# Environment secrets
+.env
+.env.*
