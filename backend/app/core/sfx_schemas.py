@@ -155,7 +155,9 @@ class ResolveSfxClipPayload(BaseModel):
     filePath: str
     trackIndex: int
     recordFrame: int
+    offsetSec: float
     durationFrames: int
+    durationMs: int
     category: SfxCategory
     label: str
 
