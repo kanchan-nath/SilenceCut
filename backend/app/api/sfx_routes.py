@@ -166,13 +166,16 @@ async def render_sfx_job(payload: SfxRenderRequest) -> SfxRenderResponse:
         )
         rendered_cues.append(updated)
 
+        aligned_sec = max(0.0, cue.timestamp_sec - (cue.peak_offset_ms / 1000.0))
         duration_frames = max(1, int(round((cue.duration_ms / 1000.0) * payload.timeline_fps)))
         resolve_clips.append(
             ResolveSfxClipPayload(
                 filePath=str(rendered_path.resolve()),
                 trackIndex=cue.track_index,
                 recordFrame=cue.record_frame,
+                offsetSec=round(aligned_sec, 4),
                 durationFrames=duration_frames,
+                durationMs=cue.duration_ms,
                 category=cue.category,
                 label=cue.asset_name,
             ).model_dump()
@@ -180,6 +183,7 @@ async def render_sfx_job(payload: SfxRenderRequest) -> SfxRenderResponse:
 
     resolve_payload = {
         "binName": payload.bin_name,
+        "timelineFps": payload.timeline_fps,
         "clips": resolve_clips,
     }
 
@@ -232,9 +236,17 @@ async def get_resolve_sfx_context() -> dict:
         if fp and fp not in file_paths:
             file_paths.append(fp)
 
+    timeline_fps = float(snapshot.get("timeline_fps") or 24.0)
+    raw_start_frame = snapshot.get("timeline_start_frame")
+    timeline_start_frame = (
+        int(raw_start_frame)
+        if raw_start_frame is not None
+        else int(round(3600.0 * timeline_fps))
+    )
     return {
         "timeline_name": snapshot.get("timeline_name", ""),
-        "timeline_fps": float(snapshot.get("timeline_fps") or 24.0),
+        "timeline_fps": timeline_fps,
+        "timeline_start_frame": timeline_start_frame,
         "clip_count": len(items),
         "cut_boundaries_sec": cut_boundaries,
         "speech_intervals": speech_intervals,
