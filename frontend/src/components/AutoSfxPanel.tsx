@@ -83,6 +83,7 @@ export function AutoSfxPanel({
   const [visualCues, setVisualCues] = useState<VisualCue[]>([]);
   const [plannedCues, setPlannedCues] = useState<SfxCue[]>([]);
   const [providerUsed, setProviderUsed] = useState<string | null>(null);
+  const [timelineStartFrame, setTimelineStartFrame] = useState<number>(() => Math.round(3600 * fps));
   const [playingAssetId, setPlayingAssetId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -184,6 +185,7 @@ export function AutoSfxPanel({
       // Build post-SilenceCut cut boundaries & speech intervals from Tab 1 / Tab 2 or live Resolve timeline
       let cutBoundaries: number[] = [];
       let speechIntervals: Array<{ start_sec: number; end_sec: number }> = [];
+      let resolvedStartFrame = Math.round(3600 * fps);
 
       if (analysis?.kept_segments?.length) {
         let cursor = 0;
@@ -197,6 +199,10 @@ export function AutoSfxPanel({
         const ctx = await fetchResolveSfxContext();
         cutBoundaries = ctx.cut_boundaries_sec;
         speechIntervals = ctx.speech_intervals;
+        if (typeof ctx.timeline_start_frame === "number") {
+          resolvedStartFrame = ctx.timeline_start_frame;
+          setTimelineStartFrame(ctx.timeline_start_frame);
+        }
       }
 
       if (words.length > 0 && speechIntervals.length === 0) {
@@ -218,7 +224,7 @@ export function AutoSfxPanel({
         cut_boundaries_sec: cutBoundaries,
         script_text: scriptNotes.trim() || null,
         timeline_fps: fps,
-        timeline_start_frame: 86400,
+        timeline_start_frame: resolvedStartFrame,
         dialogue_lufs: dialogueLufs,
         density,
         global_gain_offset_db: globalGainOffsetDb,
@@ -278,7 +284,7 @@ export function AutoSfxPanel({
           sync_mode: asset.sync_mode,
           peak_offset_ms: asset.peak_offset_ms,
           duration_ms: asset.duration_ms,
-          record_frame: 86400 + Math.round(alignedSec * fps),
+          record_frame: timelineStartFrame + Math.round(alignedSec * fps),
         };
       })
     );
@@ -310,13 +316,18 @@ export function AutoSfxPanel({
       });
       setPlannedCues(res.cues);
       if (res.dispatched) {
-        const placed = String(
-          (res.bridge_result as Record<string, unknown> | undefined)?.placed_clips ??
-            res.rendered_count
-        );
-        onSuccess(
-          `Placed ${placed} voice-leveled SFX clips onto Tracks A2/A3 in DaVinci Resolve (bin: SilenceCut_SFX).`
-        );
+        const br = (res.bridge_result as Record<string, unknown> | undefined) ?? {};
+        const placedNum = Number(br.placed_clips ?? 0);
+        const requestedNum = Number(br.requested_clips ?? res.rendered_count);
+        if (placedNum === 0) {
+          onError(
+            `Imported SFX into Media Pool bin '${String(br.bin_name ?? "SilenceCut_SFX")}', but 0 of ${requestedNum} clips were placed on the timeline. Re-install/restart Workspace -> Scripts -> SilenceCut in Resolve and make sure Audio tracks A2/A3 are unlocked.`
+          );
+        } else {
+          onSuccess(
+            `Placed ${placedNum}/${requestedNum} voice-leveled SFX clips onto Tracks A2/A3 in DaVinci Resolve (bin: ${String(br.bin_name ?? "SilenceCut_SFX")}).`
+          );
+        }
       } else {
         onSuccess(
           `Rendered ${res.rendered_count} voice-leveled 48 kHz WAV clips to ${res.output_dir}.`

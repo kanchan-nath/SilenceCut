@@ -326,6 +326,7 @@ local function handle_get_timeline_snapshot()
     project_name = safe_str(proj:GetName(), ""),
     timeline_name = safe_str(tl:GetName(), ""),
     timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
     items = items,
   }
 end
@@ -537,6 +538,24 @@ local function _find_or_create_bin(mp, bin_name)
   return root
 end
 
+local function _get_audio_clip_end_frame(mpi, clip, tl_fps)
+  local frames = 0
+  local ok_props, props = pcall(function() return mpi:GetClipProperty() end)
+  if ok_props and type(props) == "table" then
+    frames = safe_num(props["Frames"], 0)
+  end
+  if frames <= 0 then
+    frames = safe_num(clip.durationFrames, 0)
+  end
+  if frames <= 0 and clip.durationMs ~= nil then
+    frames = math.ceil((safe_num(clip.durationMs, 250) / 1000.0) * tl_fps)
+  end
+  if frames <= 1 then
+    return 1
+  end
+  return math.max(1, math.floor(frames) - 1)
+end
+
 local function handle_apply_sfx(payload)
   local _, proj, mp, tl = get_context()
   if not proj or not mp or not tl then
@@ -548,6 +567,9 @@ local function handle_apply_sfx(payload)
 
   local bin_name = safe_str(payload.binName, "SilenceCut_SFX")
   if #bin_name == 0 then bin_name = "SilenceCut_SFX" end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timelineFps, 24.0))
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
 
   local prev_folder = nil
   pcall(function() prev_folder = mp:GetCurrentFolder() end)
@@ -564,9 +586,9 @@ local function handle_apply_sfx(payload)
 
   local cur_a_tracks = safe_num(tl:GetTrackCount("audio"), 1)
   while cur_a_tracks < max_audio_track do
-    local ok_add = pcall(function() tl:AddTrack("audio", "stereo") end)
-    if not ok_add then
-      pcall(function() tl:AddTrack("audio") end)
+    local ok_add, added = pcall(function() return tl:AddTrack("audio", "stereo") end)
+    if not ok_add or not added then
+      pcall(function() return tl:AddTrack("audio") end)
     end
     cur_a_tracks = cur_a_tracks + 1
   end
@@ -574,6 +596,7 @@ local function handle_apply_sfx(payload)
   local _, by_path = collect_media_lookup(mp, tl)
   local placed = 0
   local missing = 0
+  local failed = 0
 
   for _, clip in ipairs(clips) do
     local file_path = safe_str(clip.filePath, "")
@@ -588,16 +611,39 @@ local function handle_apply_sfx(payload)
 
     if mpi then
       local track_idx = math.max(2, math.floor(safe_num(clip.trackIndex, 2)))
-      local rec_frame = math.floor(safe_num(clip.recordFrame, safe_num(tl:GetStartFrame(), 0)))
+      local rec_frame
+      if clip.offsetSec ~= nil then
+        rec_frame = tl_start_frame + math.floor(math.max(0.0, safe_num(clip.offsetSec, 0.0)) * tl_fps + 0.5)
+      else
+        rec_frame = math.floor(safe_num(clip.recordFrame, tl_start_frame))
+        if rec_frame < tl_start_frame then
+          rec_frame = tl_start_frame + math.max(0, rec_frame - 86400)
+        end
+      end
+      local end_frame = _get_audio_clip_end_frame(mpi, clip, tl_fps)
       local clip_info = {
         mediaPoolItem = mpi,
         mediaType = 2,
         trackIndex = track_idx,
         recordFrame = rec_frame,
+        startFrame = 0,
+        endFrame = end_frame,
       }
       local ok_app, items = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
       if ok_app and type(items) == "table" and items[1] then
         placed = placed + 1
+      else
+        failed = failed + 1
+        http_request("POST", "/bridge/debug", {
+          event = "apply_sfx_append_failed",
+          file = file_path,
+          ok_app = ok_app,
+          track_idx = track_idx,
+          rec_frame = rec_frame,
+          end_frame = end_frame,
+          tl_start_frame = tl_start_frame,
+          tl_fps = tl_fps,
+        })
       end
     else
       missing = missing + 1
@@ -615,6 +661,9 @@ local function handle_apply_sfx(payload)
     requested_clips = #clips,
     placed_clips = placed,
     missing_files = missing,
+    failed_clips = failed,
+    timeline_start_frame = tl_start_frame,
+    timeline_fps = tl_fps,
   }
 end
 

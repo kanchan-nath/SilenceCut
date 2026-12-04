@@ -176,6 +176,7 @@ export function renderAndApplySfx(body: {
 export interface ResolveSfxContextResponse {
   timeline_name: string;
   timeline_fps: number;
+  timeline_start_frame?: number;
   clip_count: number;
   cut_boundaries_sec: number[];
   speech_intervals: Array<{ start_sec: number; end_sec: number }>;
