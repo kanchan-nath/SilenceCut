@@ -3,6 +3,8 @@
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
+WhisperModelKey = Literal["tiny", "base", "small", "large-v3-turbo-q4"]
+
 
 class WordTiming(BaseModel):
     text: str
@@ -30,7 +32,7 @@ class SilenceParams(BaseModel):
     preserve_emotional_beats: bool = True
     emotional_beat_ms: int = Field(default=280, ge=120, le=600)
     remove_fillers: bool = True
-    asr_model_key: Literal["small", "large-v3-turbo-q4"] = "small"
+    asr_model_key: WhisperModelKey = "small"
     language: str | None = None
 
 
@@ -192,9 +194,10 @@ class AccuracyPipelineReport(BaseModel):
 class CaptionTranscribeRequest(BaseModel):
     source_mode: Literal["resolve_timeline", "file"] = "resolve_timeline"
     file_path: str | None = None
-    model_key: Literal["small", "large-v3-turbo-q4"] = "large-v3-turbo-q4"
+    model_key: WhisperModelKey = "large-v3-turbo-q4"
     language: str | None = None
     fps: float = Field(default=24.0, gt=0.0)
+    low_power_mode: bool = False
     chunking: ChunkingParams = Field(default_factory=ChunkingParams)
     accuracy: AccuracyPipelineParams = Field(default_factory=AccuracyPipelineParams)
 
@@ -212,6 +215,9 @@ class CaptionTranscribeResponse(BaseModel):
     warning: str | None = None
     sync_stats: CaptionSyncStats = Field(default_factory=CaptionSyncStats)
     accuracy_report: AccuracyPipelineReport = Field(default_factory=AccuracyPipelineReport)
+    single_pass_stitched: bool = False
+    clips_stitched: int = 1
+    low_power_mode: bool = False
 
 
 class CaptionProofreadRequest(BaseModel):

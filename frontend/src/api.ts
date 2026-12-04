@@ -10,6 +10,7 @@ import type {
   KeptSegment,
   SilenceAnalyzeResponse,
   SilenceParams,
+  WhisperModelKey,
   WordTiming,
 } from "./types";
 
@@ -66,9 +67,10 @@ export function applySilenceCuts(body: {
 export function transcribeCaptions(body: {
   source_mode: "resolve_timeline" | "file";
   file_path: string | null;
-  model_key: "small" | "large-v3-turbo-q4";
+  model_key: WhisperModelKey;
   language: string | null;
   fps: number;
+  low_power_mode?: boolean;
   chunking: ChunkingParams;
   accuracy?: AccuracyPipelineParams;
 }): Promise<CaptionTranscribeResponse> {

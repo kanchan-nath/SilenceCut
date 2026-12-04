@@ -12,6 +12,7 @@ import psutil
 from app.config import (
     CRITICAL_MIN_RAM_MB,
     DEFAULT_WHISPER_MODEL_KEY,
+    LIGHT_WHISPER_MODEL_KEYS,
     MIN_AVAILABLE_RAM_MB,
     SUPPORTED_WHISPER_MODELS,
 )
@@ -108,7 +109,7 @@ def select_safe_whisper_model(
     key = requested_key if requested_key in SUPPORTED_WHISPER_MODELS else DEFAULT_WHISPER_MODEL_KEY
     warning: str | None = None
 
-    if available_ram_mb < MIN_AVAILABLE_RAM_MB and key != "small":
+    if available_ram_mb < MIN_AVAILABLE_RAM_MB and key not in LIGHT_WHISPER_MODEL_KEYS:
         warning = (
             f"Free RAM is {available_ram_mb:.0f} MB (< {MIN_AVAILABLE_RAM_MB} MB guard); "
             f"automatically stepped down from '{key}' to 'small' to prevent macOS swap."
@@ -171,8 +172,12 @@ def transcribe_wav_local(
     transcribe_fn: Callable[..., dict[str, Any]] | None = None,
     available_ram_mb: float | None = None,
     initial_prompt: str | None = None,
+    low_power: bool = False,
 ) -> tuple[list[WordTiming], str, str, str, str | None]:
-    """Run local mlx-whisper on a 16 kHz mono WAV with Stage 2 context priming & temperature fallback.
+    """Run local mlx-whisper on a 16 kHz mono WAV.
+
+    When low_power=True (Cool / Cloud-SRT Mode), uses single-pass greedy decoding
+    (temperature=0.0, condition_on_previous_text=False) to prevent 5x GPU retry heat.
 
     Returns:
         (words, resolved_model_key, model_repo, detected_language, warning)
@@ -203,21 +208,30 @@ def transcribe_wav_local(
     if language:
         base_kwargs["language"] = language
 
-    # Stage 2: Context continuity, multi-temperature fallback, and vocabulary priming
-    enhanced_kwargs: dict[str, Any] = {
-        **base_kwargs,
-        "condition_on_previous_text": True,
-        "temperature": (0.0, 0.2, 0.4, 0.6, 0.8),
-        "compression_ratio_threshold": 2.4,
-        "logprob_threshold": -1.0,
-        "no_speech_threshold": 0.6,
-    }
-    if initial_prompt and initial_prompt.strip():
-        enhanced_kwargs["initial_prompt"] = initial_prompt.strip()
+    if low_power:
+        # Cool / Cloud-SRT Mode: single-pass greedy decoding (zero 5x temperature retries)
+        decode_kwargs: dict[str, Any] = {
+            **base_kwargs,
+            "condition_on_previous_text": False,
+            "temperature": 0.0,
+            "no_speech_threshold": 0.6,
+        }
+    else:
+        # Stage 2: Context continuity, multi-temperature fallback, and vocabulary priming
+        decode_kwargs = {
+            **base_kwargs,
+            "condition_on_previous_text": True,
+            "temperature": (0.0, 0.2, 0.4, 0.6, 0.8),
+            "compression_ratio_threshold": 2.4,
+            "logprob_threshold": -1.0,
+            "no_speech_threshold": 0.6,
+        }
+        if initial_prompt and initial_prompt.strip():
+            decode_kwargs["initial_prompt"] = initial_prompt.strip()
 
     try:
         try:
-            raw_result = transcribe_fn(str(wav_path), **enhanced_kwargs)
+            raw_result = transcribe_fn(str(wav_path), **decode_kwargs)
         except TypeError:
             # Graceful fallback for older mlx-whisper versions or minimal test stubs
             raw_result = transcribe_fn(str(wav_path), **base_kwargs)

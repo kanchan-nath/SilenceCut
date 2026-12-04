@@ -38,6 +38,7 @@ from app.core.chunker import (
 )
 from app.core.ffmpeg_io import (
     apply_asr_speech_clarity_filter,
+    assemble_timeline_asr_wav,
     cleanup_job_dir,
     compute_waveform_peaks,
     extract_audio_16k_mono,
@@ -462,7 +463,7 @@ async def _transcribe_resolve_timeline(
     job_dir: Path,
     req: CaptionTranscribeRequest,
 ) -> CaptionTranscribeResponse:
-    """Transcribe each clip on Track V1 in timeline order using its timeline offset."""
+    """Stitch all Track V1 clips into one WAV and run mlx-whisper ONCE (zero per-clip GPU reloads)."""
     try:
         raw_snap = await bridge_manager.execute_command("get_timeline_snapshot", timeout_sec=30.0)
     except BridgeUnavailableError as exc:
@@ -474,83 +475,85 @@ async def _transcribe_resolve_timeline(
     if not snapshot.items:
         raise HTTPException(status_code=400, detail="Active Resolve timeline has no video clips on V1.")
 
-    all_words: list[WordTiming] = []
-    resolved_key = req.model_key
-    model_repo = SUPPORTED_WHISPER_MODELS[req.model_key]
-    detected_lang = req.language or "en"
-    warning: str | None = None
-    total_duration_sec = 0.0
-    clarity_applied = False
-
-    # Stage 2: Build context-primed Whisper initial_prompt
-    initial_prompt = build_whisper_initial_prompt(
-        topic=req.accuracy.topic,
-        glossary=req.accuracy.glossary or DEFAULT_GLOSSARY_TERMS,
-        reference_script=req.accuracy.reference_script,
+    effective_accuracy = (
+        req.accuracy.model_copy(update={"speech_clarity_filter": False, "enable_ai_proofread": False})
+        if req.low_power_mode
+        else req.accuracy
     )
 
-    for clip in snapshot.items:
-        if not clip.file_path:
-            continue
-        clip_fps = clip.clip_fps if clip.clip_fps > 0 else (snapshot.timeline_fps or 24.0)
-        src_start_sec = max(0.0, clip.src_start_frame / clip_fps)
-        used_frames = max(0, clip.src_end_frame - clip.src_start_frame)
-        if used_frames <= 0:
-            continue
-        clip_duration_sec = used_frames / clip_fps
-        offset_ms = max(0, int(round(clip.tl_start * 1000)))
-        wav_path = job_dir / f"asr_clip_{clip.clip_index}.wav"
-        clean_wav_path = job_dir / f"asr_clip_{clip.clip_index}_clean.wav"
+    stitched_wav_path = job_dir / "asr_timeline_stitched.wav"
+    clean_wav_path = job_dir / "asr_timeline_stitched_clean.wav"
+    clarity_applied = False
+    initial_prompt = (
+        None
+        if req.low_power_mode
+        else build_whisper_initial_prompt(
+            topic=effective_accuracy.topic,
+            glossary=effective_accuracy.glossary or DEFAULT_GLOSSARY_TERMS,
+            reference_script=effective_accuracy.reference_script,
+        )
+    )
 
-        try:
-            await asyncio.to_thread(
-                extract_audio_16k_mono,
-                clip.file_path,
-                wav_path,
-                src_start_sec,
-                clip_duration_sec,
+    try:
+        stitched_wav, samples, sr, total_duration_sec, clips_stitched = await asyncio.to_thread(
+            assemble_timeline_asr_wav,
+            snapshot.items,
+            stitched_wav_path,
+            job_dir,
+            snapshot.timeline_fps or req.fps,
+        )
+
+        if clips_stitched == 0 or samples.size == 0:
+            return CaptionTranscribeResponse(
+                job_id=job_id,
+                timeline_name=snapshot.timeline_name or "Resolve Timeline",
+                model_key=req.model_key,
+                model_repo=SUPPORTED_WHISPER_MODELS[req.model_key],
+                language=req.language or "en",
+                duration_sec=0.0,
+                fps=snapshot.timeline_fps or req.fps,
+                words=[],
+                cues=[],
+                single_pass_stitched=True,
+                clips_stitched=0,
+                low_power_mode=req.low_power_mode,
             )
-            samples, sr = await asyncio.to_thread(read_wav_float32, wav_path)
 
-            # Stage 1: ASR-only speech clarity pre-filter (timeline audio & raw RMS WAV stay untouched)
-            asr_wav_path = wav_path
-            if req.accuracy.speech_clarity_filter:
-                asr_wav_path, clip_clarity = await asyncio.to_thread(
-                    apply_asr_speech_clarity_filter,
-                    wav_path,
-                    clean_wav_path,
-                )
-                clarity_applied = clarity_applied or clip_clarity
-
-            clip_words, resolved_key, model_repo, detected_lang, clip_warn = await asyncio.to_thread(
-                transcribe_wav_local,
-                asr_wav_path,
-                req.model_key,
-                req.language,
-                offset_ms,
-                initial_prompt=initial_prompt,
+        # Stage 1: ASR-only speech clarity pre-filter (skipped in Cool / Low-Power mode)
+        asr_wav_path = stitched_wav
+        if effective_accuracy.speech_clarity_filter:
+            asr_wav_path, clarity_applied = await asyncio.to_thread(
+                apply_asr_speech_clarity_filter,
+                stitched_wav,
+                clean_wav_path,
             )
-            if req.chunking.voice_sync_smoothing and clip_words:
-                clip_words = align_words_to_audio(clip_words, samples, sr, offset_ms=offset_ms)
-            if clip_warn and not warning:
-                warning = clip_warn
-            all_words.extend(clip_words)
-            total_duration_sec = max(total_duration_sec, clip.tl_end)
-        except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            if isinstance(exc, (InsufficientMemoryError, WhisperUnavailableError)):
-                raise
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        finally:
-            wav_path.unlink(missing_ok=True)
-            clean_wav_path.unlink(missing_ok=True)
+
+        all_words, resolved_key, model_repo, detected_lang, warning = await asyncio.to_thread(
+            transcribe_wav_local,
+            asr_wav_path,
+            req.model_key,
+            req.language,
+            0,
+            initial_prompt=initial_prompt,
+            low_power=req.low_power_mode,
+        )
+        if req.chunking.voice_sync_smoothing and all_words:
+            all_words = align_words_to_audio(all_words, samples, sr, offset_ms=0)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        if isinstance(exc, (InsufficientMemoryError, WhisperUnavailableError)):
+            raise
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        stitched_wav_path.unlink(missing_ok=True)
+        clean_wav_path.unlink(missing_ok=True)
 
     # Stage 3: Timestamp-locked Glossary + Script Snap + optional Local AI Proofread (runs after Whisper unloads)
     all_words, accuracy_report = await asyncio.to_thread(
         run_accuracy_stage3,
         all_words,
-        req.accuracy,
+        effective_accuracy,
         clarity_applied,
         initial_prompt,
     )
@@ -575,6 +578,9 @@ async def _transcribe_resolve_timeline(
         warning=warning,
         sync_stats=sync_stats,
         accuracy_report=accuracy_report,
+        single_pass_stitched=True,
+        clips_stitched=clips_stitched,
+        low_power_mode=req.low_power_mode,
     )
 
 
@@ -583,18 +589,28 @@ async def _transcribe_single_file(
     job_dir: Path,
     req: CaptionTranscribeRequest,
 ) -> CaptionTranscribeResponse:
-    """Transcribe a standalone local media file with the 3-Stage Accuracy Pipeline."""
+    """Transcribe a standalone local media file with the 3-Stage Accuracy Pipeline or Cool Mode."""
     if not req.file_path:
         raise HTTPException(status_code=400, detail="file_path is required when source_mode='file'.")
+
+    effective_accuracy = (
+        req.accuracy.model_copy(update={"speech_clarity_filter": False, "enable_ai_proofread": False})
+        if req.low_power_mode
+        else req.accuracy
+    )
 
     src_path = Path(req.file_path)
     wav_path = job_dir / "asr_source.wav"
     clean_wav_path = job_dir / "asr_source_clean.wav"
     clarity_applied = False
-    initial_prompt = build_whisper_initial_prompt(
-        topic=req.accuracy.topic,
-        glossary=req.accuracy.glossary or DEFAULT_GLOSSARY_TERMS,
-        reference_script=req.accuracy.reference_script,
+    initial_prompt = (
+        None
+        if req.low_power_mode
+        else build_whisper_initial_prompt(
+            topic=effective_accuracy.topic,
+            glossary=effective_accuracy.glossary or DEFAULT_GLOSSARY_TERMS,
+            reference_script=effective_accuracy.reference_script,
+        )
     )
 
     try:
@@ -603,7 +619,7 @@ async def _transcribe_single_file(
         duration_sec = samples.size / float(sr or SAMPLE_RATE_HZ)
 
         asr_wav_path = wav_path
-        if req.accuracy.speech_clarity_filter:
+        if effective_accuracy.speech_clarity_filter:
             asr_wav_path, clarity_applied = await asyncio.to_thread(
                 apply_asr_speech_clarity_filter,
                 wav_path,
@@ -617,6 +633,7 @@ async def _transcribe_single_file(
             req.language,
             0,
             initial_prompt=initial_prompt,
+            low_power=req.low_power_mode,
         )
         if req.chunking.voice_sync_smoothing and words:
             words = align_words_to_audio(words, samples, sr, offset_ms=0)
@@ -633,7 +650,7 @@ async def _transcribe_single_file(
     words, accuracy_report = await asyncio.to_thread(
         run_accuracy_stage3,
         words,
-        req.accuracy,
+        effective_accuracy,
         clarity_applied,
         initial_prompt,
     )
@@ -658,6 +675,9 @@ async def _transcribe_single_file(
         warning=warning,
         sync_stats=sync_stats,
         accuracy_report=accuracy_report,
+        single_pass_stitched=False,
+        clips_stitched=1,
+        low_power_mode=req.low_power_mode,
     )
 
 

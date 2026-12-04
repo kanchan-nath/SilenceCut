@@ -32,6 +32,7 @@ export interface HealthResponse {
 
 export type SilenceMode = "vad_fast" | "shorts_ai";
 export type SilencePreset = "custom" | "shorts_tight" | "balanced" | "podcast";
+export type WhisperModelKey = "tiny" | "base" | "small" | "large-v3-turbo-q4";
 
 export interface SilenceParams {
   mode: SilenceMode;
@@ -49,7 +50,7 @@ export interface SilenceParams {
   preserve_emotional_beats: boolean;
   emotional_beat_ms: number;
   remove_fillers: boolean;
-  asr_model_key: "small" | "large-v3-turbo-q4";
+  asr_model_key: WhisperModelKey;
   language: string | null;
 }
 
@@ -197,6 +198,9 @@ export interface CaptionTranscribeResponse {
   sync_stats?: CaptionSyncStats;
   accuracy_report?: AccuracyPipelineReport;
   warning?: string | null;
+  single_pass_stitched?: boolean;
+  clips_stitched?: number;
+  low_power_mode?: boolean;
 }
 
 export interface CaptionProofreadResponse {

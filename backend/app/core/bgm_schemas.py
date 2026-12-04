@@ -50,21 +50,23 @@ class BgmUploadResponse(BaseModel):
 
 
 class BgmMixSettings(BaseModel):
-    """User-configurable Auto-BGM arrangement, ducking, and vocal-pocket EQ parameters."""
+    """User-configurable Auto-BGM chunk leveling, arrangement, ducking, and vocal-pocket EQ parameters."""
 
     preset: BgmPreset = "dynamic_youtube"
-    base_level_db: float = Field(default=-14.0, ge=-36.0, le=-4.0)
-    duck_depth_db: float = Field(default=10.0, ge=0.0, le=24.0)
+    base_level_db: float = Field(default=-16.0, ge=-36.0, le=-4.0)
+    duck_depth_db: float = Field(default=6.0, ge=0.0, le=20.0)
     duck_attack_ms: int = Field(default=60, ge=10, le=300)
-    duck_release_ms: int = Field(default=450, ge=80, le=1500)
+    duck_release_ms: int = Field(default=500, ge=80, le=1500)
     duck_lookahead_ms: int = Field(default=80, ge=0, le=250)
+    chunk_leveling_enabled: bool = True
+    chunk_sec: float = Field(default=2.0, ge=0.5, le=8.0)
     vocal_pocket_eq: bool = True
     vocal_pocket_db: float = Field(default=-4.5, ge=-10.0, le=0.0)
     sfx_duck_enabled: bool = True
-    sfx_duck_db: float = Field(default=3.5, ge=0.0, le=12.0)
+    sfx_duck_db: float = Field(default=3.0, ge=0.0, le=12.0)
     peak_sync_enabled: bool = True
     intro_fade_sec: float = Field(default=0.25, ge=0.0, le=4.0)
-    outro_fade_sec: float = Field(default=2.0, ge=0.1, le=8.0)
+    outro_fade_sec: float = Field(default=1.8, ge=0.1, le=8.0)
 
 
 class BgmAnchorInput(BaseModel):
@@ -122,6 +124,7 @@ class BgmPlanRequest(BaseModel):
     settings: BgmMixSettings = Field(default_factory=BgmMixSettings)
     timeline_fps: float = Field(default=24.0, gt=0.0)
     timeline_start_frame: int = 86400
+    clamp_to_timeline: bool = True
 
 
 class BgmPlanResponse(BaseModel):
@@ -159,6 +162,7 @@ class BgmRenderRequest(BaseModel):
     replace_existing: bool = True
     add_markers: bool = True
     markers: list[BgmTimelineMarker] = Field(default_factory=list)
+    clamp_to_timeline: bool = True
     build_preview_mix: bool = True
     dispatch_to_resolve: bool = False
 

@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.bgm_routes import router as bgm_router
 from app.api.routes import router as api_router
 from app.api.sfx_routes import router as sfx_router
+from app.api.voice_routes import router as voice_router
 from app.bridge.routes import router as bridge_router
 from app.core.ffmpeg_io import cleanup_stale_temp_dirs
 
@@ -35,6 +36,7 @@ app = FastAPI(
 app.include_router(api_router)
 app.include_router(sfx_router)
 app.include_router(bgm_router)
+app.include_router(voice_router)
 app.include_router(bridge_router)
 
 if FRONTEND_ASSETS_DIR.is_dir():

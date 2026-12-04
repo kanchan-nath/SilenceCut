@@ -42,6 +42,8 @@ export interface BgmMixSettings {
   duck_attack_ms: number;
   duck_release_ms: number;
   duck_lookahead_ms: number;
+  chunk_leveling_enabled: boolean;
+  chunk_sec: number;
   vocal_pocket_eq: boolean;
   vocal_pocket_db: number;
   sfx_duck_enabled: boolean;
@@ -96,6 +98,7 @@ export interface BgmPlanRequest {
   settings: BgmMixSettings;
   timeline_fps: number;
   timeline_start_frame: number;
+  clamp_to_timeline?: boolean;
 }
 
 export interface BgmPlanResponse {
@@ -129,6 +132,7 @@ export interface BgmRenderRequest {
   replace_existing: boolean;
   add_markers: boolean;
   markers: BgmTimelineMarker[];
+  clamp_to_timeline?: boolean;
   build_preview_mix: boolean;
   dispatch_to_resolve: boolean;
 }

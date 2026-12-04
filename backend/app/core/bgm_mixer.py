@@ -1,4 +1,4 @@
-"""Local BGM splicer, lookahead sidechain ducker, speech-gated vocal-pocket EQ, and WAV renderer."""
+"""Local BGM splicer, per-chunk loudness leveler, lookahead sidechain ducker, vocal-pocket EQ, and WAV renderer."""
 
 from __future__ import annotations
 
@@ -25,9 +25,24 @@ def splice_arranged_bgm(
     segments: list[BgmArrangementSegment],
     timeline_duration_sec: float,
     intro_fade_sec: float = 0.25,
-    outro_fade_sec: float = 2.0,
+    outro_fade_sec: float = 1.8,
 ) -> np.ndarray:
-    """Concatenate bar-aligned BGM segments with equal-power crossfades and smooth intro/outro fades."""
+    """Concatenate bar-aligned BGM segments with equal-power crossfades to exact timeline length.
+
+    Note: Intro and outro fades are applied *after* chunk leveling in render_synced_bgm so
+    the leveler does not fight the fades, while standalone callers still get clean fades.
+    """
+    raw = _splice_raw_segments(stereo_pcm, sr, segments, timeline_duration_sec)
+    return _apply_intro_outro_fades(raw, sr, intro_fade_sec, outro_fade_sec)
+
+
+def _splice_raw_segments(
+    stereo_pcm: np.ndarray,
+    sr: int,
+    segments: list[BgmArrangementSegment],
+    timeline_duration_sec: float,
+) -> np.ndarray:
+    """Concatenate segments with equal-power crossfades to exact timeline_duration_sec."""
     total_samples = max(1, int(round(timeline_duration_sec * sr)))
     if not segments or stereo_pcm.shape[0] == 0:
         return np.zeros((total_samples, 2), dtype=np.float32)
@@ -48,7 +63,6 @@ def splice_arranged_bgm(
             continue
         slice_audio = slice_audio[:take]
 
-        # Equal-power crossfade at segment boundary
         xfade_samples = min(
             int(round((seg.crossfade_ms / 1000.0) * sr)),
             take // 2,
@@ -66,19 +80,125 @@ def splice_arranged_bgm(
         else:
             out[t0 : t0 + take] = slice_audio
 
-    # Smooth intro fade
+    return out
+
+
+def _apply_intro_outro_fades(
+    stereo: np.ndarray,
+    sr: int,
+    intro_fade_sec: float,
+    outro_fade_sec: float,
+) -> np.ndarray:
+    """Apply smooth raised-sine intro and cosine outro fades finishing on the final sample."""
+    out = stereo.copy()
+    total_samples = out.shape[0]
     intro_n = min(total_samples // 4, int(round(max(0.0, intro_fade_sec) * sr)))
     if intro_n > 4:
         ramp = np.linspace(0.0, 1.0, intro_n, dtype=np.float32)[:, None]
         out[:intro_n] *= np.sin(ramp * (0.5 * math.pi))
 
-    # Smooth outro fade
     outro_n = min(total_samples // 2, int(round(max(0.05, outro_fade_sec) * sr)))
     if outro_n > 4:
         ramp = np.linspace(0.0, 1.0, outro_n, dtype=np.float32)[:, None]
         out[total_samples - outro_n :] *= np.cos(ramp * (0.5 * math.pi))
-
     return out
+
+
+def level_bgm_chunks(
+    stereo: np.ndarray,
+    sr: int,
+    chunk_sec: float = 2.0,
+    target_rms_dbfs: float = -18.0,
+    max_boost_db: float = 14.0,
+    max_cut_db: float = 14.0,
+    ramp_ms: int = 250,
+) -> np.ndarray:
+    """Split BGM into uniform chunks and level every chunk to the exact same perceived volume.
+
+    Eliminates jarring quiet-to-loud jumps between verses/intros and drops/choruses while
+    preserving musical texture and preventing noise-floor blowup on near-silent regions.
+    """
+    n = stereo.shape[0]
+    if n == 0:
+        return stereo.copy()
+
+    chunk_samples = max(int(0.5 * sr), int(round(chunk_sec * sr)))
+    n_chunks = max(1, int(math.ceil(n / float(chunk_samples))))
+
+    # 1. Measure active RMS per chunk and compute clamped gain correction
+    chunk_gains_db = np.zeros(n_chunks, dtype=np.float32)
+    silence_floor_rms = 10.0 ** (-52.0 / 20.0)
+
+    for ci in range(n_chunks):
+        s0 = ci * chunk_samples
+        s1 = min(n, s0 + chunk_samples)
+        block = stereo[s0:s1]
+        rms = float(np.sqrt(np.mean(block * block) + 1e-12))
+        if rms < silence_floor_rms:
+            # Near-silent gap: do not amplify room noise
+            chunk_gains_db[ci] = 0.0
+        else:
+            rms_db = 20.0 * math.log10(rms)
+            delta = float(np.clip(target_rms_dbfs - rms_db, -max_cut_db, max_boost_db))
+            chunk_gains_db[ci] = delta
+
+    # 2. Build smooth sample-accurate gain curve with raised-cosine transitions at chunk edges
+    gain_db_curve = np.zeros(n, dtype=np.float32)
+    half_ramp = min(chunk_samples // 3, int(round((ramp_ms / 1000.0) * sr * 0.5)))
+
+    for ci in range(n_chunks):
+        s0 = ci * chunk_samples
+        s1 = min(n, s0 + chunk_samples)
+        gain_db_curve[s0:s1] = chunk_gains_db[ci]
+
+    if half_ramp > 4 and n_chunks > 1:
+        for ci in range(1, n_chunks):
+            boundary = ci * chunk_samples
+            r0 = max(0, boundary - half_ramp)
+            r1 = min(n, boundary + half_ramp)
+            if r1 > r0 + 2:
+                prev_g = float(chunk_gains_db[ci - 1])
+                next_g = float(chunk_gains_db[ci])
+                t = np.linspace(0.0, math.pi, r1 - r0, dtype=np.float32)
+                w = 0.5 * (1.0 - np.cos(t))
+                gain_db_curve[r0:r1] = prev_g * (1.0 - w) + next_g * w
+
+    leveled = stereo * np.power(10.0, gain_db_curve / 20.0)[:, None]
+
+    # 3. Gentle fast-window RMS bus leveler (200 ms blocks) to tame intra-chunk spikes within ±1.5 dB
+    sub_block = max(1, int(round(0.20 * sr)))
+    n_sub = max(1, int(math.ceil(n / float(sub_block))))
+    sub_gain_db = np.zeros(n_sub, dtype=np.float32)
+    threshold_db = target_rms_dbfs + 1.5
+    ratio = 3.5
+
+    for si in range(n_sub):
+        b0 = si * sub_block
+        b1 = min(n, b0 + sub_block)
+        rms = float(np.sqrt(np.mean(leveled[b0:b1] ** 2) + 1e-12))
+        if rms > silence_floor_rms:
+            rms_db = 20.0 * math.log10(rms)
+            if rms_db > threshold_db:
+                excess = rms_db - threshold_db
+                sub_gain_db[si] = -(excess - excess / ratio)
+            elif rms_db < target_rms_dbfs - 2.0:
+                deficit = (target_rms_dbfs - 2.0) - rms_db
+                sub_gain_db[si] = min(4.0, deficit * 0.5)
+
+    # Smooth sub-block gain with 1-pole attack/release
+    smooth_sub = np.zeros(n_sub, dtype=np.float32)
+    cur = 0.0
+    for si in range(n_sub):
+        tgt = float(sub_gain_db[si])
+        alpha = 0.65 if tgt < cur else 0.25
+        cur += alpha * (tgt - cur)
+        smooth_sub[si] = cur
+
+    pos = np.linspace(0.0, float(n_sub - 1), n, dtype=np.float32)
+    grid = np.arange(n_sub, dtype=np.float32)
+    fine_gain = np.power(10.0, np.interp(pos, grid, smooth_sub) / 20.0).astype(np.float32)
+
+    return (leveled * fine_gain[:, None]).astype(np.float32)
 
 
 def compute_ducking_envelope(
@@ -91,7 +211,7 @@ def compute_ducking_envelope(
     """Compute sample-accurate linear gain envelope and [0..1] speech blend mask.
 
     Uses 10 ms control blocks smoothed with asymmetric attack/release coefficients
-    and linearly interpolated back to sample rate for fast, click-free automation.
+    and linearly interpolated back to sample rate for smooth, musical voiceover swing.
     """
     block_sec = 0.01
     n_blocks = max(1, int(math.ceil((num_samples / float(sr)) / block_sec)))
@@ -104,7 +224,6 @@ def compute_ducking_envelope(
         if b1 > b0:
             speech_mask[b0:b1] = 1.0
 
-    # Smooth speech mask with asymmetric attack/release one-pole follower
     attack_sec = max(0.01, settings.duck_attack_ms / 1000.0)
     release_sec = max(0.05, settings.duck_release_ms / 1000.0)
     alpha_att = 1.0 - math.exp(-block_sec / attack_sec)
@@ -118,10 +237,8 @@ def compute_ducking_envelope(
         cur += alpha * (target - cur)
         smooth_speech[i] = cur
 
-    # Convert smoothed speech mask to dB attenuation
     duck_db = -settings.duck_depth_db * smooth_speech
 
-    # Add smooth raised-cosine pocket dips around Tab 3 SFX hits
     if settings.sfx_duck_enabled and settings.sfx_duck_db > 0.0 and sfx_timestamps_sec:
         half_width_blocks = max(2, int(round(0.25 / block_sec)))
         for ts in sfx_timestamps_sec:
@@ -135,7 +252,6 @@ def compute_ducking_envelope(
 
     linear_block_gain = np.power(10.0, duck_db / 20.0).astype(np.float32)
 
-    # Interpolate 10 ms control blocks to full sample rate
     block_positions = np.linspace(0.0, float(n_blocks - 1), num_samples, dtype=np.float32)
     grid = np.arange(n_blocks, dtype=np.float32)
     sample_gain = np.interp(block_positions, grid, linear_block_gain).astype(np.float32)
@@ -187,7 +303,6 @@ def _soft_peak_limit(stereo: np.ndarray, ceiling_dbtp: float = -1.5) -> np.ndarr
     peak = float(np.max(np.abs(stereo))) if stereo.size else 0.0
     if peak <= ceiling or peak < 1e-9:
         return stereo
-    # Gentle tanh soft-clipping above ceiling
     return (ceiling * np.tanh(stereo / ceiling)).astype(np.float32)
 
 
@@ -240,7 +355,7 @@ def render_synced_bgm(
     dialogue_lufs: float | None = None,
     build_preview_mix: bool = True,
 ) -> dict[str, object]:
-    """Splice, level-match, dynamically duck, vocal-pocket EQ, and render Track A4 WAV."""
+    """Splice, chunk-level for consistent loudness, duck with voiceover, EQ, and render Track A4 WAV."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -254,19 +369,32 @@ def render_synced_bgm(
             dialogue_lufs = DEFAULT_DIALOGUE_LUFS
 
     stereo, sr = read_stereo_wav_float32(raw_wav_path)
-    arranged = splice_arranged_bgm(
+    arranged_raw = _splice_raw_segments(
         stereo_pcm=stereo,
         sr=sr,
         segments=segments,
         timeline_duration_sec=timeline_duration_sec,
+    )
+
+    # Chunk-level BEFORE fades & ducking so quiet verses and loud drops sit at the exact same volume
+    if settings.chunk_leveling_enabled:
+        arranged_raw = level_bgm_chunks(
+            stereo=arranged_raw,
+            sr=sr,
+            chunk_sec=settings.chunk_sec,
+            target_rms_dbfs=-18.0,
+        )
+
+    arranged = _apply_intro_outro_fades(
+        arranged_raw,
+        sr=sr,
         intro_fade_sec=settings.intro_fade_sec,
         outro_fade_sec=settings.outro_fade_sec,
     )
 
-    # Measure arranged BGM loudness to normalize relative to dialogue
     temp_arranged_wav = out_root / "_arranged_raw.wav"
     write_stereo_wav(temp_arranged_wav, arranged, sample_rate=sr, bit_depth=16)
-    raw_bgm_lufs = measure_integrated_lufs(temp_arranged_wav, fallback_lufs=-14.0)
+    raw_bgm_lufs = measure_integrated_lufs(temp_arranged_wav, fallback_lufs=-18.0)
 
     target_pause_lufs = dialogue_lufs + settings.base_level_db
     static_gain_db = float(np.clip(target_pause_lufs - raw_bgm_lufs, -36.0, 12.0))
@@ -280,7 +408,6 @@ def render_synced_bgm(
         settings=settings,
     )
 
-    # Speech-gated Vocal-Pocket EQ blend
     processed = arranged
     if settings.vocal_pocket_eq and settings.vocal_pocket_db < -0.1:
         scooped_wav = out_root / "_arranged_scooped.wav"

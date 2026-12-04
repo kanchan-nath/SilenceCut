@@ -734,6 +734,20 @@ local function handle_apply_bgm(payload)
   local rec_frame = tl_start_frame + math.floor(offset_sec * tl_fps + 0.5)
   local end_frame = _get_audio_clip_end_frame(mpi, payload, tl_fps)
 
+  -- Hard-clamp BGM clip so it NEVER extends past the last video clip on Track V1
+  local v_items = tl:GetItemListInTrack("video", 1) or {}
+  local max_v1_end = 0
+  for _, vit in ipairs(v_items) do
+    local ve = safe_num(vit:GetEnd(), 0)
+    if ve > max_v1_end then max_v1_end = ve end
+  end
+  if max_v1_end > rec_frame then
+    local max_allowed = math.max(1, math.floor(max_v1_end - rec_frame) - 1)
+    if end_frame > max_allowed then
+      end_frame = max_allowed
+    end
+  end
+
   local clip_info = {
     mediaPoolItem = mpi,
     mediaType = 2,
@@ -780,11 +794,170 @@ local function handle_apply_bgm(payload)
   }
 end
 
+local function handle_apply_voice(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local file_path = safe_str(payload.filePath, "")
+  if #file_path == 0 then error("filePath is required.") end
+
+  local bin_name = safe_str(payload.binName, "SilenceCut_Voice")
+  if #bin_name == 0 then bin_name = "SilenceCut_Voice" end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timelineFps, 24.0))
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local track_idx = math.max(2, math.floor(safe_num(payload.trackIndex, 2)))
+
+  local prev_folder = nil
+  pcall(function() prev_folder = mp:GetCurrentFolder() end)
+  local voice_bin = _find_or_create_bin(mp, bin_name)
+  if voice_bin then
+    pcall(function() mp:SetCurrentFolder(voice_bin) end)
+  end
+
+  local cur_a_tracks = safe_num(tl:GetTrackCount("audio"), 1)
+  while cur_a_tracks < track_idx do
+    local ok_add, added = pcall(function() return tl:AddTrack("audio", "mono") end)
+    if not ok_add or not added then
+      pcall(function() return tl:AddTrack("audio") end)
+    end
+    cur_a_tracks = cur_a_tracks + 1
+  end
+
+  local removed_prev = 0
+  if payload.replaceExisting == true then
+    local existing_items = tl:GetItemListInTrack("audio", track_idx) or {}
+    local to_delete = {}
+    for _, item in ipairs(existing_items) do
+      local ok_n, nm = pcall(function() return item:GetName() end)
+      if ok_n and nm and tostring(nm):find("SilenceCut_Voice", 1, true) then
+        to_delete[#to_delete + 1] = item
+      end
+    end
+    if #to_delete > 0 then
+      local ok_del, deleted = pcall(function() return tl:DeleteClips(to_delete, false) end)
+      if ok_del and deleted then
+        removed_prev = #to_delete
+      end
+    end
+  end
+
+  local imported = mp:ImportMedia({ file_path }) or {}
+  local mpi = imported[1]
+  if not mpi then
+    local _, by_path = collect_media_lookup(mp, tl)
+    mpi = by_path[file_path]
+  end
+  if not mpi then
+    if prev_folder then pcall(function() mp:SetCurrentFolder(prev_folder) end) end
+    error("Failed to import enhanced voice WAV into MediaPool: " .. file_path)
+  end
+
+  local offset_sec = math.max(0.0, safe_num(payload.offsetSec, 0.0))
+  local rec_frame = tl_start_frame + math.floor(offset_sec * tl_fps + 0.5)
+  local end_frame = _get_audio_clip_end_frame(mpi, payload, tl_fps)
+
+  local clip_info = {
+    mediaPoolItem = mpi,
+    mediaType = 2,
+    trackIndex = track_idx,
+    recordFrame = rec_frame,
+    startFrame = 0,
+    endFrame = end_frame,
+  }
+  local ok_app, items = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
+  local placed = (ok_app and type(items) == "table" and items[1]) and 1 or 0
+
+  local source_track_idx = math.max(1, math.floor(safe_num(payload.sourceTrackIndex, 1)))
+  local muted_source = false
+  if placed > 0 and payload.muteOriginalTrack == true and track_idx ~= source_track_idx then
+    local ok_m, res_m = pcall(function() return tl:SetTrackEnable("audio", source_track_idx, false) end)
+    if ok_m and res_m then
+      muted_source = true
+    end
+  end
+
+  if prev_folder then
+    pcall(function() mp:SetCurrentFolder(prev_folder) end)
+  end
+
+  if placed == 0 then
+    error("AppendToTimeline failed for enhanced voice clip on Track A" .. tostring(track_idx))
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    bin_name = bin_name,
+    source_track_index = source_track_idx,
+    track_index = track_idx,
+    placed_clips = placed,
+    removed_previous = removed_prev,
+    muted_original_track = muted_source,
+    timeline_start_frame = tl_start_frame,
+    timeline_fps = tl_fps,
+  }
+end
+
+local function handle_get_audio_track_snapshot(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local audio_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+  local track_idx = math.max(1, math.floor(safe_num(payload.track_index, 1)))
+  local a_items = tl:GetItemListInTrack("audio", track_idx) or {}
+  local items = json.arr({})
+
+  for idx, it in ipairs(a_items) do
+    local mpi = it:GetMediaPoolItem()
+    local props = mpi and mpi:GetClipProperty() or {}
+    if type(props) ~= "table" then props = {} end
+    local media_id = ""
+    if mpi then
+      local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+      if ok_id and mid ~= nil then media_id = safe_str(mid, "") end
+    end
+    local clip_fps = safe_num(props["FPS"], tl_fps)
+    if clip_fps <= 0 then clip_fps = tl_fps end
+    local file_path = safe_str(props["File Path"], "")
+    local s_frame = safe_num(it:GetStart(), tl_start_frame)
+    local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+
+    items[#items + 1] = {
+      clip_index = idx - 1,
+      media_pool_item_id = media_id,
+      name = safe_str(it:GetName(), "Audio Clip " .. idx),
+      file_path = file_path,
+      tl_start = (s_frame - tl_start_frame) / tl_fps,
+      tl_end = (e_frame - tl_start_frame) / tl_fps,
+      src_start_frame = safe_num(it:GetSourceStartFrame(), 0),
+      src_end_frame = safe_num(it:GetSourceEndFrame(), 0),
+      clip_fps = clip_fps,
+    }
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    track_index = track_idx,
+    audio_track_count = audio_track_count,
+    items = items,
+  }
+end
+
 local function dispatch_command(cmd)
   local action = cmd.action
   local payload = cmd.payload or {}
   if action == "get_timeline_snapshot" then
     return handle_get_timeline_snapshot()
+  elseif action == "get_audio_track_snapshot" then
+    return handle_get_audio_track_snapshot(payload)
   elseif action == "create_cut_timeline" then
     return handle_create_cut_timeline(payload)
   elseif action == "insert_captions" then
@@ -793,6 +966,8 @@ local function dispatch_command(cmd)
     return handle_apply_sfx(payload)
   elseif action == "apply_bgm" then
     return handle_apply_bgm(payload)
+  elseif action == "apply_voice" then
+    return handle_apply_voice(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end

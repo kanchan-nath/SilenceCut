@@ -44,56 +44,62 @@ const PRESET_CONFIGS: Record<
 > = {
   clean_commentary: {
     label: "Clean Commentary",
-    desc: "-24 dB under voice · Vocal EQ ON",
+    desc: "Steady bed · Gentle -5.5 dB swing",
     settings: {
       preset: "clean_commentary",
-      base_level_db: -15.0,
-      duck_depth_db: 9.0,
+      base_level_db: -17.0,
+      duck_depth_db: 5.5,
       duck_attack_ms: 65,
-      duck_release_ms: 500,
+      duck_release_ms: 550,
       duck_lookahead_ms: 80,
+      chunk_leveling_enabled: true,
+      chunk_sec: 2.0,
       vocal_pocket_eq: true,
       vocal_pocket_db: -4.5,
       sfx_duck_enabled: true,
-      sfx_duck_db: 3.5,
-      peak_sync_enabled: true,
-      intro_fade_sec: 0.25,
-      outro_fade_sec: 2.2,
-    },
-  },
-  dynamic_youtube: {
-    label: "Dynamic YouTube",
-    desc: "Peak-synced drops · Smooth ducking",
-    settings: {
-      preset: "dynamic_youtube",
-      base_level_db: -14.0,
-      duck_depth_db: 10.0,
-      duck_attack_ms: 60,
-      duck_release_ms: 450,
-      duck_lookahead_ms: 80,
-      vocal_pocket_eq: true,
-      vocal_pocket_db: -4.5,
-      sfx_duck_enabled: true,
-      sfx_duck_db: 3.5,
+      sfx_duck_db: 3.0,
       peak_sync_enabled: true,
       intro_fade_sec: 0.25,
       outro_fade_sec: 2.0,
     },
   },
+  dynamic_youtube: {
+    label: "Dynamic YouTube",
+    desc: "Chunk-leveled · Musical voice swing",
+    settings: {
+      preset: "dynamic_youtube",
+      base_level_db: -16.0,
+      duck_depth_db: 6.0,
+      duck_attack_ms: 60,
+      duck_release_ms: 500,
+      duck_lookahead_ms: 80,
+      chunk_leveling_enabled: true,
+      chunk_sec: 2.0,
+      vocal_pocket_eq: true,
+      vocal_pocket_db: -4.5,
+      sfx_duck_enabled: true,
+      sfx_duck_db: 3.0,
+      peak_sync_enabled: true,
+      intro_fade_sec: 0.25,
+      outro_fade_sec: 1.8,
+    },
+  },
   high_energy_shorts: {
     label: "High-Energy Shorts",
-    desc: "Punchy hook drop · Fast release",
+    desc: "Even punchy bed · Fast swing",
     settings: {
       preset: "high_energy_shorts",
-      base_level_db: -11.5,
-      duck_depth_db: 8.5,
+      base_level_db: -14.0,
+      duck_depth_db: 5.5,
       duck_attack_ms: 45,
-      duck_release_ms: 320,
+      duck_release_ms: 360,
       duck_lookahead_ms: 70,
+      chunk_leveling_enabled: true,
+      chunk_sec: 1.5,
       vocal_pocket_eq: true,
       vocal_pocket_db: -4.0,
       sfx_duck_enabled: true,
-      sfx_duck_db: 3.0,
+      sfx_duck_db: 2.5,
       peak_sync_enabled: true,
       intro_fade_sec: 0.15,
       outro_fade_sec: 1.2,
@@ -101,21 +107,23 @@ const PRESET_CONFIGS: Record<
   },
   flat_lofi: {
     label: "Flat Lo-Fi / Ambient",
-    desc: "Continuous groove · No aggressive cuts",
+    desc: "Continuous leveled groove · Subtle",
     settings: {
       preset: "flat_lofi",
-      base_level_db: -16.0,
-      duck_depth_db: 7.5,
+      base_level_db: -17.5,
+      duck_depth_db: 4.5,
       duck_attack_ms: 90,
       duck_release_ms: 650,
       duck_lookahead_ms: 90,
+      chunk_leveling_enabled: true,
+      chunk_sec: 2.5,
       vocal_pocket_eq: true,
       vocal_pocket_db: -3.5,
       sfx_duck_enabled: true,
-      sfx_duck_db: 2.5,
+      sfx_duck_db: 2.0,
       peak_sync_enabled: false,
       intro_fade_sec: 0.4,
-      outro_fade_sec: 2.5,
+      outro_fade_sec: 2.0,
     },
   },
 };
@@ -164,7 +172,28 @@ export function AutoBgmPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Seed speech intervals from Tab 1 analysis if present
+  const autoPulledRef = useRef(false);
+
+  // Auto-pull real Resolve timeline length & speech intervals when Tab 4 opens
+  useEffect(() => {
+    if (!bridgeConnected || autoPulledRef.current) return;
+    autoPulledRef.current = true;
+    fetchResolveSfxContext()
+      .then((ctx) => {
+        const intervals = ctx.speech_intervals || [];
+        const cuts = ctx.cut_boundaries_sec || [];
+        if (intervals.length > 0) setSpeechIntervals(intervals);
+        if (cuts.length > 0) setSfxTimestamps(cuts);
+        if (ctx.timeline_start_frame) setTimelineStartFrame(ctx.timeline_start_frame);
+        const maxEnd = intervals.reduce((acc, iv) => Math.max(acc, iv.end_sec), 0);
+        if (maxEnd > 0.5) setTimelineDurationSec(Number(maxEnd.toFixed(2)));
+      })
+      .catch(() => {
+        autoPulledRef.current = false;
+      });
+  }, [bridgeConnected]);
+
+  // Fallback seed from Tab 1 analysis if Resolve hasn't populated intervals
   useEffect(() => {
     if (!analysis || speechIntervals.length > 0) return;
     if (analysis.kept_segments && analysis.kept_segments.length > 0) {
@@ -627,6 +656,16 @@ export function AutoBgmPanel({
           </div>
 
           <div className="space-y-1.5 pt-1 text-zinc-300">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={settings.chunk_leveling_enabled}
+                onChange={(e) =>
+                  setSettings((s) => ({ ...s, chunk_leveling_enabled: e.target.checked }))
+                }
+              />
+              Consistent chunk volume leveling (no loud/quiet jumps)
+            </label>
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"

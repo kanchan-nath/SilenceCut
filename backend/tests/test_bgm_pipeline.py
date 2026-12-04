@@ -18,6 +18,7 @@ from app.core.bgm_analyzer import (
 from app.core.bgm_arranger import detect_video_anchors, plan_bgm_arrangement
 from app.core.bgm_mixer import (
     compute_ducking_envelope,
+    level_bgm_chunks,
     render_synced_bgm,
     splice_arranged_bgm,
 )
@@ -344,3 +345,91 @@ def test_bgm_api_endpoints_upload_plan_render_and_stream(tmp_path: Path) -> None
     assert stream_res.status_code == 200
     assert stream_res.headers["content-type"].startswith("audio/wav")
     assert len(stream_res.content) > 1000
+
+
+def test_level_bgm_chunks_flattens_20db_quiet_loud_swings() -> None:
+    """Chunk leveling must flatten a 20 dB quiet/loud/quiet/loud track to within 2.2 dB."""
+    sr = BGM_SAMPLE_RATE
+    dur_sec = 16.0
+    n = int(dur_sec * sr)
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    tone = np.sin(2.0 * math.pi * 220.0 * t) + 0.5 * np.sin(2.0 * math.pi * 440.0 * t)
+
+    # Massive 20 dB volume swings: 0-4s quiet, 4-8s loud, 8-12s quiet, 12-16s loud
+    env = np.full(n, 0.05, dtype=np.float32)
+    env[(t >= 4.0) & (t < 8.0)] = 0.50
+    env[(t >= 12.0) & (t < 16.0)] = 0.50
+    stereo = np.stack([tone * env, tone * env], axis=1)
+
+    leveled = level_bgm_chunks(stereo, sr=sr, chunk_sec=2.0, target_rms_dbfs=-18.0)
+
+    section_rms_db = []
+    for s0, s1 in [(1.0, 3.0), (5.0, 7.0), (9.0, 11.0), (13.0, 15.0)]:
+        seg = leveled[int(s0 * sr) : int(s1 * sr)]
+        rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+        section_rms_db.append(20.0 * math.log10(rms))
+
+    spread_db = max(section_rms_db) - min(section_rms_db)
+    assert spread_db <= 2.2, f"Expected consistent volume within 2.2 dB, got {spread_db:.2f} dB ({section_rms_db})"
+
+
+def test_render_synced_bgm_exact_timeline_duration_and_consistent_voiceover_swing(
+    tmp_path: Path,
+) -> None:
+    """Rendered BGM must match exact timeline length (no overhang), stay uniform across
+    loud/quiet source chunks during speech, and gently swell during pauses.
+    """
+    bgm_wav = _make_synthetic_dynamic_bgm(tmp_path / "uneven.wav", duration_sec=16.0)
+    analysis = analyze_bgm_track(bgm_wav)
+
+    target_dur = 13.75
+    speech = [
+        TimeInterval(start_sec=0.5, end_sec=3.5),
+        TimeInterval(start_sec=5.5, end_sec=8.5),
+        TimeInterval(start_sec=10.5, end_sec=13.0),
+    ]
+    segments, _, _, _, _ = plan_bgm_arrangement(
+        analysis=analysis,
+        timeline_duration_sec=target_dur,
+        speech_intervals=speech,
+        sfx_timestamps_sec=[],
+        manual_anchors=[],
+        settings=BgmMixSettings(
+            preset="dynamic_youtube",
+            peak_sync_enabled=False,
+            chunk_leveling_enabled=True,
+            duck_depth_db=6.0,
+            outro_fade_sec=0.6,
+        ),
+    )
+
+    res = render_synced_bgm(
+        raw_wav_path=bgm_wav,
+        out_dir=tmp_path / "out_exact",
+        segments=segments,
+        timeline_duration_sec=target_dur,
+        speech_intervals=speech,
+        sfx_timestamps_sec=[],
+        settings=BgmMixSettings(
+            preset="dynamic_youtube",
+            peak_sync_enabled=False,
+            chunk_leveling_enabled=True,
+            duck_depth_db=6.0,
+            outro_fade_sec=0.6,
+        ),
+        build_preview_mix=False,
+    )
+
+    assert res["duration_sec"] == pytest.approx(target_dur, abs=0.01)
+    rendered, sr = read_stereo_wav_float32(Path(str(res["rendered_bgm_path"])))
+    assert rendered.shape[0] == int(round(target_dur * sr))
+
+    # Speech window 1 (quiet source) vs Speech window 2 (loud source) should have consistent volume
+    sp1 = float(np.sqrt(np.mean(rendered[int(1.2 * sr) : int(2.8 * sr)] ** 2) + 1e-12))
+    sp2 = float(np.sqrt(np.mean(rendered[int(6.2 * sr) : int(7.8 * sr)] ** 2) + 1e-12))
+    diff_db = abs(20.0 * math.log10(sp1 / sp2))
+    assert diff_db <= 2.5, f"Speech BGM loudness jumped by {diff_db:.2f} dB across quiet/loud source chunks"
+
+    # Pause window [4.0s-5.0s] should gently swell above speech ("swing" with voiceover)
+    pause = float(np.sqrt(np.mean(rendered[int(4.1 * sr) : int(5.0 * sr)] ** 2) + 1e-12))
+    assert pause > max(sp1, sp2) * 1.25

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+STOPPER="$APP_DIR/scripts/stop_all.sh"
+
+if ! output="$("$STOPPER" 2>&1)"; then
+  escaped="${output//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  osascript -e "display alert \"Stop SilenceCut Failed\" message \"$escaped\" as critical" >/dev/null 2>&1 || true
+  exit 1
+fi

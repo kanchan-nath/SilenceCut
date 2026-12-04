@@ -17,9 +17,12 @@ MIN_AVAILABLE_RAM_MB = 2500
 CRITICAL_MIN_RAM_MB = 1400
 PROOFREAD_MIN_RAM_MB = 2800
 
-# Local Apple Silicon mlx-whisper models (default: large-v3-turbo-q4 ~1 GB RAM, auto-steps down to small if tight)
+# Local Apple Silicon mlx-whisper models (tiny/base for Cool Cloud-SRT mode, small, large-v3-turbo-q4)
 DEFAULT_WHISPER_MODEL_KEY = "large-v3-turbo-q4"
+LIGHT_WHISPER_MODEL_KEYS: tuple[str, ...] = ("tiny", "base", "small")
 SUPPORTED_WHISPER_MODELS: dict[str, str] = {
+    "tiny": "mlx-community/whisper-tiny-mlx",
+    "base": "mlx-community/whisper-base-mlx",
     "small": "mlx-community/whisper-small-mlx",
     "large-v3-turbo-q4": "mlx-community/whisper-large-v3-turbo-q4",
 }

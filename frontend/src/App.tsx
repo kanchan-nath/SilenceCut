@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -8,16 +8,20 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  Download,
   FileText,
   Gauge,
   HardDrive,
   HeartPulse,
+  Mic,
   Music,
   RefreshCw,
   RotateCcw,
   Scissors,
   SlidersHorizontal,
+  Snowflake,
   Sparkles,
+  Upload,
   Volume2,
   Wand2,
   Zap,
@@ -36,7 +40,9 @@ import { AutoBgmPanel } from "./components/AutoBgmPanel";
 import { AutoSfxPanel } from "./components/AutoSfxPanel";
 import { CaptionPreview } from "./components/CaptionPreview";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
+import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
 import { WaveformViewer } from "./components/WaveformViewer";
+import { applyCorrectedSrtToCues, exportCuesToSrt } from "./srtUtils";
 import type {
   AccuracyPipelineParams,
   AccuracyPipelineReport,
@@ -50,6 +56,7 @@ import type {
   SilenceMode,
   SilenceParams,
   SilencePreset,
+  WhisperModelKey,
   WordTiming,
 } from "./types";
 
@@ -123,7 +130,7 @@ function estimateWordWeight(word: string): number {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<"silence" | "captions" | "sfx" | "bgm">("silence");
+  const [tab, setTab] = useState<"silence" | "captions" | "sfx" | "bgm" | "voice">("silence");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [sourceMode, setSourceMode] = useState<"resolve_timeline" | "file">("resolve_timeline");
   const [filePath, setFilePath] = useState("");
@@ -138,11 +145,12 @@ export default function App() {
   const [focusedPauseIndex, setFocusedPauseIndex] = useState<number | null>(null);
 
   // Captions & 3-Stage Accuracy Pipeline state
-  const [modelKey, setModelKey] = useState<"small" | "large-v3-turbo-q4">("large-v3-turbo-q4");
+  const [coolCloudSrtMode, setCoolCloudSrtMode] = useState(true);
+  const [modelKey, setModelKey] = useState<WhisperModelKey>("base");
   const [language, setLanguage] = useState("");
   const [chunking, setChunking] = useState<ChunkingParams>(DEFAULT_CHUNKING);
   const [style, setStyle] = useState<CaptionStyle>(DEFAULT_STYLE);
-  const [speechClarityFilter, setSpeechClarityFilter] = useState(true);
+  const [speechClarityFilter, setSpeechClarityFilter] = useState(false);
   const [videoTopic, setVideoTopic] = useState("");
   const [glossaryText, setGlossaryText] = useState<string>(() => {
     try {
@@ -163,6 +171,7 @@ export default function App() {
   const [transcribingStage, setTranscribingStage] = useState("Extracting audio...");
   const [selectedCueIdx, setSelectedCueIdx] = useState(0);
   const [trackIndex, setTrackIndex] = useState(2);
+  const srtInputRef = useRef<HTMLInputElement | null>(null);
 
   // UX feedback
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -222,19 +231,26 @@ export default function App() {
     }
   }, [glossaryText]);
 
-  // Animated stage cycling while 3-stage accuracy caption transcription runs
+  // Animated stage cycling while caption transcription runs
   useEffect(() => {
     if (!isTranscribing) return;
-    const stages = [
-      speechClarityFilter
-        ? "Stage 1: Running ASR speech clarity pre-filter (85 Hz HPF + denoise + 3 kHz boost)..."
-        : "Extracting 16 kHz mono audio...",
-      `Stage 2: Context-primed mlx-whisper (${modelKey})...`,
-      "Snapping word edges to 10ms RMS voice energy...",
-      enableAiProofread
-        ? "Stage 3: Running Glossary + Script Snap + Local AI Proofread (Qwen2.5-3B)..."
-        : "Stage 3: Running Phonetic Glossary + Script Snap & confidence flagging...",
-    ];
+    const stages = coolCloudSrtMode
+      ? [
+          "Stitching all timeline clips into 1 single 16 kHz WAV (zero per-clip reloads)...",
+          `Cool Mode: Single-pass greedy mlx-whisper (${modelKey}, temp=0.0)...`,
+          "Snapping word edges to 10ms RMS voice energy...",
+          "Ready for Export .srt → Claude cleanup...",
+        ]
+      : [
+          speechClarityFilter
+            ? "Stage 1: Stitching timeline & running ASR speech clarity pre-filter..."
+            : "Stitching timeline clips into 1 single 16 kHz WAV...",
+          `Stage 2: Context-primed mlx-whisper (${modelKey})...`,
+          "Snapping word edges to 10ms RMS voice energy...",
+          enableAiProofread
+            ? "Stage 3: Running Glossary + Script Snap + Local AI Proofread (Qwen2.5-3B)..."
+            : "Stage 3: Running Phonetic Glossary + Script Snap & confidence flagging...",
+        ];
     let idx = 0;
     setTranscribingStage(stages[0]);
     const id = window.setInterval(() => {
@@ -242,7 +258,7 @@ export default function App() {
       setTranscribingStage(stages[idx]);
     }, 1150);
     return () => window.clearInterval(id);
-  }, [isTranscribing, modelKey, speechClarityFilter, enableAiProofread]);
+  }, [isTranscribing, coolCloudSrtMode, modelKey, speechClarityFilter, enableAiProofread]);
 
   const savedPercent = useMemo(() => {
     if (!analysis || analysis.duration_sec <= 0) return 0;
@@ -359,12 +375,23 @@ export default function App() {
     }
   };
 
+  const toggleCoolCloudSrtMode = (enabled: boolean) => {
+    setCoolCloudSrtMode(enabled);
+    if (enabled) {
+      setModelKey((prev) => (prev === "tiny" ? "tiny" : "base"));
+      setSpeechClarityFilter(false);
+      setEnableAiProofread(false);
+    } else {
+      setSpeechClarityFilter(true);
+    }
+  };
+
   const buildAccuracyParams = (): AccuracyPipelineParams => ({
-    speech_clarity_filter: speechClarityFilter,
+    speech_clarity_filter: coolCloudSrtMode ? false : speechClarityFilter,
     topic: videoTopic.trim() || null,
     glossary: parseGlossaryText(glossaryText),
     reference_script: referenceScript.trim() || null,
-    enable_ai_proofread: enableAiProofread,
+    enable_ai_proofread: coolCloudSrtMode ? false : enableAiProofread,
     low_confidence_threshold: LOW_CONFIDENCE_THRESHOLD,
   });
 
@@ -373,9 +400,11 @@ export default function App() {
     setSuccessMsg(null);
     setIsTranscribing(true);
     setBusyLabel(
-      enableAiProofread
-        ? `Running 3-Stage Accuracy Pipeline (${modelKey} + Qwen2.5-3B AI Proofread)...`
-        : `Running 3-Stage Accuracy Pipeline (${modelKey} + Glossary/Script Snap)...`
+      coolCloudSrtMode
+        ? `Running Cool / Cloud-SRT Mode (${modelKey} · 1-pass stitched, low M2 heat)...`
+        : enableAiProofread
+          ? `Running 3-Stage Accuracy Pipeline (${modelKey} + Qwen2.5-3B AI Proofread)...`
+          : `Running 3-Stage Accuracy Pipeline (${modelKey} + Glossary/Script Snap)...`
     );
     try {
       const res = await transcribeCaptions({
@@ -384,6 +413,7 @@ export default function App() {
         model_key: modelKey,
         language: language.trim() || null,
         fps,
+        low_power_mode: coolCloudSrtMode,
         chunking,
         accuracy: buildAccuracyParams(),
       });
@@ -400,8 +430,12 @@ export default function App() {
       const syncNote = res.sync_stats
         ? ` · Sync ${res.sync_stats.sync_score ?? 100}% (${res.sync_stats.avg_wpm ?? 0} WPM)`
         : "";
+      const stitchNote = res.single_pass_stitched
+        ? ` · 1-pass stitched (${res.clips_stitched ?? 1} clips)`
+        : "";
+      const coolNote = res.low_power_mode ? " · Cool Mode" : "";
       setSuccessMsg(
-        `Transcribed ${res.words.length} words into ${res.cues.length} cues (${res.model_key}, ${res.language})${syncNote}${fixNote}.${res.warning ? ` Note: ${res.warning}` : ""}`
+        `Transcribed ${res.words.length} words into ${res.cues.length} cues (${res.model_key}, ${res.language})${stitchNote}${coolNote}${syncNote}${fixNote}.${res.warning ? ` Note: ${res.warning}` : ""}`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -540,6 +574,44 @@ export default function App() {
         return { ...c, words: nextWords, text: nextWords.map((w) => w.text).join(" ") };
       })
     );
+  };
+
+  const handleExportSrt = () => {
+    if (!cues.length) return;
+    setErrorMsg(null);
+    const srtContent = exportCuesToSrt(cues);
+    const blob = new Blob([srtContent], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const baseName = (health?.bridge.timeline_name || analysis?.timeline_name || "SilenceCut_Captions")
+      .replace(/[^a-zA-Z0-9_-]+/g, "_");
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${baseName}.srt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setSuccessMsg(
+      `Exported ${cues.length} cues to ${baseName}.srt. Fix any words in your cloud AI (keep timestamps) and click Import .srt to apply.`
+    );
+  };
+
+  const handleImportSrtFile = async (file: File) => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const rawText = await file.text();
+      const imported = applyCorrectedSrtToCues(rawText, cues);
+      setCues(imported.cues);
+      setWords(imported.words);
+      setSelectedCueIdx(0);
+      setOnlyLowConfidenceCues(false);
+      setSuccessMsg(
+        `Imported "${file.name}": loaded ${imported.cues.length} cues (${imported.updatedWordCount} words updated, word-level pop-up timings preserved).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleApplyCaptions = async () => {
@@ -702,6 +774,18 @@ export default function App() {
             >
               <Music className="h-4 w-4" />
               4. Auto-BGM
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("voice")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "voice"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Mic className="h-4 w-4" />
+              5. Voice Enhancer
             </button>
           </div>
 
@@ -1145,17 +1229,50 @@ export default function App() {
                 </span>
               </div>
 
+              {/* Cool / Cloud-SRT Mode (M2 Low Heat) */}
+              <div
+                className={`rounded-xl border p-3 text-xs transition ${
+                  coolCloudSrtMode
+                    ? "border-sky-400/50 bg-sky-500/10 text-sky-100"
+                    : "border-zinc-800 bg-zinc-950/60 text-zinc-300"
+                }`}
+              >
+                <label className="flex cursor-pointer items-start justify-between gap-2">
+                  <span className="space-y-0.5">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-sky-300">
+                      <Snowflake className="h-3.5 w-3.5" />
+                      Cool / Cloud-SRT Mode (M2 Low Heat)
+                    </span>
+                    <span className="block text-[10px] text-zinc-400">
+                      1-pass stitched timeline · greedy decode (no 5× GPU retries) · skips local AI/denoise. Pair with Export .srt → Claude.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={coolCloudSrtMode}
+                    onChange={(e) => toggleCoolCloudSrtMode(e.target.checked)}
+                    className="mt-1 h-4 w-4 rounded border-sky-400/50 bg-zinc-950 accent-sky-400"
+                  />
+                </label>
+              </div>
+
               <div className="space-y-2 text-xs">
                 <label className="block text-zinc-300">Whisper Model (Apple Silicon Metal)</label>
                 <select
                   value={modelKey}
-                  onChange={(e) => setModelKey(e.target.value as "small" | "large-v3-turbo-q4")}
+                  onChange={(e) => setModelKey(e.target.value as WhisperModelKey)}
                   className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-zinc-200"
                 >
-                  <option value="large-v3-turbo-q4">
-                    whisper-large-v3-turbo-q4 (~1.0 GB RAM · Default / Hinglish)
+                  <option value="tiny">
+                    whisper-tiny-mlx (~75 MB RAM · Coolest / 8× Faster · Best with Claude .srt)
                   </option>
-                  <option value="small">whisper-small-mlx (~500 MB RAM · Ultra-Light)</option>
+                  <option value="base">
+                    whisper-base-mlx (~150 MB RAM · Cool &amp; Balanced · Best with Claude .srt)
+                  </option>
+                  <option value="small">whisper-small-mlx (~500 MB RAM · Light)</option>
+                  <option value="large-v3-turbo-q4">
+                    whisper-large-v3-turbo-q4 (~1.0 GB RAM · Heavy / Hinglish)
+                  </option>
                 </select>
               </div>
 
@@ -1558,7 +1675,37 @@ export default function App() {
                       </button>
                     )}
                   </div>
-                  <div className="flex items-center gap-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      disabled={!cues.length}
+                      onClick={handleExportSrt}
+                      title="Download .srt to fix words in ChatGPT / Claude / Gemini"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-40"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Export .srt
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => srtInputRef.current?.click()}
+                      title="Upload your corrected .srt file to update caption words while keeping pop-up timings"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-500/10 px-2.5 py-1.5 text-xs font-medium text-purple-200 hover:bg-purple-500/20"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Import .srt
+                    </button>
+                    <input
+                      ref={srtInputRef}
+                      type="file"
+                      accept=".srt,text/plain"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleImportSrtFile(f);
+                        e.target.value = "";
+                      }}
+                    />
                     <label className="flex items-center gap-1.5 text-zinc-400">
                       Track:
                       <select
@@ -1585,7 +1732,7 @@ export default function App() {
 
                 {cues.length === 0 ? (
                   <p className="py-6 text-center text-xs text-zinc-500">
-                    Click <strong>Transcribe &amp; Sync</strong> to generate editable voice-synced pop-up cues.
+                    Click <strong>Transcribe &amp; Sync</strong> to generate editable voice-synced pop-up cues, or click <strong>Import .srt</strong> to load a corrected subtitle file.
                   </p>
                 ) : (
                   <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
@@ -1746,6 +1893,21 @@ export default function App() {
             fps={fps}
             bridgeConnected={bridgeConnected}
             analysis={analysis}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 5: VOICE ENHANCER */}
+        {tab === "voice" && (
+          <VoiceEnhancerPanel
+            sourceMode={sourceMode}
+            filePath={filePath}
+            fps={fps}
+            bridgeConnected={bridgeConnected}
             busyLabel={busyLabel}
             onBusyChange={setBusyLabel}
             onError={setErrorMsg}

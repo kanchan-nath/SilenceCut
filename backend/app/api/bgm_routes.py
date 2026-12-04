@@ -9,7 +9,11 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
-from app.bridge.manager import bridge_manager
+from app.bridge.manager import (
+    BridgeExecutionError,
+    BridgeUnavailableError,
+    bridge_manager,
+)
 from app.config import TEMP_ROOT
 from app.core.bgm_analyzer import (
     BgmAnalysisResult,
@@ -95,15 +99,56 @@ async def upload_bgm_track(
     )
 
 
+async def _resolve_timeline_bounds() -> tuple[float | None, list[dict[str, float]], list[float]]:
+    """Query active Resolve timeline V1 end duration, speech intervals, and cut boundaries."""
+    if not bridge_manager.is_connected():
+        return None, [], []
+    try:
+        snapshot = await bridge_manager.execute_command("get_timeline_snapshot", {}, timeout_sec=10.0)
+    except (BridgeUnavailableError, BridgeExecutionError):
+        return None, [], []
+
+    items = snapshot.get("items") or []
+    max_end = 0.0
+    speech: list[dict[str, float]] = []
+    cuts: list[float] = []
+    for idx, item in enumerate(items):
+        tl_start = float(item.get("tl_start") or 0.0)
+        tl_end = float(item.get("tl_end") or 0.0)
+        if tl_end > max_end:
+            max_end = tl_end
+        if tl_end > tl_start:
+            speech.append({"start_sec": round(tl_start, 3), "end_sec": round(tl_end, 3)})
+        if idx < len(items) - 1 and tl_end > 0.2:
+            cuts.append(round(tl_end, 3))
+    return (round(max_end, 4) if max_end > 0.5 else None), speech, cuts
+
+
 @router.post("/plan", response_model=BgmPlanResponse)
 async def create_bgm_plan(payload: BgmPlanRequest) -> BgmPlanResponse:
-    """Generate a peak-synced, bar-quantized BGM arrangement aligned with voiceover and SFX."""
+    """Generate a peak-synced, bar-quantized BGM arrangement clamped to the exact video timeline."""
     analysis = _get_or_analyze(payload.bgm_id, payload.raw_wav_path)
+
+    effective_duration = payload.timeline_duration_sec
+    speech_intervals = list(payload.speech_intervals)
+    sfx_timestamps = list(payload.sfx_timestamps_sec)
+
+    if payload.clamp_to_timeline and bridge_manager.is_connected():
+        tl_dur, tl_speech, tl_cuts = await _resolve_timeline_bounds()
+        if tl_dur is not None:
+            effective_duration = tl_dur
+        if not speech_intervals and tl_speech:
+            from app.core.sfx_schemas import TimeInterval
+
+            speech_intervals = [TimeInterval(**iv) for iv in tl_speech]
+        if not sfx_timestamps and tl_cuts:
+            sfx_timestamps = tl_cuts
+
     segments, sync_anchors, energy_tl, duck_curve, markers = plan_bgm_arrangement(
         analysis=analysis,
-        timeline_duration_sec=payload.timeline_duration_sec,
-        speech_intervals=payload.speech_intervals,
-        sfx_timestamps_sec=payload.sfx_timestamps_sec,
+        timeline_duration_sec=effective_duration,
+        speech_intervals=speech_intervals,
+        sfx_timestamps_sec=sfx_timestamps,
         manual_anchors=payload.manual_anchors,
         settings=payload.settings,
         timeline_fps=payload.timeline_fps,
@@ -112,7 +157,7 @@ async def create_bgm_plan(payload: BgmPlanRequest) -> BgmPlanResponse:
         job_id=payload.job_id,
         bgm_id=payload.bgm_id,
         bpm=analysis.bpm,
-        timeline_duration_sec=payload.timeline_duration_sec,
+        timeline_duration_sec=effective_duration,
         segments=segments,
         sync_anchors=sync_anchors,
         energy_curve_timeline=energy_tl,
@@ -124,16 +169,31 @@ async def create_bgm_plan(payload: BgmPlanRequest) -> BgmPlanResponse:
 
 @router.post("/render", response_model=BgmRenderResponse)
 async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
-    """Render the peak-synced, ducked, vocal-pocket-EQ'd BGM WAV and optionally apply to Track A4."""
+    """Render the chunk-leveled, ducked, vocal-pocket-EQ'd BGM WAV and optionally apply to Track A4."""
+    effective_duration = payload.timeline_duration_sec
+    speech_intervals = list(payload.speech_intervals)
+    sfx_timestamps = list(payload.sfx_timestamps_sec)
+
+    if payload.clamp_to_timeline and bridge_manager.is_connected():
+        tl_dur, tl_speech, tl_cuts = await _resolve_timeline_bounds()
+        if tl_dur is not None:
+            effective_duration = min(effective_duration, tl_dur) if effective_duration > tl_dur else tl_dur
+        if not speech_intervals and tl_speech:
+            from app.core.sfx_schemas import TimeInterval
+
+            speech_intervals = [TimeInterval(**iv) for iv in tl_speech]
+        if not sfx_timestamps and tl_cuts:
+            sfx_timestamps = tl_cuts
+
     bgm_dir = TEMP_ROOT / payload.job_id / "bgm"
     try:
         result = render_synced_bgm(
             raw_wav_path=payload.raw_wav_path,
             out_dir=bgm_dir,
             segments=payload.segments,
-            timeline_duration_sec=payload.timeline_duration_sec,
-            speech_intervals=payload.speech_intervals,
-            sfx_timestamps_sec=payload.sfx_timestamps_sec,
+            timeline_duration_sec=effective_duration,
+            speech_intervals=speech_intervals,
+            sfx_timestamps_sec=sfx_timestamps,
             settings=payload.settings,
             dialogue_wav_path=payload.dialogue_wav_path,
             dialogue_lufs=payload.dialogue_lufs,
@@ -167,8 +227,38 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
                 status_code=503,
                 detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
             )
-        bridge_result = await bridge_manager.execute_command("apply_bgm", resolve_payload)
-        dispatched = True
+        try:
+            bridge_result = await bridge_manager.execute_command("apply_bgm", resolve_payload)
+            dispatched = True
+        except BridgeUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except BridgeExecutionError as exc:
+            if "Unsupported bridge action: apply_bgm" in str(exc):
+                # Seamless fallback for older running SilenceCut.lua workers before restart
+                fallback_payload = {
+                    "binName": payload.bin_name,
+                    "timelineFps": payload.timeline_fps,
+                    "clips": [
+                        {
+                            "filePath": str(result["rendered_bgm_path"]),
+                            "trackIndex": payload.track_index,
+                            "recordFrame": payload.timeline_start_frame,
+                            "offsetSec": 0.0,
+                            "durationFrames": duration_frames,
+                            "durationMs": int(round(duration_sec * 1000.0)),
+                            "category": "ambient",
+                            "label": "SilenceCut_BGM_TrackA4",
+                        }
+                    ],
+                }
+                try:
+                    bridge_result = await bridge_manager.execute_command("apply_sfx", fallback_payload)
+                    bridge_result["fallback_used"] = "apply_sfx"
+                    dispatched = True
+                except BridgeExecutionError as fallback_exc:
+                    raise HTTPException(status_code=502, detail=str(fallback_exc)) from fallback_exc
+            else:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return BgmRenderResponse(
         job_id=payload.job_id,

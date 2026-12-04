@@ -133,6 +133,85 @@ def read_wav_float32(wav_path: str | Path) -> tuple[np.ndarray, int]:
     return pcm, sample_rate
 
 
+def write_wav_16k_mono(
+    out_wav_path: str | Path,
+    samples: np.ndarray,
+    sample_rate: int = SAMPLE_RATE_HZ,
+) -> Path:
+    """Write a float32 mono array in [-1.0, 1.0] as a 16-bit PCM WAV file."""
+    out_path = Path(out_wav_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clipped = np.clip(samples, -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype(np.int16)
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+    return out_path
+
+
+def assemble_timeline_asr_wav(
+    clips,
+    out_wav_path: str | Path,
+    job_dir: str | Path,
+    timeline_fps: float = 24.0,
+    extract_fn=extract_audio_16k_mono,
+    read_fn=read_wav_float32,
+) -> tuple[Path, np.ndarray, int, float, int]:
+    """Stitch all timeline clips into one 16 kHz mono WAV preserving timeline offsets & silent gaps.
+
+    Allows running mlx-whisper ONCE per timeline instead of reloading GPU weights for every cut clip.
+    Returns:
+        (out_wav_path, stitched_samples, sample_rate, total_duration_sec, clip_count)
+    """
+    valid_clips = []
+    for clip in clips:
+        if not getattr(clip, "file_path", None):
+            continue
+        clip_fps = clip.clip_fps if clip.clip_fps > 0 else (timeline_fps or 24.0)
+        used_frames = max(0, int(clip.src_end_frame) - int(clip.src_start_frame))
+        if used_frames <= 0:
+            continue
+        valid_clips.append((clip, clip_fps, used_frames))
+
+    if not valid_clips:
+        empty = np.zeros(0, dtype=np.float32)
+        out = write_wav_16k_mono(out_wav_path, empty, SAMPLE_RATE_HZ)
+        return out, empty, SAMPLE_RATE_HZ, 0.0, 0
+
+    valid_clips.sort(key=lambda item: float(item[0].tl_start))
+    total_duration_sec = max(float(c.tl_end) for c, _, _ in valid_clips)
+    total_samples = max(1, int(round(total_duration_sec * SAMPLE_RATE_HZ)))
+    stitched = np.zeros(total_samples, dtype=np.float32)
+    job_path = Path(job_dir)
+
+    for clip, clip_fps, used_frames in valid_clips:
+        src_start_sec = max(0.0, float(clip.src_start_frame) / clip_fps)
+        clip_duration_sec = used_frames / clip_fps
+        clip_wav = job_path / f"asr_clip_{clip.clip_index}.wav"
+        try:
+            extract_fn(clip.file_path, clip_wav, src_start_sec, clip_duration_sec)
+            clip_samples, _ = read_fn(clip_wav)
+        finally:
+            clip_wav.unlink(missing_ok=True)
+
+        if clip_samples.size == 0:
+            continue
+
+        start_idx = max(0, int(round(float(clip.tl_start) * SAMPLE_RATE_HZ)))
+        max_clip_len = max(1, int(round(clip_duration_sec * SAMPLE_RATE_HZ)))
+        seg = clip_samples[:max_clip_len]
+        end_idx = start_idx + seg.size
+        if end_idx > stitched.size:
+            stitched = np.pad(stitched, (0, end_idx - stitched.size))
+            total_duration_sec = max(total_duration_sec, end_idx / float(SAMPLE_RATE_HZ))
+        stitched[start_idx:end_idx] = seg
+
+    out = write_wav_16k_mono(out_wav_path, stitched, SAMPLE_RATE_HZ)
+    return out, stitched, SAMPLE_RATE_HZ, round(total_duration_sec, 4), len(valid_clips)
+
+
 def compute_waveform_peaks(samples: np.ndarray, num_bins: int = 400) -> list[float]:
     """Downsample waveform into [0.0, 1.0] peak bins for lightweight UI visualization."""
     if num_bins <= 0 or samples.size == 0:
