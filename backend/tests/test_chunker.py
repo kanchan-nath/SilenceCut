@@ -1,16 +1,19 @@
-"""Unit tests for Phase 2 caption chunker, OGraf payload builder, and Whisper RAM guard."""
+"""Unit tests for Phase 2 caption chunker, voice-sync engine, OGraf payload builder, and Whisper RAM guard."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from app.core.chunker import (
+    align_words_to_audio,
     build_ograf_caption_payload,
     chunk_words_into_cues,
     hex_to_rgb_floats,
+    smooth_word_timings,
 )
 from app.core.transcribe import (
     InsufficientMemoryError,
@@ -124,3 +127,47 @@ def test_transcribe_wav_local_with_mocked_whisper(tmp_path: Path):
     assert words[0].text == "Cut"
     assert words[0].start_ms == 5100
     assert words[1].end_ms == 6100
+
+
+def test_smooth_word_timings_repairs_fast_and_slow_whisper_spikes():
+    """Verify collapsed 50ms bursts and stretched 950ms drags are smoothed to steady voice pace."""
+    raw = [
+        _w("This", 0, 220),
+        _w("is", 220, 1170),
+        _w("extraordinary", 1170, 1220),
+        _w("now", 1220, 1500),
+    ]
+    smoothed, stats = smooth_word_timings(raw)
+    assert len(smoothed) == 4
+    assert stats.repaired_words_count >= 2
+    assert stats.avg_wpm > 0
+    assert stats.sync_score >= 70
+
+    durs = [w.end_ms - w.start_ms for w in smoothed]
+    assert durs[2] > 280
+    assert durs[1] < 550
+    assert smoothed[0].start_ms == 0
+    assert smoothed[-1].end_ms == 1500
+
+
+def test_align_words_to_audio_trims_trailing_dead_air():
+    """Verify audio-energy alignment snaps word end back when Whisper stretches into silence."""
+    sr = 16000
+    samples = np.full(sr * 2, 1e-4, dtype=np.float32)
+    t = np.arange(int(0.35 * sr), dtype=np.float32) / sr
+    samples[int(0.20 * sr) : int(0.55 * sr)] = 0.25 * np.sin(2.0 * np.pi * 240.0 * t)
+
+    raw = [_w("Hello", 150, 1400)]
+    aligned = align_words_to_audio(raw, samples, sr, offset_ms=0)
+    assert aligned[0].start_ms >= 190
+    assert aligned[0].end_ms <= 580
+
+
+def test_ograf_payload_applies_frame_quantization_compensation():
+    """Verify timeline_fps shifts relative word ms to compensate Resolve frame rounding."""
+    words = [_w("Sync", 1018, 1318), _w("now", 1318, 1618)]
+    cues = chunk_words_into_cues(words)
+    raw = build_ograf_caption_payload(cues[0], CaptionStyle(), timeline_fps=24.0)
+    parsed = json.loads(raw)
+    assert parsed["words"][0]["startMs"] == 18
+    assert parsed["words"][0]["endMs"] == 318

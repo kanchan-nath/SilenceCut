@@ -12,16 +12,45 @@ VAD_WINDOW_SAMPLES = 512  # 32 ms @ 16 kHz (Silero VAD v5/v6 requirement)
 TEMP_ROOT = Path(tempfile.gettempdir()) / "silencecut"
 TEMP_MAX_AGE_SEC = 7200  # 2 hours
 
-# MacBook M2 16 GB RAM swap-protection thresholds before loading ASR weights
+# MacBook M2 16 GB RAM swap-protection thresholds before loading ASR / LLM weights
 MIN_AVAILABLE_RAM_MB = 2500
 CRITICAL_MIN_RAM_MB = 1400
+PROOFREAD_MIN_RAM_MB = 2800
 
-# Local Apple Silicon mlx-whisper models (default: small ~500 MB RAM)
-DEFAULT_WHISPER_MODEL_KEY = "small"
+# Local Apple Silicon mlx-whisper models (default: large-v3-turbo-q4 ~1 GB RAM, auto-steps down to small if tight)
+DEFAULT_WHISPER_MODEL_KEY = "large-v3-turbo-q4"
 SUPPORTED_WHISPER_MODELS: dict[str, str] = {
     "small": "mlx-community/whisper-small-mlx",
     "large-v3-turbo-q4": "mlx-community/whisper-large-v3-turbo-q4",
 }
+
+# Stage 1: ASR-only FFmpeg speech clarity chain (leaves timeline audio untouched)
+ASR_SPEECH_CLARITY_FILTER = (
+    "highpass=f=85,"
+    "afftdn=nf=-25,"
+    "dynaudnorm=f=150:g=15:p=0.90,"
+    "equalizer=f=3000:t=q:w=1.2:g=3"
+)
+
+# Stage 2 & 3: Context priming, confidence flagging, and optional local AI proofreader
+LOW_CONFIDENCE_THRESHOLD = 0.72
+DEFAULT_PROOFREAD_MODEL_REPO = "mlx-community/Qwen2.5-3B-Instruct-4bit"
+DEFAULT_GLOSSARY_TERMS: list[str] = [
+    "DaVinci Resolve",
+    "SilenceCut",
+    "Next.js",
+    "Supabase",
+    "API",
+    "GitHub",
+    "hackathon",
+    "TypeScript",
+    "Python",
+    "FastAPI",
+    "Whisper",
+    "AI",
+    "YouTube",
+    "Shorts",
+]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 OGRAF_SOURCE_DIR = REPO_ROOT / "resolve" / "ograf" / "SilenceCutPopUp"

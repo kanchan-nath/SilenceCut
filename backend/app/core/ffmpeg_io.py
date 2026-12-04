@@ -11,7 +11,12 @@ from pathlib import Path
 
 import numpy as np
 
-from app.config import SAMPLE_RATE_HZ, TEMP_MAX_AGE_SEC, TEMP_ROOT
+from app.config import (
+    ASR_SPEECH_CLARITY_FILTER,
+    SAMPLE_RATE_HZ,
+    TEMP_MAX_AGE_SEC,
+    TEMP_ROOT,
+)
 
 
 def resolve_ffmpeg_bin() -> str:
@@ -60,6 +65,54 @@ def extract_audio_16k_mono(
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
     return out_path
+
+
+def apply_asr_speech_clarity_filter(
+    raw_wav_path: str | Path,
+    out_wav_path: str | Path,
+    filter_chain: str = ASR_SPEECH_CLARITY_FILTER,
+) -> tuple[Path, bool]:
+    """Stage 1 ASR-only speech clarity pre-filter (85 Hz HPF + afftdn + dynaudnorm + 3 kHz boost).
+
+    Leaves DaVinci Resolve timeline audio and the raw WAV (used for RMS alignment) untouched.
+    Falls back cleanly to raw_wav_path if unavailable or if FFmpeg rejects a filter.
+    """
+    src = Path(raw_wav_path)
+    if not src.is_file():
+        return src, False
+
+    out_path = Path(out_wav_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    try:
+        ffmpeg_bin = resolve_ffmpeg_bin()
+    except FileNotFoundError:
+        return src, False
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-af",
+        filter_chain,
+        "-ac",
+        "1",
+        "-ar",
+        str(SAMPLE_RATE_HZ),
+        "-sample_fmt",
+        "s16",
+        "-f",
+        "wav",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not out_path.is_file():
+        return src, False
+    return out_path, True
 
 
 def read_wav_float32(wav_path: str | Path) -> tuple[np.ndarray, int]:

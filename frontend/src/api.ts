@@ -1,5 +1,8 @@
 import type {
+  AccuracyPipelineParams,
   CaptionCue,
+  CaptionProofreadResponse,
+  CaptionRechunkResponse,
   CaptionStyle,
   CaptionTranscribeResponse,
   ChunkingParams,
@@ -67,8 +70,20 @@ export function transcribeCaptions(body: {
   language: string | null;
   fps: number;
   chunking: ChunkingParams;
+  accuracy?: AccuracyPipelineParams;
 }): Promise<CaptionTranscribeResponse> {
   return requestJson<CaptionTranscribeResponse>("/api/captions/transcribe", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function proofreadCaptions(body: {
+  words: WordTiming[];
+  chunking: ChunkingParams;
+  accuracy: AccuracyPipelineParams;
+}): Promise<CaptionProofreadResponse> {
+  return requestJson<CaptionProofreadResponse>("/api/captions/proofread", {
     method: "POST",
     body: JSON.stringify(body),
   });
@@ -77,8 +92,8 @@ export function transcribeCaptions(body: {
 export function rechunkCaptions(body: {
   words: WordTiming[];
   chunking: ChunkingParams;
-}): Promise<{ cues: CaptionCue[] }> {
-  return requestJson<{ cues: CaptionCue[] }>("/api/captions/rechunk", {
+}): Promise<CaptionRechunkResponse> {
+  return requestJson<CaptionRechunkResponse>("/api/captions/rechunk", {
     method: "POST",
     body: JSON.stringify(body),
   });

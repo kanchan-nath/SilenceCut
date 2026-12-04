@@ -1,10 +1,11 @@
-"""Local Apple Silicon mlx-whisper transcription engine with strict M2 16 GB RAM cleanup."""
+"""Local Apple Silicon mlx-whisper transcription engine with Stage 2 context priming and strict M2 RAM cleanup."""
 
 from __future__ import annotations
 
 import gc
+import re
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import psutil
 
@@ -16,6 +17,8 @@ from app.config import (
 )
 from app.models.schemas import WordTiming
 
+_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+#_-]*")
+
 
 class InsufficientMemoryError(RuntimeError):
     """Raised when available RAM is below the critical safety floor for local ASR."""
@@ -26,7 +29,7 @@ class WhisperUnavailableError(RuntimeError):
 
 
 def _release_metal_memory() -> None:
-    """Explicitly release Python objects and Apple Silicon Metal cache after transcription."""
+    """Explicitly release Python objects and Apple Silicon Metal cache after ML inference."""
     gc.collect()
     try:
         import mlx.core as mx  # type: ignore
@@ -37,6 +40,55 @@ def _release_metal_memory() -> None:
             mx.metal.clear_cache()
     except Exception:
         pass
+
+
+release_metal_memory = _release_metal_memory
+
+
+def build_whisper_initial_prompt(
+    topic: str | None = None,
+    glossary: Iterable[str] | None = None,
+    reference_script: str | None = None,
+    max_chars: int = 580,
+) -> str | None:
+    """Build a compact Stage 2 initial_prompt to prime Whisper's decoder for tech/Hinglish terms."""
+    parts: list[str] = []
+
+    cleaned_topic = " ".join((topic or "").strip().split())
+    if cleaned_topic:
+        parts.append(f"Topic: {cleaned_topic}.")
+
+    seen_lower: set[str] = set()
+    terms: list[str] = []
+    for raw in glossary or []:
+        term = " ".join(str(raw).strip().split())
+        if term and term.lower() not in seen_lower:
+            seen_lower.add(term.lower())
+            terms.append(term)
+
+    if terms:
+        parts.append("Terms: " + ", ".join(terms[:35]) + ".")
+
+    if reference_script and reference_script.strip():
+        # Extract distinctive/longer words from rough script notes without overflowing Whisper's prompt window.
+        script_terms: list[str] = []
+        for tok in _TOKEN_RE.findall(reference_script):
+            low = tok.lower()
+            if len(tok) >= 4 and low not in seen_lower:
+                seen_lower.add(low)
+                script_terms.append(tok)
+            if len(script_terms) >= 28:
+                break
+        if script_terms:
+            parts.append("Context: " + ", ".join(script_terms) + ".")
+
+    if not parts:
+        return None
+
+    prompt = " ".join(parts)
+    if len(prompt) > max_chars:
+        prompt = prompt[: max_chars - 1].rsplit(" ", 1)[0].rstrip(",;") + "."
+    return prompt
 
 
 def select_safe_whisper_model(
@@ -118,8 +170,9 @@ def transcribe_wav_local(
     offset_ms: int = 0,
     transcribe_fn: Callable[..., dict[str, Any]] | None = None,
     available_ram_mb: float | None = None,
+    initial_prompt: str | None = None,
 ) -> tuple[list[WordTiming], str, str, str, str | None]:
-    """Run local mlx-whisper on a 16 kHz mono WAV file and release Metal/RAM immediately.
+    """Run local mlx-whisper on a 16 kHz mono WAV with Stage 2 context priming & temperature fallback.
 
     Returns:
         (words, resolved_model_key, model_repo, detected_language, warning)
@@ -143,15 +196,31 @@ def transcribe_wav_local(
                 "Install it with: backend/.venv/bin/pip install -e 'backend[asr]'"
             ) from exc
 
-    kwargs: dict[str, Any] = {
+    base_kwargs: dict[str, Any] = {
         "path_or_hf_repo": model_repo,
         "word_timestamps": True,
     }
     if language:
-        kwargs["language"] = language
+        base_kwargs["language"] = language
+
+    # Stage 2: Context continuity, multi-temperature fallback, and vocabulary priming
+    enhanced_kwargs: dict[str, Any] = {
+        **base_kwargs,
+        "condition_on_previous_text": True,
+        "temperature": (0.0, 0.2, 0.4, 0.6, 0.8),
+        "compression_ratio_threshold": 2.4,
+        "logprob_threshold": -1.0,
+        "no_speech_threshold": 0.6,
+    }
+    if initial_prompt and initial_prompt.strip():
+        enhanced_kwargs["initial_prompt"] = initial_prompt.strip()
 
     try:
-        raw_result = transcribe_fn(str(wav_path), **kwargs)
+        try:
+            raw_result = transcribe_fn(str(wav_path), **enhanced_kwargs)
+        except TypeError:
+            # Graceful fallback for older mlx-whisper versions or minimal test stubs
+            raw_result = transcribe_fn(str(wav_path), **base_kwargs)
         detected_lang = str(raw_result.get("language") or language or "en")
         words = _extract_words_from_whisper_result(raw_result, offset_ms=offset_ms)
         return words, resolved_key, model_repo, detected_lang, warning

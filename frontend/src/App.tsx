@@ -1,46 +1,74 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
+  Brain,
   Captions,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
+  FileText,
+  Gauge,
   HardDrive,
+  HeartPulse,
   RefreshCw,
+  RotateCcw,
   Scissors,
+  SlidersHorizontal,
   Sparkles,
+  Volume2,
   Wand2,
-  AlertTriangle,
+  Zap,
 } from "lucide-react";
 import {
   analyzeSilence,
   applyCaptions,
   applySilenceCuts,
   fetchHealth,
+  proofreadCaptions,
   rechunkCaptions,
   transcribeCaptions,
 } from "./api";
+import { AccuracyCorrectionsBanner } from "./components/AccuracyCorrectionsBanner";
+import { AutoSfxPanel } from "./components/AutoSfxPanel";
 import { CaptionPreview } from "./components/CaptionPreview";
+import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
 import { WaveformViewer } from "./components/WaveformViewer";
 import type {
+  AccuracyPipelineParams,
+  AccuracyPipelineReport,
   CaptionCue,
   CaptionPreset,
   CaptionStyle,
+  CaptionSyncStats,
   ChunkingParams,
   HealthResponse,
   SilenceAnalyzeResponse,
+  SilenceMode,
   SilenceParams,
+  SilencePreset,
   WordTiming,
 } from "./types";
 
-const DEFAULT_SILENCE_PARAMS: SilenceParams = {
+const SHORTS_TIGHT_PARAMS: SilenceParams = {
+  mode: "vad_fast",
+  preset: "shorts_tight",
   noise_floor_db: -36,
-  auto_noise_floor: false,
-  vad_threshold: 0.45,
-  min_silence_ms: 300,
-  min_speech_ms: 180,
-  margin_before_ms: 100,
-  margin_after_ms: 150,
+  auto_noise_floor: true,
+  vad_threshold: 0.55,
+  min_silence_ms: 140,
+  min_speech_ms: 140,
+  margin_before_ms: 35,
+  margin_after_ms: 45,
   crossfade_frames: 0,
+  suppress_breaths: true,
+  prevent_margin_merge: true,
+  preserve_emotional_beats: true,
+  emotional_beat_ms: 280,
+  remove_fillers: true,
+  asr_model_key: "small",
+  language: null,
 };
 
 const DEFAULT_CHUNKING: ChunkingParams = {
@@ -48,6 +76,8 @@ const DEFAULT_CHUNKING: ChunkingParams = {
   max_chars_per_cue: 26,
   max_pause_gap_ms: 350,
   break_on_punctuation: true,
+  voice_sync_smoothing: true,
+  sync_offset_ms: 0,
 };
 
 const DEFAULT_STYLE: CaptionStyle = {
@@ -64,31 +94,71 @@ const DEFAULT_STYLE: CaptionStyle = {
   uppercase: true,
 };
 
+const DEFAULT_GLOSSARY_TEXT =
+  "DaVinci Resolve, SilenceCut, Next.js, Supabase, API, GitHub, hackathon, TypeScript, Python, FastAPI";
+const GLOSSARY_STORAGE_KEY = "silencecut_personal_glossary_v1";
+const LOW_CONFIDENCE_THRESHOLD = 0.72;
+
+function parseGlossaryText(raw: string): string[] {
+  return raw
+    .split(/[,\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function fmtSec(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = (sec % 60).toFixed(1).padStart(4, "0");
   return `${m}:${s}`;
 }
 
+function estimateWordWeight(word: string): number {
+  const cleaned = word.toLowerCase().replace(/[^a-z0-9\u0900-\u097f]/g, "");
+  if (!cleaned) return 1.0;
+  const vowelGroups = cleaned.match(/[aeiouy\u0905-\u0914\u093e-\u094c]+/g);
+  const syllables = Math.max(1, vowelGroups ? vowelGroups.length : 1);
+  return Math.max(0.7, syllables * 0.65 + cleaned.length * 0.14);
+}
+
 export default function App() {
-  const [tab, setTab] = useState<"silence" | "captions">("silence");
+  const [tab, setTab] = useState<"silence" | "captions" | "sfx">("silence");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [sourceMode, setSourceMode] = useState<"resolve_timeline" | "file">("resolve_timeline");
   const [filePath, setFilePath] = useState("");
   const [fps, setFps] = useState(24);
 
   // Silence state
-  const [silenceParams, setSilenceParams] = useState<SilenceParams>(DEFAULT_SILENCE_PARAMS);
+  const [silenceParams, setSilenceParams] = useState<SilenceParams>(SHORTS_TIGHT_PARAMS);
   const [analysis, setAnalysis] = useState<SilenceAnalyzeResponse | null>(null);
   const [newTimelineName, setNewTimelineName] = useState("");
+  const [isAnalyzingSilence, setIsAnalyzingSilence] = useState(false);
+  const [analyzingStage, setAnalyzingStage] = useState("Scanning audio...");
+  const [focusedPauseIndex, setFocusedPauseIndex] = useState<number | null>(null);
 
-  // Captions state
-  const [modelKey, setModelKey] = useState<"small" | "large-v3-turbo-q4">("small");
+  // Captions & 3-Stage Accuracy Pipeline state
+  const [modelKey, setModelKey] = useState<"small" | "large-v3-turbo-q4">("large-v3-turbo-q4");
   const [language, setLanguage] = useState("");
   const [chunking, setChunking] = useState<ChunkingParams>(DEFAULT_CHUNKING);
   const [style, setStyle] = useState<CaptionStyle>(DEFAULT_STYLE);
+  const [speechClarityFilter, setSpeechClarityFilter] = useState(true);
+  const [videoTopic, setVideoTopic] = useState("");
+  const [glossaryText, setGlossaryText] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(GLOSSARY_STORAGE_KEY) || DEFAULT_GLOSSARY_TEXT;
+    } catch {
+      return DEFAULT_GLOSSARY_TEXT;
+    }
+  });
+  const [referenceScript, setReferenceScript] = useState("");
+  const [showScriptBox, setShowScriptBox] = useState(false);
+  const [enableAiProofread, setEnableAiProofread] = useState(false);
+  const [accuracyReport, setAccuracyReport] = useState<AccuracyPipelineReport | null>(null);
+  const [onlyLowConfidenceCues, setOnlyLowConfidenceCues] = useState(false);
   const [words, setWords] = useState<WordTiming[]>([]);
   const [cues, setCues] = useState<CaptionCue[]>([]);
+  const [syncStats, setSyncStats] = useState<CaptionSyncStats | null>(null);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribingStage, setTranscribingStage] = useState("Extracting audio...");
   const [selectedCueIdx, setSelectedCueIdx] = useState(0);
   const [trackIndex, setTrackIndex] = useState(2);
 
@@ -115,30 +185,150 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [pollHealth]);
 
+  // Animated stage cycling while silence analysis runs
+  useEffect(() => {
+    if (!isAnalyzingSilence) return;
+    const stages =
+      silenceParams.mode === "shorts_ai"
+        ? [
+            "Extracting 16 kHz mono audio...",
+            "Transcribing word timestamps (mlx-whisper)...",
+            "Snapping word edges & stripping breaths/fillers...",
+            "Scoring emotional beats & compressing pauses...",
+          ]
+        : [
+            "Extracting 16 kHz mono audio...",
+            "Calibrating VAD-guided room noise floor...",
+            "Running Silero VAD + spectral breath killer...",
+            "Cutting 0.5s–1s dead air & detecting emotional beats...",
+          ];
+    let idx = 0;
+    setAnalyzingStage(stages[0]);
+    const id = window.setInterval(() => {
+      idx = Math.min(stages.length - 1, idx + 1);
+      setAnalyzingStage(stages[idx]);
+    }, 1100);
+    return () => window.clearInterval(id);
+  }, [isAnalyzingSilence, silenceParams.mode]);
+
+  // Persist personal glossary in localStorage
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(GLOSSARY_STORAGE_KEY, glossaryText);
+    } catch {
+      // Ignore storage quota / privacy errors
+    }
+  }, [glossaryText]);
+
+  // Animated stage cycling while 3-stage accuracy caption transcription runs
+  useEffect(() => {
+    if (!isTranscribing) return;
+    const stages = [
+      speechClarityFilter
+        ? "Stage 1: Running ASR speech clarity pre-filter (85 Hz HPF + denoise + 3 kHz boost)..."
+        : "Extracting 16 kHz mono audio...",
+      `Stage 2: Context-primed mlx-whisper (${modelKey})...`,
+      "Snapping word edges to 10ms RMS voice energy...",
+      enableAiProofread
+        ? "Stage 3: Running Glossary + Script Snap + Local AI Proofread (Qwen2.5-3B)..."
+        : "Stage 3: Running Phonetic Glossary + Script Snap & confidence flagging...",
+    ];
+    let idx = 0;
+    setTranscribingStage(stages[0]);
+    const id = window.setInterval(() => {
+      idx = Math.min(stages.length - 1, idx + 1);
+      setTranscribingStage(stages[idx]);
+    }, 1150);
+    return () => window.clearInterval(id);
+  }, [isTranscribing, modelKey, speechClarityFilter, enableAiProofread]);
+
   const savedPercent = useMemo(() => {
     if (!analysis || analysis.duration_sec <= 0) return 0;
     return Math.round((analysis.removed_silence_sec / analysis.duration_sec) * 100);
   }, [analysis]);
 
+  const applySilencePreset = (preset: SilencePreset) => {
+    if (preset === "shorts_tight") {
+      setSilenceParams((p) => ({
+        ...p,
+        preset,
+        auto_noise_floor: true,
+        vad_threshold: 0.55,
+        min_silence_ms: 140,
+        min_speech_ms: 140,
+        margin_before_ms: 35,
+        margin_after_ms: 45,
+        suppress_breaths: true,
+        prevent_margin_merge: true,
+        preserve_emotional_beats: true,
+        emotional_beat_ms: 280,
+      }));
+    } else if (preset === "balanced") {
+      setSilenceParams((p) => ({
+        ...p,
+        preset,
+        auto_noise_floor: true,
+        vad_threshold: 0.48,
+        min_silence_ms: 240,
+        min_speech_ms: 160,
+        margin_before_ms: 60,
+        margin_after_ms: 80,
+        suppress_breaths: true,
+        prevent_margin_merge: true,
+        preserve_emotional_beats: true,
+        emotional_beat_ms: 320,
+      }));
+    } else if (preset === "podcast") {
+      setSilenceParams((p) => ({
+        ...p,
+        preset,
+        auto_noise_floor: true,
+        vad_threshold: 0.42,
+        min_silence_ms: 420,
+        min_speech_ms: 200,
+        margin_before_ms: 100,
+        margin_after_ms: 130,
+        suppress_breaths: false,
+        prevent_margin_merge: true,
+        preserve_emotional_beats: true,
+        emotional_beat_ms: 420,
+      }));
+    }
+  };
+
   const handleAnalyzeSilence = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusyLabel("Analyzing audio with Silero VAD + RMS gate...");
+    setFocusedPauseIndex(null);
+    setIsAnalyzingSilence(true);
+    setBusyLabel(
+      silenceParams.mode === "shorts_ai"
+        ? "Running Shorts AI (Word Alignment + Emotional Beat Engine)..."
+        : "Running Fast VAD+ (Silero + Breath Killer + Prosody Beats)..."
+    );
     try {
       const res = await analyzeSilence({
         source_mode: sourceMode,
         file_path: sourceMode === "file" ? filePath.trim() : null,
         fps,
-        params: silenceParams,
+        params: {
+          ...silenceParams,
+          asr_model_key: modelKey,
+          language: language.trim() || null,
+        },
       });
       setAnalysis(res);
       setNewTimelineName(`${res.timeline_name}_SilenceCut`);
+      if (res.words && res.words.length > 0) {
+        setWords(res.words);
+      }
       setSuccessMsg(
-        `Found ${res.kept_segments.length} speech segments (saved ${res.removed_silence_sec.toFixed(1)}s).`
+        `Found ${res.kept_segments.length} tight segments · cut ${(res.removed_silence_sec ?? 0).toFixed(1)}s dead air · preserved ${res.emotional_beats_count ?? 0} emotional beats.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
+      setIsAnalyzingSilence(false);
       setBusyLabel(null);
       pollHealth();
     }
@@ -167,10 +357,24 @@ export default function App() {
     }
   };
 
+  const buildAccuracyParams = (): AccuracyPipelineParams => ({
+    speech_clarity_filter: speechClarityFilter,
+    topic: videoTopic.trim() || null,
+    glossary: parseGlossaryText(glossaryText),
+    reference_script: referenceScript.trim() || null,
+    enable_ai_proofread: enableAiProofread,
+    low_confidence_threshold: LOW_CONFIDENCE_THRESHOLD,
+  });
+
   const handleTranscribe = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusyLabel(`Transcribing locally via mlx-whisper (${modelKey})...`);
+    setIsTranscribing(true);
+    setBusyLabel(
+      enableAiProofread
+        ? `Running 3-Stage Accuracy Pipeline (${modelKey} + Qwen2.5-3B AI Proofread)...`
+        : `Running 3-Stage Accuracy Pipeline (${modelKey} + Glossary/Script Snap)...`
+    );
     try {
       const res = await transcribeCaptions({
         source_mode: sourceMode,
@@ -179,12 +383,58 @@ export default function App() {
         language: language.trim() || null,
         fps,
         chunking,
+        accuracy: buildAccuracyParams(),
       });
       setWords(res.words);
       setCues(res.cues);
+      setSyncStats(res.sync_stats ?? null);
+      setAccuracyReport(res.accuracy_report ?? null);
       setSelectedCueIdx(0);
+      const rep = res.accuracy_report;
+      const fixCount = rep
+        ? rep.glossary_fixes + rep.script_snap_fixes + rep.ai_proofread_fixes
+        : 0;
+      const fixNote = fixCount > 0 ? ` · ${fixCount} auto-fixed` : "";
+      const syncNote = res.sync_stats
+        ? ` · Sync ${res.sync_stats.sync_score ?? 100}% (${res.sync_stats.avg_wpm ?? 0} WPM)`
+        : "";
       setSuccessMsg(
-        `Transcribed ${res.words.length} words into ${res.cues.length} pop-up cues (${res.model_key}, ${res.language}).${res.warning ? ` Note: ${res.warning}` : ""}`
+        `Transcribed ${res.words.length} words into ${res.cues.length} cues (${res.model_key}, ${res.language})${syncNote}${fixNote}.${res.warning ? ` Note: ${res.warning}` : ""}`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsTranscribing(false);
+      setBusyLabel(null);
+      pollHealth();
+    }
+  };
+
+  const handleProofreadNow = async () => {
+    if (!words.length) return;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusyLabel(
+      enableAiProofread
+        ? "Running Stage 3 Local AI Proofread (Qwen2.5-3B-4bit) + Glossary/Script Snap..."
+        : "Running Stage 3 Phonetic Glossary + Script Snap..."
+    );
+    try {
+      const res = await proofreadCaptions({
+        words,
+        chunking,
+        accuracy: buildAccuracyParams(),
+      });
+      setWords(res.words);
+      setCues(res.cues);
+      if (res.sync_stats) setSyncStats(res.sync_stats);
+      setAccuracyReport(res.accuracy_report);
+      const totalFixes =
+        res.accuracy_report.glossary_fixes +
+        res.accuracy_report.script_snap_fixes +
+        res.accuracy_report.ai_proofread_fixes;
+      setSuccessMsg(
+        `Stage 3 complete: ${totalFixes} timestamp-locked fixes applied · ${res.accuracy_report.low_confidence_count} low-confidence words remaining.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -200,6 +450,7 @@ export default function App() {
     try {
       const res = await rechunkCaptions({ words, chunking });
       setCues(res.cues);
+      if (res.sync_stats) setSyncStats(res.sync_stats);
       setSelectedCueIdx(0);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -211,15 +462,80 @@ export default function App() {
       prev.map((c, idx) => {
         if (idx !== cueIdx) return c;
         const tokens = nextText.trim().split(/\s+/).filter(Boolean);
+        // If word count matches 1-to-1, preserve exact Whisper start_ms/end_ms timestamps!
+        if (tokens.length === c.words.length) {
+          const nextWords: WordTiming[] = tokens.map((tok, i) => {
+            const orig = c.words[i];
+            const changed = tok !== orig.text;
+            return {
+              ...orig,
+              text: tok,
+              confidence: changed ? 1.0 : orig.confidence,
+              original_text: changed ? (orig.original_text ?? orig.text) : orig.original_text,
+              corrected_by: changed ? "user" : orig.corrected_by,
+              suggestions: changed ? [] : orig.suggestions,
+            };
+          });
+          return { ...c, text: nextText, words: nextWords };
+        }
         const span = Math.max(120, c.end_ms - c.start_ms);
-        const step = tokens.length ? Math.floor(span / tokens.length) : span;
-        const nextWords: WordTiming[] = tokens.map((tok, i) => ({
-          text: tok,
-          start_ms: c.start_ms + i * step,
-          end_ms: i === tokens.length - 1 ? c.end_ms : c.start_ms + (i + 1) * step,
-          confidence: c.words[i]?.confidence ?? 1.0,
-        }));
+        const weights = tokens.map(estimateWordWeight);
+        const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
+        let cursor = c.start_ms;
+        const nextWords: WordTiming[] = tokens.map((tok, i) => {
+          const startMs = Math.round(cursor);
+          const dur = (span * weights[i]) / totalWeight;
+          cursor += dur;
+          const endMs = i === tokens.length - 1 ? c.end_ms : Math.max(startMs + 50, Math.round(cursor));
+          return {
+            text: tok,
+            start_ms: startMs,
+            end_ms: endMs,
+            confidence: c.words[i]?.confidence ?? 1.0,
+            corrected_by: "user",
+          };
+        });
         return { ...c, text: nextText, words: nextWords };
+      })
+    );
+  };
+
+  const handleApplySuggestion = (cueIdx: number, wordIdx: number, replacement: string) => {
+    setCues((prev) =>
+      prev.map((c, idx) => {
+        if (idx !== cueIdx) return c;
+        const nextWords = c.words.map((w, wi) =>
+          wi === wordIdx
+            ? {
+                ...w,
+                original_text: w.original_text ?? w.text,
+                text: replacement,
+                confidence: 1.0,
+                corrected_by: "user" as const,
+                suggestions: [],
+              }
+            : w
+        );
+        return { ...c, words: nextWords, text: nextWords.map((w) => w.text).join(" ") };
+      })
+    );
+  };
+
+  const handleUndoWordFix = (cueIdx: number, wordIdx: number) => {
+    setCues((prev) =>
+      prev.map((c, idx) => {
+        if (idx !== cueIdx) return c;
+        const nextWords = c.words.map((w, wi) =>
+          wi === wordIdx && w.original_text
+            ? {
+                ...w,
+                text: w.original_text,
+                original_text: null,
+                corrected_by: "none" as const,
+              }
+            : w
+        );
+        return { ...c, words: nextWords, text: nextWords.map((w) => w.text).join(" ") };
       })
     );
   };
@@ -361,6 +677,18 @@ export default function App() {
               <Captions className="h-4 w-4" />
               2. Pop-Up Captions (OGraf)
             </button>
+            <button
+              type="button"
+              onClick={() => setTab("sfx")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "sfx"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Volume2 className="h-4 w-4" />
+              3. Auto-SFX
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
@@ -385,11 +713,23 @@ export default function App() {
           </div>
         </div>
 
+        {/* Outdated Backend Guard */}
+        {health && health.version !== "2.2.0" && (
+          <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-sm text-amber-200">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            Backend is still running v{health.version}. Restart the SilenceCut backend process to
+            enable v2.2.0 3-Stage Accuracy Pipeline &amp; Local AI Proofread.
+          </div>
+        )}
+
         {/* Alerts */}
         {busyLabel && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
-            <Activity className="h-4 w-4 animate-spin" />
-            {busyLabel}
+          <div className="relative overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-amber-400/15 to-transparent animate-shimmer" />
+            <div className="relative flex items-center gap-2.5">
+              <Activity className="h-4 w-4 animate-spin text-amber-400" />
+              <span>{busyLabel}</span>
+            </div>
           </div>
         )}
         {errorMsg && (
@@ -399,7 +739,7 @@ export default function App() {
           </div>
         )}
         {successMsg && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+          <div className="animate-card-reveal flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             {successMsg}
           </div>
@@ -410,143 +750,310 @@ export default function App() {
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             {/* Controls Column */}
             <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
-              <h2 className="text-sm font-semibold text-white">Hybrid VAD + Noise Gate</h2>
-
-              <label className="block space-y-1 text-xs">
-                <div className="flex justify-between text-zinc-300">
-                  <span>Noise Floor</span>
-                  <span className="font-mono text-amber-400">
-                    {silenceParams.noise_floor_db} dBFS
-                  </span>
+              {/* Dual Engine Mode Selector */}
+              <div className="space-y-2">
+                <h2 className="text-sm font-semibold text-white">Silence Engine Mode</h2>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      {
+                        key: "vad_fast" as SilenceMode,
+                        title: "Fast VAD+",
+                        sub: "Instant · Breath Killer",
+                        icon: <Zap className="h-3.5 w-3.5" />,
+                      },
+                      {
+                        key: "shorts_ai" as SilenceMode,
+                        title: "Shorts AI",
+                        sub: "Word + Emotion Beats",
+                        icon: <Brain className="h-3.5 w-3.5" />,
+                      },
+                    ]
+                  ).map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => setSilenceParams((p) => ({ ...p, mode: m.key }))}
+                      className={`flex flex-col items-start gap-0.5 rounded-xl border p-2.5 text-left transition ${
+                        silenceParams.mode === m.key
+                          ? m.key === "shorts_ai"
+                            ? "border-purple-400/70 bg-purple-500/15 text-purple-100"
+                            : "border-amber-400/70 bg-amber-500/15 text-amber-100"
+                          : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                        {m.icon}
+                        {m.title}
+                      </span>
+                      <span className="text-[10px] opacity-80">{m.sub}</span>
+                    </button>
+                  ))}
                 </div>
-                <input
-                  type="range"
-                  min={-60}
-                  max={-15}
-                  step={1}
-                  value={silenceParams.noise_floor_db}
-                  onChange={(e) =>
-                    setSilenceParams((p) => ({ ...p, noise_floor_db: Number(e.target.value) }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1 text-xs">
-                <div className="flex justify-between text-zinc-300">
-                  <span>Silero VAD Threshold</span>
-                  <span className="font-mono text-amber-400">
-                    {silenceParams.vad_threshold.toFixed(2)}
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.15}
-                  max={0.85}
-                  step={0.05}
-                  value={silenceParams.vad_threshold}
-                  onChange={(e) =>
-                    setSilenceParams((p) => ({ ...p, vad_threshold: Number(e.target.value) }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <label className="block space-y-1 text-xs">
-                <div className="flex justify-between text-zinc-300">
-                  <span>Min Silence Gap</span>
-                  <span className="font-mono text-amber-400">{silenceParams.min_silence_ms} ms</span>
-                </div>
-                <input
-                  type="range"
-                  min={120}
-                  max={1500}
-                  step={20}
-                  value={silenceParams.min_silence_ms}
-                  onChange={(e) =>
-                    setSilenceParams((p) => ({ ...p, min_silence_ms: Number(e.target.value) }))
-                  }
-                  className="w-full"
-                />
-              </label>
-
-              <div className="grid grid-cols-2 gap-3">
-                <label className="block space-y-1 text-xs">
-                  <div className="flex justify-between text-zinc-300">
-                    <span>Pad Before</span>
-                    <span className="font-mono text-amber-400">
-                      {silenceParams.margin_before_ms}ms
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={400}
-                    step={10}
-                    value={silenceParams.margin_before_ms}
-                    onChange={(e) =>
-                      setSilenceParams((p) => ({
-                        ...p,
-                        margin_before_ms: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full"
-                  />
-                </label>
-
-                <label className="block space-y-1 text-xs">
-                  <div className="flex justify-between text-zinc-300">
-                    <span>Pad After</span>
-                    <span className="font-mono text-amber-400">
-                      {silenceParams.margin_after_ms}ms
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={400}
-                    step={10}
-                    value={silenceParams.margin_after_ms}
-                    onChange={(e) =>
-                      setSilenceParams((p) => ({
-                        ...p,
-                        margin_after_ms: Number(e.target.value),
-                      }))
-                    }
-                    className="w-full"
-                  />
-                </label>
               </div>
 
-              <label className="flex items-center gap-2 text-xs text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={silenceParams.auto_noise_floor}
-                  onChange={(e) =>
-                    setSilenceParams((p) => ({ ...p, auto_noise_floor: e.target.checked }))
-                  }
-                  className="rounded border-zinc-700 bg-zinc-950"
-                />
-                Auto-detect room noise floor (10th percentile + 6 dB)
-              </label>
+              {/* One-Click Pacing Presets */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-zinc-400">Pacing Preset</div>
+                <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+                  {(
+                    [
+                      ["shorts_tight", "Shorts Tight"],
+                      ["balanced", "Balanced"],
+                      ["podcast", "Podcast"],
+                    ] as Array<[SilencePreset, string]>
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => applySilencePreset(key)}
+                      className={`rounded-lg border px-2 py-1.5 font-medium transition ${
+                        silenceParams.preset === key
+                          ? "border-amber-400 bg-amber-500/15 text-amber-300"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Sliders */}
+              <div className="space-y-3 border-t border-zinc-800/80 pt-3">
+                <label className="block space-y-1 text-xs">
+                  <div className="flex justify-between text-zinc-300">
+                    <span>Min Silence Cut</span>
+                    <span className="font-mono text-amber-400">
+                      {silenceParams.min_silence_ms} ms
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={80}
+                    max={1000}
+                    step={20}
+                    value={silenceParams.min_silence_ms}
+                    onChange={(e) =>
+                      setSilenceParams((p) => ({
+                        ...p,
+                        preset: "custom",
+                        min_silence_ms: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full"
+                  />
+                </label>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block space-y-1 text-xs">
+                    <div className="flex justify-between text-zinc-300">
+                      <span>Pad Before</span>
+                      <span className="font-mono text-amber-400">
+                        {silenceParams.margin_before_ms}ms
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={250}
+                      step={5}
+                      value={silenceParams.margin_before_ms}
+                      onChange={(e) =>
+                        setSilenceParams((p) => ({
+                          ...p,
+                          preset: "custom",
+                          margin_before_ms: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+
+                  <label className="block space-y-1 text-xs">
+                    <div className="flex justify-between text-zinc-300">
+                      <span>Pad After</span>
+                      <span className="font-mono text-amber-400">
+                        {silenceParams.margin_after_ms}ms
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={250}
+                      step={5}
+                      value={silenceParams.margin_after_ms}
+                      onChange={(e) =>
+                        setSilenceParams((p) => ({
+                          ...p,
+                          preset: "custom",
+                          margin_after_ms: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+                </div>
+
+                {silenceParams.preserve_emotional_beats && (
+                  <label className="block space-y-1 text-xs">
+                    <div className="flex justify-between text-purple-300">
+                      <span className="inline-flex items-center gap-1">
+                        <HeartPulse className="h-3.5 w-3.5" /> Emotional Beat Length
+                      </span>
+                      <span className="font-mono text-purple-300">
+                        {silenceParams.emotional_beat_ms} ms
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={150}
+                      max={500}
+                      step={10}
+                      value={silenceParams.emotional_beat_ms}
+                      onChange={(e) =>
+                        setSilenceParams((p) => ({
+                          ...p,
+                          emotional_beat_ms: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+                )}
+
+                <label className="block space-y-1 text-xs">
+                  <div className="flex justify-between text-zinc-300">
+                    <span>Silero VAD Sensitivity</span>
+                    <span className="font-mono text-amber-400">
+                      {silenceParams.vad_threshold.toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={0.85}
+                    step={0.05}
+                    value={silenceParams.vad_threshold}
+                    onChange={(e) =>
+                      setSilenceParams((p) => ({
+                        ...p,
+                        preset: "custom",
+                        vad_threshold: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full"
+                  />
+                </label>
+
+                {!silenceParams.auto_noise_floor && (
+                  <label className="block space-y-1 text-xs">
+                    <div className="flex justify-between text-zinc-300">
+                      <span>Manual Noise Floor</span>
+                      <span className="font-mono text-amber-400">
+                        {silenceParams.noise_floor_db} dBFS
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-60}
+                      max={-15}
+                      step={1}
+                      value={silenceParams.noise_floor_db}
+                      onChange={(e) =>
+                        setSilenceParams((p) => ({
+                          ...p,
+                          preset: "custom",
+                          noise_floor_db: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+                )}
+              </div>
+
+              {/* Smart Toggles */}
+              <div className="space-y-2 border-t border-zinc-800/80 pt-3 text-xs text-zinc-300">
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={silenceParams.preserve_emotional_beats}
+                    onChange={(e) =>
+                      setSilenceParams((p) => ({
+                        ...p,
+                        preserve_emotional_beats: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-zinc-700 bg-zinc-950"
+                  />
+                  Keep emotional beats (compress to {silenceParams.emotional_beat_ms}ms)
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={silenceParams.suppress_breaths}
+                    onChange={(e) =>
+                      setSilenceParams((p) => ({ ...p, suppress_breaths: e.target.checked }))
+                    }
+                    className="rounded border-zinc-700 bg-zinc-950"
+                  />
+                  Kill inhales &amp; breaths inside 0.5s–1s pauses
+                </label>
+                {silenceParams.mode === "shorts_ai" && (
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={silenceParams.remove_fillers}
+                      onChange={(e) =>
+                        setSilenceParams((p) => ({ ...p, remove_fillers: e.target.checked }))
+                      }
+                      className="rounded border-zinc-700 bg-zinc-950"
+                    />
+                    Strip filler words (&ldquo;uh&rdquo;, &ldquo;um&rdquo;, &ldquo;hmm&rdquo;)
+                  </label>
+                )}
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={silenceParams.auto_noise_floor}
+                    onChange={(e) =>
+                      setSilenceParams((p) => ({ ...p, auto_noise_floor: e.target.checked }))
+                    }
+                    className="rounded border-zinc-700 bg-zinc-950"
+                  />
+                  Auto VAD-guided room noise floor
+                </label>
+              </div>
 
               <button
                 type="button"
                 disabled={Boolean(busyLabel)}
                 onClick={handleAnalyzeSilence}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                className={`flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold transition disabled:opacity-50 ${
+                  silenceParams.mode === "shorts_ai"
+                    ? "bg-gradient-to-r from-amber-500 to-purple-500 text-white hover:brightness-110"
+                    : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                }`}
               >
-                <Wand2 className="h-4 w-4" />
-                Analyze Silence
+                <Wand2 className={`h-4 w-4 ${isAnalyzingSilence ? "animate-spin" : ""}`} />
+                {silenceParams.mode === "shorts_ai"
+                  ? "Analyze with Shorts AI"
+                  : "Analyze with Fast VAD+"}
               </button>
             </section>
 
-            {/* Visualization & Apply Column */}
+            {/* Visualization, Emotion Card & Apply Column */}
             <section className="space-y-4 lg:col-span-8">
               <WaveformViewer
                 peaks={analysis?.waveform_peaks ?? []}
                 durationSec={analysis?.duration_sec ?? 0}
                 keptSegments={analysis?.kept_segments ?? []}
+                pauseDecisions={analysis?.pause_decisions ?? []}
+                isAnalyzing={isAnalyzingSilence}
+                analyzingStage={analyzingStage}
+                focusedPauseIndex={focusedPauseIndex}
+                onSelectPause={setFocusedPauseIndex}
               />
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -563,18 +1070,27 @@ export default function App() {
                   </div>
                 </div>
                 <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
-                  <div className="text-xs text-zinc-400">Cut Silence</div>
+                  <div className="text-xs text-zinc-400">Cut Dead Air</div>
                   <div className="mt-1 font-mono text-lg font-semibold text-red-400">
-                    {analysis ? `${analysis.removed_silence_sec.toFixed(1)}s (${savedPercent}%)` : "--"}
+                    {analysis
+                      ? `${(analysis.removed_silence_sec ?? 0).toFixed(1)}s (${savedPercent}%)`
+                      : "--"}
                   </div>
                 </div>
-                <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
-                  <div className="text-xs text-zinc-400">Segments</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-amber-400">
-                    {analysis ? analysis.kept_segments.length : 0}
+                <div className="rounded-xl border border-purple-500/25 bg-purple-500/5 p-3">
+                  <div className="text-xs text-purple-300">Emotion Beats</div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-purple-300">
+                    {analysis ? (analysis.emotional_beats_count ?? 0) : 0}
                   </div>
                 </div>
               </div>
+
+              <SilenceEmotionCard
+                analysis={analysis}
+                isAnalyzing={isAnalyzingSilence}
+                focusedPauseIndex={focusedPauseIndex}
+                onSelectPause={setFocusedPauseIndex}
+              />
 
               <div className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
                 <div className="min-w-52 flex-1">
@@ -606,9 +1122,14 @@ export default function App() {
         {/* TAB 2: POP-UP CAPTIONS */}
         {tab === "captions" && (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            {/* ASR & Style Controls */}
+            {/* ASR, 3-Stage Accuracy Pipeline & Style Controls */}
             <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
-              <h2 className="text-sm font-semibold text-white">Local mlx-whisper ASR</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-white">3-Stage Accuracy ASR</h2>
+                <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                  100% Local
+                </span>
+              </div>
 
               <div className="space-y-2 text-xs">
                 <label className="block text-zinc-300">Whisper Model (Apple Silicon Metal)</label>
@@ -617,11 +1138,127 @@ export default function App() {
                   onChange={(e) => setModelKey(e.target.value as "small" | "large-v3-turbo-q4")}
                   className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-zinc-200"
                 >
-                  <option value="small">whisper-small-mlx (~500 MB RAM · Default)</option>
                   <option value="large-v3-turbo-q4">
-                    whisper-large-v3-turbo-q4 (~1.0 GB RAM · Hinglish)
+                    whisper-large-v3-turbo-q4 (~1.0 GB RAM · Default / Hinglish)
                   </option>
+                  <option value="small">whisper-small-mlx (~500 MB RAM · Ultra-Light)</option>
                 </select>
+              </div>
+
+              {/* Stage 3 Proofread Mode Selector (Matches Fast VAD+ vs Shorts AI) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-zinc-300">
+                  <span>Stage 3 Proofread Mode</span>
+                  {health && health.mlx_lm_available === false && enableAiProofread && (
+                    <span className="text-[10px] text-amber-300">needs mlx-lm</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEnableAiProofread(false)}
+                    className={`flex flex-col items-start gap-0.5 rounded-xl border p-2.5 text-left transition ${
+                      !enableAiProofread
+                        ? "border-amber-400/70 bg-amber-500/15 text-amber-100"
+                        : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                      <Zap className="h-3.5 w-3.5" />
+                      Hybrid Fast
+                    </span>
+                    <span className="text-[10px] opacity-80">Instant · Glossary + Snap</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEnableAiProofread(true)}
+                    className={`flex flex-col items-start gap-0.5 rounded-xl border p-2.5 text-left transition ${
+                      enableAiProofread
+                        ? "border-purple-400/70 bg-purple-500/15 text-purple-100"
+                        : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                      <Brain className="h-3.5 w-3.5" />
+                      AI Proofread
+                    </span>
+                    <span className="text-[10px] opacity-80">Qwen2.5-3B · +2–4s</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Stage 1 & Stage 2 Priming Controls */}
+              <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 text-xs">
+                <label className="flex items-start gap-2 text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={speechClarityFilter}
+                    onChange={(e) => setSpeechClarityFilter(e.target.checked)}
+                    className="mt-0.5 rounded border-zinc-700 bg-zinc-950"
+                  />
+                  <span>
+                    <strong className="font-medium text-emerald-300">
+                      Stage 1 Speech Clarity Pre-Filter
+                    </strong>
+                    <span className="block text-[10px] text-zinc-400">
+                      85 Hz HPF + denoise + voice leveling + 3 kHz consonant boost (ASR-only)
+                    </span>
+                  </span>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-zinc-300">Stage 2 Video Topic (1-line hint)</span>
+                  <input
+                    type="text"
+                    placeholder="e.g. Building SilenceCut for DaVinci Resolve"
+                    value={videoTopic}
+                    onChange={(e) => setVideoTopic(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-200 placeholder:text-zinc-600"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="flex items-center justify-between text-zinc-300">
+                    <span>Personal Glossary (comma-separated)</span>
+                    <span className="text-[10px] text-zinc-500">
+                      {parseGlossaryText(glossaryText).length} terms
+                    </span>
+                  </span>
+                  <textarea
+                    rows={2}
+                    value={glossaryText}
+                    onChange={(e) => setGlossaryText(e.target.value)}
+                    placeholder="DaVinci Resolve, SilenceCut, Next.js, Supabase..."
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600"
+                  />
+                </label>
+
+                <div className="border-t border-zinc-800/80 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowScriptBox((v) => !v)}
+                    className="flex w-full items-center justify-between text-left text-zinc-300 hover:text-white"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <FileText className="h-3.5 w-3.5 text-sky-400" />
+                      Reference Script / Bullet Notes (Optional)
+                    </span>
+                    {showScriptBox ? (
+                      <ChevronUp className="h-3.5 w-3.5 text-zinc-400" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
+                    )}
+                  </button>
+                  {showScriptBox && (
+                    <textarea
+                      rows={4}
+                      value={referenceScript}
+                      onChange={(e) => setReferenceScript(e.target.value)}
+                      placeholder="Paste rough script or talking points here so low-confidence words snap phonetically to your exact terms..."
+                      className="mt-2 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600"
+                    />
+                  )}
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2.5 text-xs">
@@ -650,24 +1287,80 @@ export default function App() {
                 </label>
               </div>
 
-              <div className="flex gap-2">
+              {/* Voice-Sync Engine Controls */}
+              <div className="space-y-2.5 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-2.5 text-xs">
+                <label className="flex items-center gap-2 font-medium text-emerald-200">
+                  <input
+                    type="checkbox"
+                    checked={chunking.voice_sync_smoothing}
+                    onChange={(e) =>
+                      setChunking((c) => ({ ...c, voice_sync_smoothing: e.target.checked }))
+                    }
+                    className="rounded border-zinc-700 bg-zinc-950"
+                  />
+                  Voice-Sync Smoothing (steady highlight pace)
+                </label>
+                <label className="block space-y-1">
+                  <div className="flex justify-between text-zinc-300">
+                    <span>Voice Sync Offset</span>
+                    <span className="font-mono text-emerald-300">
+                      {chunking.sync_offset_ms > 0
+                        ? `+${chunking.sync_offset_ms} ms`
+                        : `${chunking.sync_offset_ms} ms`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-150}
+                    max={150}
+                    step={10}
+                    value={chunking.sync_offset_ms}
+                    onChange={(e) =>
+                      setChunking((c) => ({ ...c, sync_offset_ms: Number(e.target.value) }))
+                    }
+                    className="w-full"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-2">
                 <button
                   type="button"
                   disabled={Boolean(busyLabel)}
                   onClick={handleTranscribe}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-amber-500 px-3 py-2 text-sm font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                  className={`flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-semibold transition disabled:opacity-50 ${
+                    enableAiProofread
+                      ? "bg-gradient-to-r from-amber-500 to-purple-500 text-white hover:brightness-110"
+                      : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                  }`}
                 >
-                  <Sparkles className="h-4 w-4" />
-                  Transcribe
+                  <Sparkles className={`h-4 w-4 ${isTranscribing ? "animate-spin" : ""}`} />
+                  {isTranscribing
+                    ? "Running 3-Stage Pipeline..."
+                    : enableAiProofread
+                      ? "Transcribe + AI Proofread"
+                      : "Transcribe & Sync"}
                 </button>
-                <button
-                  type="button"
-                  disabled={!words.length || Boolean(busyLabel)}
-                  onClick={handleRechunk}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
-                >
-                  Re-Chunk
-                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={!words.length || Boolean(busyLabel)}
+                    onClick={handleProofreadNow}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-3 py-1.5 text-xs font-medium text-purple-200 hover:bg-purple-500/20 disabled:opacity-40"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" />
+                    {enableAiProofread ? "AI Proofread Now" : "Snap Glossary/Script"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!words.length || Boolean(busyLabel)}
+                    onClick={handleRechunk}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    Re-Sync Cues
+                  </button>
+                </div>
               </div>
 
               <div className="border-t border-zinc-800 pt-3">
@@ -772,15 +1465,85 @@ export default function App() {
               </div>
             </section>
 
-            {/* Preview + Editable Cues + Apply */}
+            {/* Preview + Voice-Sync Telemetry + Accuracy Banner + Editable Cues + Apply */}
             <section className="space-y-4 lg:col-span-8">
-              <CaptionPreview cue={activeCue} style={style} />
+              <CaptionPreview
+                cue={activeCue}
+                allCues={cues}
+                selectedCueIdx={selectedCueIdx}
+                onSelectCue={setSelectedCueIdx}
+                style={style}
+                isTranscribing={isTranscribing}
+                transcribingStage={transcribingStage}
+              />
+
+              {syncStats && (
+                <div className="animate-card-reveal grid grid-cols-2 gap-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3 sm:grid-cols-4">
+                  <div>
+                    <div className="flex items-center gap-1 text-[11px] text-emerald-300">
+                      <Gauge className="h-3.5 w-3.5" /> Sync Score
+                    </div>
+                    <div className="mt-0.5 font-mono text-base font-bold text-white">
+                      {Math.round(syncStats.sync_score ?? 100)}%
+                    </div>
+                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-amber-400 to-emerald-400 transition-all duration-500"
+                        style={{ width: `${Math.min(100, Math.max(0, syncStats.sync_score ?? 100))}%` }}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-zinc-400">Speaking Pace</div>
+                    <div className="mt-0.5 font-mono text-base font-semibold text-amber-300">
+                      {Math.round(syncStats.avg_wpm ?? 0)} WPM
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-zinc-400">Smoothed Spikes</div>
+                    <div className="mt-0.5 font-mono text-base font-semibold text-emerald-300">
+                      {syncStats.repaired_words_count ?? 0} words
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-zinc-400">Word Speed Range</div>
+                    <div className="mt-0.5 font-mono text-base font-semibold text-zinc-200">
+                      {Math.round(syncStats.min_word_ms ?? 0)}–{Math.round(syncStats.max_word_ms ?? 0)}ms
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <AccuracyCorrectionsBanner
+                report={accuracyReport}
+                cues={cues}
+                lowConfidenceThreshold={LOW_CONFIDENCE_THRESHOLD}
+                onJumpToCue={(idx) => {
+                  setOnlyLowConfidenceCues(false);
+                  setSelectedCueIdx(idx);
+                }}
+              />
 
               <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-sm font-semibold text-white">
-                    Editable Pop-Up Cues ({cues.length})
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold text-white">
+                      Editable Pop-Up Cues ({cues.length})
+                    </h3>
+                    {cues.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setOnlyLowConfidenceCues((v) => !v)}
+                        className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                          onlyLowConfidenceCues
+                            ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                            : "border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                        }`}
+                      >
+                        {onlyLowConfidenceCues ? "Showing Amber Only" : "Filter Low Confidence"}
+                      </button>
+                    )}
+                  </div>
                   <div className="flex items-center gap-2.5 text-xs">
                     <label className="flex items-center gap-1.5 text-zinc-400">
                       Track:
@@ -808,36 +1571,159 @@ export default function App() {
 
                 {cues.length === 0 ? (
                   <p className="py-6 text-center text-xs text-zinc-500">
-                    Click <strong>Transcribe</strong> to generate editable word-timed pop-up cues.
+                    Click <strong>Transcribe &amp; Sync</strong> to generate editable voice-synced pop-up cues.
                   </p>
                 ) : (
-                  <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                    {cues.map((cue, idx) => (
-                      <div
-                        key={cue.index}
-                        onClick={() => setSelectedCueIdx(idx)}
-                        className={`flex items-center gap-3 rounded-lg border px-3 py-2 text-xs transition ${
-                          selectedCueIdx === idx
-                            ? "border-amber-400/60 bg-amber-500/10"
-                            : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
-                        }`}
-                      >
-                        <span className="w-24 shrink-0 font-mono text-[11px] text-zinc-400">
-                          {fmtSec(cue.start_ms / 1000)}–{fmtSec(cue.end_ms / 1000)}
-                        </span>
-                        <input
-                          type="text"
-                          value={cue.text}
-                          onChange={(e) => handleCueTextEdit(idx, e.target.value)}
-                          className="w-full bg-transparent text-sm text-zinc-100 focus:outline-none"
-                        />
-                      </div>
-                    ))}
+                  <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
+                    {cues.map((cue, idx) => {
+                      const hasLowConf = cue.words.some(
+                        (w) => w.confidence < LOW_CONFIDENCE_THRESHOLD && w.corrected_by !== "user"
+                      );
+                      const hasAutoFix = cue.words.some(
+                        (w) =>
+                          w.corrected_by === "glossary" ||
+                          w.corrected_by === "script_snap" ||
+                          w.corrected_by === "ai_proofread"
+                      );
+                      if (onlyLowConfidenceCues && !hasLowConf) return null;
+
+                      return (
+                        <div
+                          key={cue.index}
+                          onClick={() => setSelectedCueIdx(idx)}
+                          className={`animate-card-reveal space-y-1.5 rounded-lg border px-3 py-2 text-xs transition ${
+                            selectedCueIdx === idx
+                              ? "border-amber-400/70 bg-amber-500/12 shadow-[0_0_12px_rgba(245,158,11,0.12)]"
+                              : hasLowConf
+                                ? "border-amber-500/45 bg-amber-500/5 hover:border-amber-400/70"
+                                : "border-zinc-800 bg-zinc-950/70 hover:border-zinc-700"
+                          }`}
+                        >
+                          <div className="flex items-center gap-3">
+                            <span className="w-24 shrink-0 font-mono text-[11px] text-zinc-400">
+                              {fmtSec(cue.start_ms / 1000)}–{fmtSec(cue.end_ms / 1000)}
+                            </span>
+                            <input
+                              type="text"
+                              value={cue.text}
+                              onChange={(e) => handleCueTextEdit(idx, e.target.value)}
+                              className="w-full bg-transparent text-sm text-zinc-100 focus:outline-none"
+                            />
+                            {hasLowConf && (
+                              <span
+                                title="Contains word(s) under 72% Whisper confidence"
+                                className="shrink-0 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300"
+                              >
+                                Check
+                              </span>
+                            )}
+                            {!hasLowConf && hasAutoFix && (
+                              <span className="shrink-0 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                                Fixed
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Per-word confidence chips, 1-click suggestions & live AI fix badges */}
+                          {(hasLowConf || hasAutoFix) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pl-24">
+                              {cue.words.map((w, wi) => {
+                                const isLow =
+                                  w.confidence < LOW_CONFIDENCE_THRESHOLD &&
+                                  w.corrected_by !== "user";
+                                const isFixed =
+                                  w.corrected_by === "glossary" ||
+                                  w.corrected_by === "script_snap" ||
+                                  w.corrected_by === "ai_proofread";
+
+                                if (isLow) {
+                                  return (
+                                    <span
+                                      key={`${wi}-${w.start_ms}`}
+                                      className="inline-flex flex-wrap items-center gap-1 rounded-md border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-200"
+                                    >
+                                      <span className="font-medium">{w.text}</span>
+                                      <span className="font-mono text-[10px] text-amber-300/80">
+                                        {Math.round(w.confidence * 100)}%
+                                      </span>
+                                      {(w.suggestions ?? []).map((sugg) => (
+                                        <button
+                                          key={sugg}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            handleApplySuggestion(idx, wi, sugg);
+                                          }}
+                                          className="rounded bg-amber-400/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-400 hover:text-zinc-950"
+                                        >
+                                          → {sugg}
+                                        </button>
+                                      ))}
+                                    </span>
+                                  );
+                                }
+
+                                if (isFixed && w.original_text) {
+                                  const isAi = w.corrected_by === "ai_proofread";
+                                  return (
+                                    <span
+                                      key={`${wi}-${w.start_ms}`}
+                                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] ${
+                                        isAi
+                                          ? "border-purple-400/45 bg-purple-500/15 text-purple-200"
+                                          : "border-emerald-400/40 bg-emerald-500/12 text-emerald-200"
+                                      }`}
+                                    >
+                                      <span className="line-through opacity-60">
+                                        {w.original_text}
+                                      </span>
+                                      <span>→</span>
+                                      <span className="font-semibold">{w.text}</span>
+                                      <button
+                                        type="button"
+                                        title="Undo automatic fix"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleUndoWordFix(idx, wi);
+                                        }}
+                                        className="ml-0.5 rounded p-0.5 opacity-70 hover:bg-white/10 hover:opacity-100"
+                                      >
+                                        <RotateCcw className="h-2.5 w-2.5" />
+                                      </button>
+                                    </span>
+                                  );
+                                }
+
+                                return null;
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
             </section>
           </div>
+        )}
+
+        {/* TAB 3: AUTO-SFX */}
+        {tab === "sfx" && (
+          <AutoSfxPanel
+            sourceMode={sourceMode}
+            filePath={filePath}
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            words={words}
+            analysis={analysis}
+            referenceScript={referenceScript}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
         )}
       </main>
 

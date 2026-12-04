@@ -476,7 +476,7 @@ local function handle_insert_captions(payload)
   for _, cue in ipairs(cues) do
     local start_ms = math.max(0, safe_num(cue.start_ms, 0))
     local end_ms = math.max(start_ms + 120, safe_num(cue.end_ms, start_ms + 500))
-    local record_frame = tl_start_frame + math.floor((start_ms / 1000.0) * tl_fps)
+    local record_frame = tl_start_frame + math.floor((start_ms / 1000.0) * tl_fps + 0.5)
     local dur_frames = math.max(2, math.ceil(((end_ms - start_ms) / 1000.0) * tl_fps))
 
     local clip_info = {
@@ -520,6 +520,104 @@ local function handle_insert_captions(payload)
   }
 end
 
+local function _find_or_create_bin(mp, bin_name)
+  local ok_root, root = pcall(function() return mp:GetRootFolder() end)
+  if not ok_root or not root then return nil end
+  local subs = root:GetSubFolderList() or {}
+  for _, sub in ipairs(subs) do
+    local ok_name, name = pcall(function() return sub:GetName() end)
+    if ok_name and tostring(name) == bin_name then
+      return sub
+    end
+  end
+  local ok_add, created = pcall(function() return mp:AddSubFolder(root, bin_name) end)
+  if ok_add and created then
+    return created
+  end
+  return root
+end
+
+local function handle_apply_sfx(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local clips = payload.clips or {}
+  if #clips == 0 then error("clips is empty.") end
+
+  local bin_name = safe_str(payload.binName, "SilenceCut_SFX")
+  if #bin_name == 0 then bin_name = "SilenceCut_SFX" end
+
+  local prev_folder = nil
+  pcall(function() prev_folder = mp:GetCurrentFolder() end)
+  local sfx_bin = _find_or_create_bin(mp, bin_name)
+  if sfx_bin then
+    pcall(function() mp:SetCurrentFolder(sfx_bin) end)
+  end
+
+  local max_audio_track = 2
+  for _, clip in ipairs(clips) do
+    local t_idx = math.max(2, math.floor(safe_num(clip.trackIndex, 2)))
+    if t_idx > max_audio_track then max_audio_track = t_idx end
+  end
+
+  local cur_a_tracks = safe_num(tl:GetTrackCount("audio"), 1)
+  while cur_a_tracks < max_audio_track do
+    local ok_add = pcall(function() tl:AddTrack("audio", "stereo") end)
+    if not ok_add then
+      pcall(function() tl:AddTrack("audio") end)
+    end
+    cur_a_tracks = cur_a_tracks + 1
+  end
+
+  local _, by_path = collect_media_lookup(mp, tl)
+  local placed = 0
+  local missing = 0
+
+  for _, clip in ipairs(clips) do
+    local file_path = safe_str(clip.filePath, "")
+    local mpi = (#file_path > 0) and by_path[file_path] or nil
+    if not mpi and #file_path > 0 then
+      local imported = mp:ImportMedia({ file_path }) or {}
+      if imported[1] then
+        mpi = imported[1]
+        by_path[file_path] = mpi
+      end
+    end
+
+    if mpi then
+      local track_idx = math.max(2, math.floor(safe_num(clip.trackIndex, 2)))
+      local rec_frame = math.floor(safe_num(clip.recordFrame, safe_num(tl:GetStartFrame(), 0)))
+      local clip_info = {
+        mediaPoolItem = mpi,
+        mediaType = 2,
+        trackIndex = track_idx,
+        recordFrame = rec_frame,
+      }
+      local ok_app, items = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
+      if ok_app and type(items) == "table" and items[1] then
+        placed = placed + 1
+      end
+    else
+      missing = missing + 1
+    end
+    wait_sec(0.005)
+  end
+
+  if prev_folder then
+    pcall(function() mp:SetCurrentFolder(prev_folder) end)
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    bin_name = bin_name,
+    requested_clips = #clips,
+    placed_clips = placed,
+    missing_files = missing,
+  }
+end
+
 local function dispatch_command(cmd)
   local action = cmd.action
   local payload = cmd.payload or {}
@@ -529,6 +627,8 @@ local function dispatch_command(cmd)
     return handle_create_cut_timeline(payload)
   elseif action == "insert_captions" then
     return handle_insert_captions(payload)
+  elseif action == "apply_sfx" then
+    return handle_apply_sfx(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end

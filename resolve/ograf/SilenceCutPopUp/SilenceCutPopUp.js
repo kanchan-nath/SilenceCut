@@ -250,25 +250,53 @@ class SilenceCutPopUp extends HTMLElement {
     }
 
     const s = this._state;
-    const popDur = Number(this._payloadStyle.popDurationMs) || 90;
+    const basePopDur = Number(this._payloadStyle.popDurationMs) || 95;
     const peak = clamp(Number(s.popIntensity || this._payloadStyle.popScale || 1.12), 1.0, 1.35);
-    const introScale = popScale(ms / popDur, peak);
+    const introScale = popScale(ms / basePopDur, peak);
+    const introY = ms < basePopDur ? (1 - clamp(ms / basePopDur, 0, 1)) * 10 : 0;
     this._scene.style.opacity = "1";
-    this._pill.style.transform = `scale(${(ms < popDur ? introScale : 1.0).toFixed(3)})`;
+    this._pill.style.transform = `translateY(${introY.toFixed(2)}px) scale(${(ms < basePopDur ? introScale : 1.0).toFixed(3)})`;
 
     const baseColor = s.baseColor || "#ffffff";
     const hiColor = s.highlightColor || "#ffe600";
+    const words = this._parsedWords || [];
+
+    // Find active word index with zero-flicker handoff inside continuous speech
+    let activeIdx = -1;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      const nextStart = i + 1 < words.length ? words[i + 1].startMs : w.endMs;
+      const effectiveEnd = nextStart > w.endMs && nextStart - w.endMs <= 160 ? nextStart : w.endMs;
+      if (ms >= w.startMs && ms < effectiveEnd) {
+        activeIdx = i;
+        break;
+      }
+    }
+    if (activeIdx === -1 && words.length > 0 && ms >= words[words.length - 1].startMs) {
+      activeIdx = words.length - 1;
+    }
 
     (this._wordEls || []).forEach((el, idx) => {
-      const w = this._parsedWords[idx];
-      const active = ms >= w.startMs && ms <= w.endMs;
-      if (active) {
-        const wScale = popScale((ms - w.startMs) / popDur, peak) * 1.04;
+      const w = words[idx];
+      if (!w) return;
+      const wordDur = Math.max(80, (w.endMs || 0) - (w.startMs || 0));
+      const adaptivePop = clamp(wordDur * 0.36, 65, 130);
+
+      if (idx === activeIdx) {
+        const elapsed = Math.max(0, ms - w.startMs);
+        const wScale = popScale(elapsed / adaptivePop, peak) * 1.04;
+        const liftY = -3.5 * clamp(elapsed / (adaptivePop * 0.6), 0, 1);
         el.style.color = hiColor;
-        el.style.transform = `scale(${wScale.toFixed(3)})`;
+        el.style.opacity = "1";
+        el.style.transform = `translateY(${liftY.toFixed(2)}px) scale(${wScale.toFixed(3)})`;
+      } else if (activeIdx !== -1 && idx < activeIdx) {
+        el.style.color = baseColor;
+        el.style.opacity = "1";
+        el.style.transform = "translateY(0px) scale(1.000)";
       } else {
         el.style.color = baseColor;
-        el.style.transform = "scale(1.000)";
+        el.style.opacity = "0.86";
+        el.style.transform = "translateY(0px) scale(1.000)";
       }
     });
   }

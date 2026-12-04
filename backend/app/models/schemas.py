@@ -4,7 +4,19 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
+class WordTiming(BaseModel):
+    text: str
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    original_text: str | None = None
+    corrected_by: Literal["none", "glossary", "script_snap", "ai_proofread", "user"] = "none"
+    suggestions: list[str] = Field(default_factory=list)
+
+
 class SilenceParams(BaseModel):
+    mode: Literal["vad_fast", "shorts_ai"] = "vad_fast"
+    preset: Literal["custom", "shorts_tight", "balanced", "podcast"] = "shorts_tight"
     noise_floor_db: float = Field(default=-36.0, ge=-70.0, le=-10.0)
     auto_noise_floor: bool = False
     vad_threshold: float = Field(default=0.45, ge=0.05, le=0.95)
@@ -13,6 +25,26 @@ class SilenceParams(BaseModel):
     margin_before_ms: int = Field(default=100, ge=0, le=1000)
     margin_after_ms: int = Field(default=150, ge=0, le=1000)
     crossfade_frames: int = Field(default=0, ge=0, le=24)
+    suppress_breaths: bool = True
+    prevent_margin_merge: bool = True
+    preserve_emotional_beats: bool = True
+    emotional_beat_ms: int = Field(default=280, ge=120, le=600)
+    remove_fillers: bool = True
+    asr_model_key: Literal["small", "large-v3-turbo-q4"] = "small"
+    language: str | None = None
+
+
+class PauseDecision(BaseModel):
+    index: int = Field(ge=0)
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(ge=0.0)
+    duration_sec: float = Field(ge=0.0)
+    action: Literal["cut", "emotional_beat", "breath_cut", "filler_cut"]
+    kept_beat_ms: int = Field(default=0, ge=0)
+    reason: str = ""
+    before_text: str = ""
+    after_text: str = ""
+    emotion_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 class TimelineClipItem(BaseModel):
@@ -63,6 +95,14 @@ class SilenceAnalyzeResponse(BaseModel):
     fps: float
     kept_segments: list[KeptSegment]
     waveform_peaks: list[float]
+    mode_used: str = "vad_fast"
+    fallback_reason: str | None = None
+    effective_noise_floor_db: float = -36.0
+    pause_decisions: list[PauseDecision] = Field(default_factory=list)
+    emotional_beats_count: int = 0
+    breaths_removed_count: int = 0
+    fillers_removed_count: int = 0
+    words: list[WordTiming] = Field(default_factory=list)
 
 
 class SilenceApplyRequest(BaseModel):
@@ -77,18 +117,13 @@ class SilenceApplyRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-class WordTiming(BaseModel):
-    text: str
-    start_ms: int = Field(ge=0)
-    end_ms: int = Field(ge=0)
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-
-
 class ChunkingParams(BaseModel):
     max_words_per_cue: int = Field(default=3, ge=1, le=8)
     max_chars_per_cue: int = Field(default=26, ge=8, le=64)
     max_pause_gap_ms: int = Field(default=350, ge=80, le=2000)
     break_on_punctuation: bool = True
+    voice_sync_smoothing: bool = True
+    sync_offset_ms: int = Field(default=0, ge=-250, le=250)
 
 
 class CaptionStyle(BaseModel):
@@ -113,13 +148,55 @@ class CaptionCue(BaseModel):
     words: list[WordTiming] = Field(default_factory=list)
 
 
+class CaptionSyncStats(BaseModel):
+    avg_wpm: float = 0.0
+    min_word_ms: int = 0
+    max_word_ms: int = 0
+    repaired_words_count: int = 0
+    sync_score: int = 100
+
+
+class WordCorrection(BaseModel):
+    word_index: int = Field(ge=0)
+    start_ms: int = Field(ge=0)
+    end_ms: int = Field(ge=0)
+    original_text: str
+    corrected_text: str
+    source: Literal["glossary", "script_snap", "ai_proofread"]
+    confidence_before: float = Field(default=0.0, ge=0.0, le=1.0)
+    reason: str = ""
+
+
+class AccuracyPipelineParams(BaseModel):
+    speech_clarity_filter: bool = True
+    topic: str | None = None
+    glossary: list[str] = Field(default_factory=list)
+    reference_script: str | None = None
+    enable_ai_proofread: bool = False
+    low_confidence_threshold: float = Field(default=0.72, ge=0.3, le=0.95)
+
+
+class AccuracyPipelineReport(BaseModel):
+    clarity_filter_applied: bool = False
+    initial_prompt_used: str | None = None
+    glossary_fixes: int = 0
+    script_snap_fixes: int = 0
+    ai_proofread_fixes: int = 0
+    ai_proofread_used: bool = False
+    ai_proofread_model: str | None = None
+    ai_proofread_note: str | None = None
+    low_confidence_count: int = 0
+    corrections: list[WordCorrection] = Field(default_factory=list)
+
+
 class CaptionTranscribeRequest(BaseModel):
     source_mode: Literal["resolve_timeline", "file"] = "resolve_timeline"
     file_path: str | None = None
-    model_key: Literal["small", "large-v3-turbo-q4"] = "small"
+    model_key: Literal["small", "large-v3-turbo-q4"] = "large-v3-turbo-q4"
     language: str | None = None
     fps: float = Field(default=24.0, gt=0.0)
     chunking: ChunkingParams = Field(default_factory=ChunkingParams)
+    accuracy: AccuracyPipelineParams = Field(default_factory=AccuracyPipelineParams)
 
 
 class CaptionTranscribeResponse(BaseModel):
@@ -133,6 +210,21 @@ class CaptionTranscribeResponse(BaseModel):
     words: list[WordTiming]
     cues: list[CaptionCue]
     warning: str | None = None
+    sync_stats: CaptionSyncStats = Field(default_factory=CaptionSyncStats)
+    accuracy_report: AccuracyPipelineReport = Field(default_factory=AccuracyPipelineReport)
+
+
+class CaptionProofreadRequest(BaseModel):
+    words: list[WordTiming]
+    chunking: ChunkingParams = Field(default_factory=ChunkingParams)
+    accuracy: AccuracyPipelineParams = Field(default_factory=AccuracyPipelineParams)
+
+
+class CaptionProofreadResponse(BaseModel):
+    words: list[WordTiming]
+    cues: list[CaptionCue]
+    sync_stats: CaptionSyncStats = Field(default_factory=CaptionSyncStats)
+    accuracy_report: AccuracyPipelineReport = Field(default_factory=AccuracyPipelineReport)
 
 
 class CaptionRechunkRequest(BaseModel):
@@ -142,6 +234,7 @@ class CaptionRechunkRequest(BaseModel):
 
 class CaptionRechunkResponse(BaseModel):
     cues: list[CaptionCue]
+    sync_stats: CaptionSyncStats = Field(default_factory=CaptionSyncStats)
 
 
 class CaptionApplyRequest(BaseModel):
