@@ -667,6 +667,119 @@ local function handle_apply_sfx(payload)
   }
 end
 
+local function handle_apply_bgm(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local file_path = safe_str(payload.filePath, "")
+  if #file_path == 0 then error("filePath is required.") end
+
+  local bin_name = safe_str(payload.binName, "SilenceCut_BGM")
+  if #bin_name == 0 then bin_name = "SilenceCut_BGM" end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timelineFps, 24.0))
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local track_idx = math.max(2, math.floor(safe_num(payload.trackIndex, 4)))
+
+  local prev_folder = nil
+  pcall(function() prev_folder = mp:GetCurrentFolder() end)
+  local bgm_bin = _find_or_create_bin(mp, bin_name)
+  if bgm_bin then
+    pcall(function() mp:SetCurrentFolder(bgm_bin) end)
+  end
+
+  local cur_a_tracks = safe_num(tl:GetTrackCount("audio"), 1)
+  while cur_a_tracks < track_idx do
+    local ok_add, added = pcall(function() return tl:AddTrack("audio", "stereo") end)
+    if not ok_add or not added then
+      pcall(function() return tl:AddTrack("audio") end)
+    end
+    cur_a_tracks = cur_a_tracks + 1
+  end
+
+  -- Optionally clear previous SilenceCut BGM clips on the target track for clean re-runs
+  local removed_prev = 0
+  if payload.replaceExisting == true then
+    local existing_items = tl:GetItemListInTrack("audio", track_idx) or {}
+    local to_delete = {}
+    for _, item in ipairs(existing_items) do
+      local ok_n, nm = pcall(function() return item:GetName() end)
+      if ok_n and nm and tostring(nm):find("SilenceCut_BGM", 1, true) then
+        to_delete[#to_delete + 1] = item
+      end
+    end
+    if #to_delete > 0 then
+      local ok_del, deleted = pcall(function() return tl:DeleteClips(to_delete, false) end)
+      if ok_del and deleted then
+        removed_prev = #to_delete
+      end
+    end
+  end
+
+  -- Always import fresh WAV so Resolve picks up newly rendered audio
+  local imported = mp:ImportMedia({ file_path }) or {}
+  local mpi = imported[1]
+  if not mpi then
+    local _, by_path = collect_media_lookup(mp, tl)
+    mpi = by_path[file_path]
+  end
+  if not mpi then
+    if prev_folder then pcall(function() mp:SetCurrentFolder(prev_folder) end) end
+    error("Failed to import BGM WAV into MediaPool: " .. file_path)
+  end
+
+  local offset_sec = math.max(0.0, safe_num(payload.offsetSec, 0.0))
+  local rec_frame = tl_start_frame + math.floor(offset_sec * tl_fps + 0.5)
+  local end_frame = _get_audio_clip_end_frame(mpi, payload, tl_fps)
+
+  local clip_info = {
+    mediaPoolItem = mpi,
+    mediaType = 2,
+    trackIndex = track_idx,
+    recordFrame = rec_frame,
+    startFrame = 0,
+    endFrame = end_frame,
+  }
+  local ok_app, items = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
+  local placed = (ok_app and type(items) == "table" and items[1]) and 1 or 0
+
+  -- Optional section transition markers
+  local markers_added = 0
+  if payload.addMarkers == true and type(payload.markers) == "table" then
+    for _, m in ipairs(payload.markers) do
+      local frame_off = math.max(0, math.floor(safe_num(m.frame_offset, 0)))
+      local color = safe_str(m.color, "Purple")
+      local name = safe_str(m.name, "BGM Section")
+      local note = safe_str(m.note, "")
+      local ok_m, added = pcall(function() return tl:AddMarker(frame_off, color, name, note, 1) end)
+      if ok_m and added then
+        markers_added = markers_added + 1
+      end
+    end
+  end
+
+  if prev_folder then
+    pcall(function() mp:SetCurrentFolder(prev_folder) end)
+  end
+
+  if placed == 0 then
+    error("AppendToTimeline failed for BGM clip on Track A" .. tostring(track_idx))
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    bin_name = bin_name,
+    track_index = track_idx,
+    placed_clips = placed,
+    removed_previous = removed_prev,
+    markers_added = markers_added,
+    timeline_start_frame = tl_start_frame,
+    timeline_fps = tl_fps,
+  }
+end
+
 local function dispatch_command(cmd)
   local action = cmd.action
   local payload = cmd.payload or {}
@@ -678,6 +791,8 @@ local function dispatch_command(cmd)
     return handle_insert_captions(payload)
   elseif action == "apply_sfx" then
     return handle_apply_sfx(payload)
+  elseif action == "apply_bgm" then
+    return handle_apply_bgm(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end

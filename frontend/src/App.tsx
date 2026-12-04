@@ -12,6 +12,7 @@ import {
   Gauge,
   HardDrive,
   HeartPulse,
+  Music,
   RefreshCw,
   RotateCcw,
   Scissors,
@@ -31,6 +32,7 @@ import {
   transcribeCaptions,
 } from "./api";
 import { AccuracyCorrectionsBanner } from "./components/AccuracyCorrectionsBanner";
+import { AutoBgmPanel } from "./components/AutoBgmPanel";
 import { AutoSfxPanel } from "./components/AutoSfxPanel";
 import { CaptionPreview } from "./components/CaptionPreview";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
@@ -121,7 +123,7 @@ function estimateWordWeight(word: string): number {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<"silence" | "captions" | "sfx">("silence");
+  const [tab, setTab] = useState<"silence" | "captions" | "sfx" | "bgm">("silence");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [sourceMode, setSourceMode] = useState<"resolve_timeline" | "file">("resolve_timeline");
   const [filePath, setFilePath] = useState("");
@@ -688,6 +690,18 @@ export default function App() {
             >
               <Volume2 className="h-4 w-4" />
               3. Auto-SFX
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("bgm")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "bgm"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Music className="h-4 w-4" />
+              4. Auto-BGM
             </button>
           </div>
 
@@ -1718,6 +1732,20 @@ export default function App() {
             words={words}
             analysis={analysis}
             referenceScript={referenceScript}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 4: AUTO-BGM */}
+        {tab === "bgm" && (
+          <AutoBgmPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            analysis={analysis}
             busyLabel={busyLabel}
             onBusyChange={setBusyLabel}
             onError={setErrorMsg}
