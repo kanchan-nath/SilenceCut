@@ -19,7 +19,10 @@ dist/
 # Temp media & model caches
 tmp/
 .cache/
+sfx_library/.cache/
 *.wav
+*.mp3
+*.m4a
 *.mp4
 *.mov
 *.mkv
