@@ -183,11 +183,31 @@ def apply_glossary_snap(
                         best_sim = sim
                         best_term = term
 
+                # Look ahead: if (w2, w3) is a strictly stronger glossary match, don't greedily swallow w2
+                next_pair_sim = 0.0
+                if i + 2 < n:
+                    w3 = words[i + 2]
+                    if (w3.start_ms - w2.end_ms) <= 260:
+                        _, c2, _ = split_punctuation(w2.text)
+                        _, c3, _ = split_punctuation(w3.text)
+                        next_combined = f"{c2} {c3}".strip()
+                        for term in single_terms:
+                            if len(normalize_token(term)) < 5:
+                                continue
+                            ns = phonetic_similarity(next_combined, term)
+                            if ns > next_pair_sim:
+                                next_pair_sim = ns
+
                 min_conf = min(w.confidence, w2.confidence)
                 should_snap = (best_sim >= 0.84) or (
                     min_conf < max(0.82, low_confidence_threshold) and best_sim >= 0.78
                 )
-                if should_snap and best_term and normalize_token(combined_raw) != normalize_token(best_term):
+                if (
+                    should_snap
+                    and best_term
+                    and best_sim >= next_pair_sim
+                    and normalize_token(combined_raw) != normalize_token(best_term)
+                ):
                     # Preserve full spoken duration across both mis-split words
                     fixed_text = f"{lead1}{best_term}{trail2}"
                     orig_phrase = f"{w.text} {w2.text}"
@@ -388,7 +408,8 @@ def apply_script_snap(
 
                 sim = phonetic_similarity(core, target_core)
                 should_snap = (
-                    (w.confidence < max(0.82, low_confidence_threshold) and sim >= 0.60)
+                    (w.confidence < low_confidence_threshold and sim >= 0.48)
+                    or (w.confidence < max(0.82, low_confidence_threshold) and sim >= 0.60)
                     or sim >= 0.78
                 )
                 fixed_text = f"{lead}{target_core}{trail or target_trail}"
@@ -648,7 +669,15 @@ def _apply_ai_patches_with_fn(
 
         to_text, reason = patch_map[idx]
         # Handle 2-word merge pattern: idx -> "SilenceCut", idx+1 -> ""
-        if to_text and idx + 1 < n and idx + 1 in patch_map and patch_map[idx + 1][0] == "":
+        # Guard: if idx was already corrected to `to_text` by Glossary/Script Snap, don't swallow idx+1.
+        already_resolved = to_text == w.text and w.corrected_by != "none"
+        if (
+            to_text
+            and not already_resolved
+            and idx + 1 < n
+            and idx + 1 in patch_map
+            and patch_map[idx + 1][0] == ""
+        ):
             w2 = words[idx + 1]
             orig_phrase = f"{w.text} {w2.text}"
             new_idx = len(result)

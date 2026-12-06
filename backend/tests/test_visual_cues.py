@@ -56,7 +56,9 @@ def test_classify_detects_scene_cut_ui_popup_flash_and_motion() -> None:
         frames.append(shifted.copy())
 
     cues = classify_frame_sequence(frames, sample_fps=4.0, scene_threshold=0.30, min_gap_sec=1.0)
-    kinds = {c.kind: c for c in cues}
+    kinds: dict[str, VisualCue] = {}
+    for c in cues:
+        kinds.setdefault(c.kind, c)
 
     assert "ui_popup" in kinds
     assert kinds["ui_popup"].suggested_category in ("ui", "pop")

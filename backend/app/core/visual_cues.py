@@ -172,9 +172,9 @@ def classify_frame_sequence(
             )
 
         # 4. Sustained camera zoom / screen scroll motion -> riser
-        elif mean_abs_diff >= 0.055 and active_block_frac >= 0.35:
+        elif mean_abs_diff >= 0.055 and (active_block_frac >= 0.35 or quiet_block_frac <= 0.35):
             sustained_motion_streak += 1
-            if sustained_motion_streak == 3:
+            if sustained_motion_streak >= 3:
                 score = min(1.0, max(0.35, mean_abs_diff * 3.0))
                 candidate = VisualCue(
                     timestamp_sec=ts,
@@ -189,6 +189,8 @@ def classify_frame_sequence(
         if candidate is not None and ts >= 0.05 and (ts - last_ts) >= min_gap_sec:
             cues.append(candidate)
             last_ts = ts
+            if candidate.kind == "zoom_motion":
+                sustained_motion_streak = 0
 
         prev = curr
         prev_edge = curr_edge
