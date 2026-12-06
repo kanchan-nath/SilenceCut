@@ -249,6 +249,7 @@ def test_api_routes_persist_media_and_survive_temp_purge(
                     "asset_id": "test_whoosh",
                     "asset_name": "Test Whoosh",
                     "category": "whoosh",
+                    "sync_mode": "peak",
                     "cached_wav_path": str(wav_in),
                     "timestamp_sec": 1.0,
                     "peak_offset_ms": 50,
