@@ -9,9 +9,14 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.audio_fx_routes import router as audio_fx_router
 from app.api.bgm_routes import router as bgm_router
+from app.api.broll_routes import router as broll_router
+from app.api.facecam_routes import router as facecam_router
+from app.api.markings_routes import router as markings_router
 from app.api.routes import router as api_router
 from app.api.sfx_routes import router as sfx_router
+from app.api.transitions_routes import router as transitions_router
 from app.api.voice_routes import router as voice_router
 from app.bridge.routes import router as bridge_router
 from app.core.ffmpeg_io import cleanup_stale_temp_dirs
@@ -37,6 +42,11 @@ app.include_router(api_router)
 app.include_router(sfx_router)
 app.include_router(bgm_router)
 app.include_router(voice_router)
+app.include_router(markings_router)
+app.include_router(broll_router)
+app.include_router(audio_fx_router)
+app.include_router(transitions_router)
+app.include_router(facecam_router)
 app.include_router(bridge_router)
 
 if FRONTEND_ASSETS_DIR.is_dir():
@@ -48,7 +58,10 @@ async def root():
     """Serve the built Vite + TypeScript + Tailwind SPA if present, otherwise status JSON."""
     index_file = FRONTEND_DIR / "index.html"
     if index_file.is_file():
-        return FileResponse(index_file)
+        return FileResponse(
+            index_file,
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
     return JSONResponse(
         {
             "service": "SilenceCut",

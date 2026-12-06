@@ -44,6 +44,7 @@ from app.core.ffmpeg_io import (
     extract_audio_16k_mono,
     read_wav_float32,
 )
+from app.core.media_storage import get_persistent_media_root
 from app.core.proofread import run_accuracy_stage3
 from app.core.silence import (
     SilenceDetectionResult,
@@ -91,6 +92,7 @@ def get_system_health() -> dict[str, Any]:
     disk = shutil.disk_usage(TEMP_ROOT)
     temp_free_gb = round(disk.free / (1024**3), 2)
 
+    media_root = get_persistent_media_root()
     return {
         "available_ram_mb": available_mb,
         "total_ram_mb": total_mb,
@@ -98,6 +100,7 @@ def get_system_health() -> dict[str, Any]:
         "memory_ok": available_mb >= MIN_AVAILABLE_RAM_MB,
         "temp_free_gb": temp_free_gb,
         "temp_root": str(TEMP_ROOT),
+        "media_root": str(media_root),
     }
 
 

@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
 from app.bridge.manager import bridge_manager
-from app.config import TEMP_ROOT
+from app.core.media_storage import get_project_media_dir
 from app.core.sfx_library import (
     DEFAULT_DIALOGUE_LUFS,
     SFX_CACHE_DIR,
@@ -136,8 +136,7 @@ async def render_sfx_job(payload: SfxRenderRequest) -> SfxRenderResponse:
         else:
             dialogue_lufs = DEFAULT_DIALOGUE_LUFS
 
-    out_dir = TEMP_ROOT / payload.job_id / "sfx"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = get_project_media_dir("sfx", payload.job_id)
 
     rendered_cues: list[SfxCue] = []
     resolve_clips: list[dict] = []

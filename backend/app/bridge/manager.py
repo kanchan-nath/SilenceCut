@@ -109,9 +109,30 @@ class BridgeManager:
             payload=cmd.payload,
         )
 
+    def update_context(
+        self,
+        *,
+        project_name: str | None = None,
+        timeline_name: str | None = None,
+        timeline_fps: float | None = None,
+    ) -> None:
+        """Keep active Resolve project/timeline metadata fresh when user switches projects."""
+        if project_name is not None and str(project_name).strip():
+            self._session.project_name = str(project_name).strip()
+        if timeline_name is not None and str(timeline_name).strip():
+            self._session.timeline_name = str(timeline_name).strip()
+        if timeline_fps is not None and float(timeline_fps) > 0:
+            self._session.timeline_fps = float(timeline_fps)
+
     def submit_result(self, result: BridgeResultRequest) -> bool:
         """Resolve or fail a pending command Future by command_id."""
         self.touch()
+        if result.ok and isinstance(result.data, dict):
+            self.update_context(
+                project_name=result.data.get("project_name"),
+                timeline_name=result.data.get("timeline_name"),
+                timeline_fps=result.data.get("timeline_fps"),
+            )
         fut = self._pending.pop(result.command_id, None)
         if fut is None or fut.done():
             return False

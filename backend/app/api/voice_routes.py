@@ -15,7 +15,7 @@ from app.bridge.manager import (
     BridgeUnavailableError,
     bridge_manager,
 )
-from app.config import TEMP_ROOT
+from app.core.media_storage import find_job_media_file, get_project_media_dir
 from app.core.voice_enhancer import (
     VOICE_PRESETS,
     TimelineAudioClip,
@@ -71,8 +71,7 @@ async def upload_voice_audio(
         )
 
     resolved_job_id = (job_id or "").strip() or uuid.uuid4().hex[:10]
-    voice_dir = TEMP_ROOT / resolved_job_id / "voice"
-    voice_dir.mkdir(parents=True, exist_ok=True)
+    voice_dir = get_project_media_dir("voice", resolved_job_id)
 
     src_upload = voice_dir / f"upload_{uuid.uuid4().hex[:8]}{ext}"
     with src_upload.open("wb") as handle:
@@ -100,8 +99,7 @@ async def upload_voice_audio(
 async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSourceResponse:
     """Extract ALL clips from the chosen Resolve audio track (A1, A2, A3...) or a local file."""
     resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
-    voice_dir = TEMP_ROOT / resolved_job_id / "voice"
-    voice_dir.mkdir(parents=True, exist_ok=True)
+    voice_dir = get_project_media_dir("voice", resolved_job_id)
     raw_wav = voice_dir / "raw_48k.wav"
 
     if payload.source_mode == "file":
@@ -220,8 +218,7 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
 @router.post("/process", response_model=VoiceProcessResponse)
 async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessResponse:
     """Apply studio voice mastering (EQ, sharpen, optional denoise, compression, LUFS norm) & optionally send to Resolve."""
-    voice_dir = TEMP_ROOT / payload.job_id / "voice"
-    voice_dir.mkdir(parents=True, exist_ok=True)
+    voice_dir = get_project_media_dir("voice", payload.job_id)
     out_wav = voice_dir / "SilenceCut_Voice_Enhanced.wav"
 
     try:
@@ -317,7 +314,7 @@ async def stream_voice_audio(job_id: str, kind: str) -> FileResponse:
     if not filename:
         raise HTTPException(status_code=400, detail=f"Invalid audio kind: {kind}")
 
-    target = TEMP_ROOT / job_id / "voice" / filename
-    if not target.is_file():
+    target = find_job_media_file("voice", job_id, filename)
+    if target is None or not target.is_file():
         raise HTTPException(status_code=404, detail=f"Voice audio not available yet: {kind}")
     return FileResponse(target, media_type="audio/wav")

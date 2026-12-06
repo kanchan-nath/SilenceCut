@@ -1,5 +1,6 @@
 """Runtime configuration and MacBook M2 resource limits for SilenceCut."""
 
+import os
 from pathlib import Path
 import tempfile
 
@@ -11,6 +12,14 @@ VAD_WINDOW_SAMPLES = 512  # 32 ms @ 16 kHz (Silero VAD v5/v6 requirement)
 
 TEMP_ROOT = Path(tempfile.gettempdir()) / "silencecut"
 TEMP_MAX_AGE_SEC = 7200  # 2 hours
+
+# Persistent media storage for all Resolve-imported generated assets (never auto-purged)
+PERSISTENT_MEDIA_ROOT = Path(
+    os.environ.get(
+        "SILENCECUT_MEDIA_ROOT",
+        str(Path.home() / "Movies" / "SilenceCut Media"),
+    )
+).expanduser()
 
 # MacBook M2 16 GB RAM swap-protection thresholds before loading ASR / LLM weights
 MIN_AVAILABLE_RAM_MB = 2500

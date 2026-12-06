@@ -14,7 +14,7 @@ from app.bridge.manager import (
     BridgeUnavailableError,
     bridge_manager,
 )
-from app.config import TEMP_ROOT
+from app.core.media_storage import find_job_media_file, get_project_media_dir
 from app.core.bgm_analyzer import (
     BgmAnalysisResult,
     analyze_bgm_track,
@@ -64,8 +64,7 @@ async def upload_bgm_track(
 
     resolved_job_id = (job_id or "").strip() or uuid.uuid4().hex[:10]
     bgm_id = uuid.uuid4().hex[:10]
-    bgm_dir = TEMP_ROOT / resolved_job_id / "bgm"
-    bgm_dir.mkdir(parents=True, exist_ok=True)
+    bgm_dir = get_project_media_dir("bgm", resolved_job_id)
 
     src_upload = bgm_dir / f"upload_{bgm_id}{ext}"
     with src_upload.open("wb") as handle:
@@ -185,7 +184,7 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
         if not sfx_timestamps and tl_cuts:
             sfx_timestamps = tl_cuts
 
-    bgm_dir = TEMP_ROOT / payload.job_id / "bgm"
+    bgm_dir = get_project_media_dir("bgm", payload.job_id)
     try:
         result = render_synced_bgm(
             raw_wav_path=payload.raw_wav_path,
@@ -286,7 +285,7 @@ async def stream_bgm_audio(job_id: str, kind: str) -> FileResponse:
     if not filename:
         raise HTTPException(status_code=400, detail=f"Invalid audio kind: {kind}")
 
-    target = TEMP_ROOT / job_id / "bgm" / filename
-    if not target.is_file():
+    target = find_job_media_file("bgm", job_id, filename)
+    if target is None or not target.is_file():
         raise HTTPException(status_code=404, detail=f"BGM audio not rendered yet: {kind}")
     return FileResponse(target, media_type="audio/wav")

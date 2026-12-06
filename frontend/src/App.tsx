@@ -3,10 +3,12 @@ import {
   Activity,
   AlertTriangle,
   Brain,
+  Camera,
   Captions,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clapperboard,
   Cpu,
   Download,
   FileText,
@@ -15,9 +17,12 @@ import {
   HeartPulse,
   Mic,
   Music,
+  PenTool,
   RefreshCw,
   RotateCcw,
   Scissors,
+  Shuffle,
+  Sliders,
   SlidersHorizontal,
   Snowflake,
   Sparkles,
@@ -36,10 +41,15 @@ import {
   transcribeCaptions,
 } from "./api";
 import { AccuracyCorrectionsBanner } from "./components/AccuracyCorrectionsBanner";
+import { AudioFxPanel } from "./components/AudioFxPanel";
 import { AutoBgmPanel } from "./components/AutoBgmPanel";
+import { AutoBrollPanel } from "./components/AutoBrollPanel";
 import { AutoSfxPanel } from "./components/AutoSfxPanel";
 import { CaptionPreview } from "./components/CaptionPreview";
+import { FacecamPanel } from "./components/FacecamPanel";
+import { MarkingsPanel } from "./components/MarkingsPanel";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
+import { TransitionsPanel } from "./components/TransitionsPanel";
 import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
 import { WaveformViewer } from "./components/WaveformViewer";
 import { applyCorrectedSrtToCues, exportCuesToSrt } from "./srtUtils";
@@ -130,7 +140,7 @@ function estimateWordWeight(word: string): number {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<"silence" | "captions" | "sfx" | "bgm" | "voice">("silence");
+  const [tab, setTab] = useState<"silence" | "captions" | "sfx" | "bgm" | "voice" | "markings" | "broll" | "audio_fx" | "transitions" | "facecam">("silence");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [sourceMode, setSourceMode] = useState<"resolve_timeline" | "file">("resolve_timeline");
   const [filePath, setFilePath] = useState("");
@@ -726,7 +736,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-7xl flex-1 space-y-5 px-5 py-5">
         {/* Source Bar + Mode Tabs */}
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setTab("silence")}
@@ -786,6 +796,66 @@ export default function App() {
             >
               <Mic className="h-4 w-4" />
               5. Voice Enhancer
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("markings")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "markings"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <PenTool className="h-4 w-4" />
+              6. Hand Markings
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("broll")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "broll"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Clapperboard className="h-4 w-4" />
+              7. Auto B-Roll
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("audio_fx")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "audio_fx"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Sliders className="h-4 w-4" />
+              8. Audio FX
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("transitions")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "transitions"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Shuffle className="h-4 w-4" />
+              9. Transitions
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("facecam")}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
+                tab === "facecam"
+                  ? "bg-amber-500 text-zinc-950 shadow-sm"
+                  : "text-zinc-300 hover:bg-zinc-800"
+              }`}
+            >
+              <Camera className="h-4 w-4" />
+              10. Facecam Pro
             </button>
           </div>
 
@@ -1904,6 +1974,75 @@ export default function App() {
         {/* TAB 5: VOICE ENHANCER */}
         {tab === "voice" && (
           <VoiceEnhancerPanel
+            sourceMode={sourceMode}
+            filePath={filePath}
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 6: HAND-DRAWN MARKINGS */}
+        {tab === "markings" && (
+          <MarkingsPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 7: AUTO B-ROLL */}
+        {tab === "broll" && (
+          <AutoBrollPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 8: AUDIO FX */}
+        {tab === "audio_fx" && (
+          <AudioFxPanel
+            sourceMode={sourceMode}
+            filePath={filePath}
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 9: VIDEO TRANSITIONS */}
+        {tab === "transitions" && (
+          <TransitionsPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+          />
+        )}
+
+        {/* TAB 10: FACECAM PRO ENHANCER */}
+        {tab === "facecam" && (
+          <FacecamPanel
             sourceMode={sourceMode}
             filePath={filePath}
             fps={fps}
