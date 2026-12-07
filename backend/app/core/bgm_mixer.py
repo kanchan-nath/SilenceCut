@@ -1,4 +1,4 @@
-"""Local BGM splicer, per-chunk loudness leveler, lookahead sidechain ducker, vocal-pocket EQ, and WAV renderer."""
+"""Local BGM splicer, multi-cue scene stitcher, per-chunk loudness leveler, lookahead sidechain ducker, silence drops, vocal-pocket EQ, and WAV renderer."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from app.core.bgm_analyzer import (
     read_stereo_wav_float32,
     write_stereo_wav,
 )
-from app.core.bgm_schemas import BgmArrangementSegment, BgmMixSettings
+from app.core.bgm_schemas import (
+    BgmArrangementSegment,
+    BgmMixSettings,
+    BgmSceneCue,
+    BgmSilenceDrop,
+    BgmTimelineMarker,
+)
 from app.core.ffmpeg_io import resolve_ffmpeg_bin
 from app.core.sfx_library import DEFAULT_DIALOGUE_LUFS, measure_integrated_lufs
 from app.core.sfx_schemas import TimeInterval
@@ -27,11 +33,7 @@ def splice_arranged_bgm(
     intro_fade_sec: float = 0.25,
     outro_fade_sec: float = 1.8,
 ) -> np.ndarray:
-    """Concatenate bar-aligned BGM segments with equal-power crossfades to exact timeline length.
-
-    Note: Intro and outro fades are applied *after* chunk leveling in render_synced_bgm so
-    the leveler does not fight the fades, while standalone callers still get clean fades.
-    """
+    """Concatenate bar-aligned BGM segments with equal-power crossfades to exact timeline length."""
     raw = _splice_raw_segments(stereo_pcm, sr, segments, timeline_duration_sec)
     return _apply_intro_outro_fades(raw, sr, intro_fade_sec, outro_fade_sec)
 
@@ -83,6 +85,76 @@ def _splice_raw_segments(
     return out
 
 
+def splice_multicue_scenes(
+    scene_audio_items: list[tuple[BgmSceneCue, np.ndarray, int]],
+    timeline_duration_sec: float,
+    sr: int = BGM_SAMPLE_RATE,
+) -> np.ndarray:
+    """Stitch multiple scene stereo PCM tracks onto the timeline with equal-power crossfades."""
+    total_samples = max(1, int(round(timeline_duration_sec * sr)))
+    out = np.zeros((total_samples, 2), dtype=np.float32)
+    if not scene_audio_items:
+        return out
+
+    ordered = sorted(scene_audio_items, key=lambda item: (item[0].start_sec, item[0].index))
+
+    for idx, (scene, pcm, item_sr) in enumerate(ordered):
+        if pcm.size == 0:
+            continue
+        if pcm.ndim == 1:
+            stereo = np.stack([pcm, pcm], axis=1).astype(np.float32)
+        else:
+            stereo = pcm[:, :2].astype(np.float32)
+
+        if item_sr != sr and stereo.shape[0] > 1:
+            new_len = max(1, int(round(stereo.shape[0] * (sr / float(item_sr)))))
+            old_x = np.linspace(0.0, 1.0, stereo.shape[0], dtype=np.float32)
+            new_x = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
+            stereo = np.stack(
+                [np.interp(new_x, old_x, stereo[:, 0]), np.interp(new_x, old_x, stereo[:, 1])],
+                axis=1,
+            ).astype(np.float32)
+
+        t0 = max(0, int(round(scene.start_sec * sr)))
+        t1 = min(total_samples, int(round(scene.end_sec * sr)))
+        if t1 <= t0:
+            continue
+
+        span = t1 - t0
+        if stereo.shape[0] >= span:
+            seg_audio = stereo[:span].copy()
+        else:
+            reps = int(math.ceil(span / float(stereo.shape[0])))
+            seg_audio = np.tile(stereo, (reps, 1))[:span].copy()
+
+        xfade_ms = 0 if (idx == 0 or scene.transition_in == "hard_cut") else scene.crossfade_ms
+        xfade_samples = min(
+            int(round((xfade_ms / 1000.0) * sr)),
+            span // 2,
+            t0,
+        )
+
+        if idx > 0 and xfade_samples > 4:
+            phase = np.linspace(0.0, 0.5 * math.pi, xfade_samples, dtype=np.float32)[:, None]
+            fade_in = np.sin(phase)
+            fade_out = np.cos(phase)
+            out[t0 : t0 + xfade_samples] = (
+                out[t0 : t0 + xfade_samples] * fade_out + seg_audio[:xfade_samples] * fade_in
+            )
+            if span > xfade_samples:
+                out[t0 + xfade_samples : t1] = seg_audio[xfade_samples:]
+        else:
+            out[t0:t1] = seg_audio
+
+        if scene.transition_out == "silence_cut":
+            cut_n = min(span // 3, int(round(0.18 * sr)))
+            if cut_n > 4:
+                ramp = np.linspace(0.0, 0.5 * math.pi, cut_n, dtype=np.float32)[:, None]
+                out[t1 - cut_n : t1] *= np.cos(ramp)
+
+    return out
+
+
 def _apply_intro_outro_fades(
     stereo: np.ndarray,
     sr: int,
@@ -113,11 +185,7 @@ def level_bgm_chunks(
     max_cut_db: float = 14.0,
     ramp_ms: int = 250,
 ) -> np.ndarray:
-    """Split BGM into uniform chunks and level every chunk to the exact same perceived volume.
-
-    Eliminates jarring quiet-to-loud jumps between verses/intros and drops/choruses while
-    preserving musical texture and preventing noise-floor blowup on near-silent regions.
-    """
+    """Split BGM into uniform chunks and level every chunk to the exact same perceived volume."""
     n = stereo.shape[0]
     if n == 0:
         return stereo.copy()
@@ -125,7 +193,6 @@ def level_bgm_chunks(
     chunk_samples = max(int(0.5 * sr), int(round(chunk_sec * sr)))
     n_chunks = max(1, int(math.ceil(n / float(chunk_samples))))
 
-    # 1. Measure active RMS per chunk and compute clamped gain correction
     chunk_gains_db = np.zeros(n_chunks, dtype=np.float32)
     silence_floor_rms = 10.0 ** (-52.0 / 20.0)
 
@@ -135,14 +202,12 @@ def level_bgm_chunks(
         block = stereo[s0:s1]
         rms = float(np.sqrt(np.mean(block * block) + 1e-12))
         if rms < silence_floor_rms:
-            # Near-silent gap: do not amplify room noise
             chunk_gains_db[ci] = 0.0
         else:
             rms_db = 20.0 * math.log10(rms)
             delta = float(np.clip(target_rms_dbfs - rms_db, -max_cut_db, max_boost_db))
             chunk_gains_db[ci] = delta
 
-    # 2. Build smooth sample-accurate gain curve with raised-cosine transitions at chunk edges
     gain_db_curve = np.zeros(n, dtype=np.float32)
     half_ramp = min(chunk_samples // 3, int(round((ramp_ms / 1000.0) * sr * 0.5)))
 
@@ -165,7 +230,6 @@ def level_bgm_chunks(
 
     leveled = stereo * np.power(10.0, gain_db_curve / 20.0)[:, None]
 
-    # 3. Gentle fast-window RMS bus leveler (200 ms blocks) to tame intra-chunk spikes within ±1.5 dB
     sub_block = max(1, int(round(0.20 * sr)))
     n_sub = max(1, int(math.ceil(n / float(sub_block))))
     sub_gain_db = np.zeros(n_sub, dtype=np.float32)
@@ -185,7 +249,6 @@ def level_bgm_chunks(
                 deficit = (target_rms_dbfs - 2.0) - rms_db
                 sub_gain_db[si] = min(4.0, deficit * 0.5)
 
-    # Smooth sub-block gain with 1-pole attack/release
     smooth_sub = np.zeros(n_sub, dtype=np.float32)
     cur = 0.0
     for si in range(n_sub):
@@ -201,26 +264,44 @@ def level_bgm_chunks(
     return (leveled * fine_gain[:, None]).astype(np.float32)
 
 
+def _merge_short_speech_gaps(
+    speech_intervals: list[TimeInterval],
+    min_swell_gap_sec: float,
+) -> list[tuple[float, float]]:
+    """Bridge brief breath gaps shorter than min_swell_gap_sec to prevent distracting BGM pumping."""
+    if not speech_intervals:
+        return []
+    ordered = sorted(speech_intervals, key=lambda iv: iv.start_sec)
+    merged: list[list[float]] = [[ordered[0].start_sec, ordered[0].end_sec]]
+    for iv in ordered[1:]:
+        prev_end = merged[-1][1]
+        if iv.start_sec - prev_end < min_swell_gap_sec:
+            merged[-1][1] = max(prev_end, iv.end_sec)
+        else:
+            merged.append([iv.start_sec, iv.end_sec])
+    return [(s, e) for s, e in merged]
+
+
 def compute_ducking_envelope(
     num_samples: int,
     sr: int,
     speech_intervals: list[TimeInterval],
     sfx_timestamps_sec: list[float],
     settings: BgmMixSettings,
+    silence_drops: list[BgmSilenceDrop] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute sample-accurate linear gain envelope and [0..1] speech blend mask.
-
-    Uses 10 ms control blocks smoothed with asymmetric attack/release coefficients
-    and linearly interpolated back to sample rate for smooth, musical voiceover swing.
-    """
+    """Compute sample-accurate linear gain envelope and [0..1] speech blend mask."""
     block_sec = 0.01
     n_blocks = max(1, int(math.ceil((num_samples / float(sr)) / block_sec)))
     speech_mask = np.zeros(n_blocks, dtype=np.float32)
 
+    min_gap_sec = max(0.0, settings.min_swell_gap_ms / 1000.0)
+    merged_speech = _merge_short_speech_gaps(speech_intervals, min_gap_sec)
+
     lookahead_sec = settings.duck_lookahead_ms / 1000.0
-    for iv in speech_intervals:
-        b0 = max(0, int((iv.start_sec - lookahead_sec) / block_sec))
-        b1 = min(n_blocks, int(math.ceil(iv.end_sec / block_sec)))
+    for s_sec, e_sec in merged_speech:
+        b0 = max(0, int((s_sec - lookahead_sec) / block_sec))
+        b1 = min(n_blocks, int(math.ceil(e_sec / block_sec)))
         if b1 > b0:
             speech_mask[b0:b1] = 1.0
 
@@ -256,6 +337,34 @@ def compute_ducking_envelope(
     grid = np.arange(n_blocks, dtype=np.float32)
     sample_gain = np.interp(block_positions, grid, linear_block_gain).astype(np.float32)
     sample_speech_blend = np.interp(block_positions, grid, smooth_speech).astype(np.float32)
+
+    if silence_drops:
+        drop_mask = np.ones(num_samples, dtype=np.float32)
+        for drop in silence_drops:
+            if drop.end_sec <= drop.start_sec:
+                continue
+            d0 = max(0, min(num_samples, int(round(drop.start_sec * sr))))
+            d1 = max(d0, min(num_samples, int(round(drop.end_sec * sr))))
+            if d1 <= d0:
+                continue
+
+            fade_out_n = max(4, int(round((drop.fade_out_ms / 1000.0) * sr)))
+            fade_in_n = max(4, int(round((drop.fade_in_ms / 1000.0) * sr)))
+
+            fo_start = max(0, d0 - fade_out_n)
+            if d0 > fo_start:
+                ramp_out = np.cos(np.linspace(0.0, 0.5 * math.pi, d0 - fo_start, dtype=np.float32))
+                drop_mask[fo_start:d0] = np.minimum(drop_mask[fo_start:d0], ramp_out)
+
+            drop_mask[d0:d1] = 0.0
+
+            fi_end = min(num_samples, d1 + fade_in_n)
+            if fi_end > d1:
+                ramp_in = np.sin(np.linspace(0.0, 0.5 * math.pi, fi_end - d1, dtype=np.float32))
+                drop_mask[d1:fi_end] = np.minimum(drop_mask[d1:fi_end], ramp_in)
+
+        sample_gain *= drop_mask
+
     return sample_gain, sample_speech_blend
 
 
@@ -343,22 +452,19 @@ def _render_preview_mix(
     return out_preview_path
 
 
-def render_synced_bgm(
-    raw_wav_path: str | Path,
-    out_dir: str | Path,
-    segments: list[BgmArrangementSegment],
-    timeline_duration_sec: float,
+def _finalize_bgm_mix(
+    arranged_raw: np.ndarray,
+    sr: int,
+    out_root: Path,
     speech_intervals: list[TimeInterval],
     sfx_timestamps_sec: list[float],
     settings: BgmMixSettings,
+    silence_drops: list[BgmSilenceDrop] | None = None,
     dialogue_wav_path: str | Path | None = None,
     dialogue_lufs: float | None = None,
     build_preview_mix: bool = True,
 ) -> dict[str, object]:
-    """Splice, chunk-level for consistent loudness, duck with voiceover, EQ, and render Track A4 WAV."""
-    out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-
+    """Shared mastering chain: chunk leveling, fades, LUFS match, ducking + silence drops, vocal-pocket EQ, limiter."""
     if dialogue_lufs is None:
         if dialogue_wav_path and Path(dialogue_wav_path).is_file():
             dialogue_lufs = measure_integrated_lufs(
@@ -368,25 +474,17 @@ def render_synced_bgm(
         else:
             dialogue_lufs = DEFAULT_DIALOGUE_LUFS
 
-    stereo, sr = read_stereo_wav_float32(raw_wav_path)
-    arranged_raw = _splice_raw_segments(
-        stereo_pcm=stereo,
-        sr=sr,
-        segments=segments,
-        timeline_duration_sec=timeline_duration_sec,
-    )
-
-    # Chunk-level BEFORE fades & ducking so quiet verses and loud drops sit at the exact same volume
+    leveled = arranged_raw
     if settings.chunk_leveling_enabled:
-        arranged_raw = level_bgm_chunks(
-            stereo=arranged_raw,
+        leveled = level_bgm_chunks(
+            stereo=leveled,
             sr=sr,
             chunk_sec=settings.chunk_sec,
             target_rms_dbfs=-18.0,
         )
 
     arranged = _apply_intro_outro_fades(
-        arranged_raw,
+        leveled,
         sr=sr,
         intro_fade_sec=settings.intro_fade_sec,
         outro_fade_sec=settings.outro_fade_sec,
@@ -406,6 +504,7 @@ def render_synced_bgm(
         speech_intervals=speech_intervals,
         sfx_timestamps_sec=sfx_timestamps_sec,
         settings=settings,
+        silence_drops=silence_drops,
     )
 
     processed = arranged
@@ -447,3 +546,111 @@ def render_synced_bgm(
         "preview_mix_path": preview_path_str,
         "duration_sec": round(mixed.shape[0] / float(sr), 4),
     }
+
+
+def render_synced_bgm(
+    raw_wav_path: str | Path,
+    out_dir: str | Path,
+    segments: list[BgmArrangementSegment],
+    timeline_duration_sec: float,
+    speech_intervals: list[TimeInterval],
+    sfx_timestamps_sec: list[float],
+    settings: BgmMixSettings,
+    dialogue_wav_path: str | Path | None = None,
+    dialogue_lufs: float | None = None,
+    build_preview_mix: bool = True,
+) -> dict[str, object]:
+    """Single-track Auto-BGM render path (100% backwards-compatible)."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    stereo, sr = read_stereo_wav_float32(raw_wav_path)
+    arranged_raw = _splice_raw_segments(
+        stereo_pcm=stereo,
+        sr=sr,
+        segments=segments,
+        timeline_duration_sec=timeline_duration_sec,
+    )
+    return _finalize_bgm_mix(
+        arranged_raw=arranged_raw,
+        sr=sr,
+        out_root=out_root,
+        speech_intervals=speech_intervals,
+        sfx_timestamps_sec=sfx_timestamps_sec,
+        settings=settings,
+        silence_drops=None,
+        dialogue_wav_path=dialogue_wav_path,
+        dialogue_lufs=dialogue_lufs,
+        build_preview_mix=build_preview_mix,
+    )
+
+
+def render_multicue_bgm(
+    scenes: list[BgmSceneCue],
+    silence_drops: list[BgmSilenceDrop],
+    out_dir: str | Path,
+    timeline_duration_sec: float,
+    speech_intervals: list[TimeInterval],
+    sfx_timestamps_sec: list[float],
+    settings: BgmMixSettings,
+    timeline_fps: float = 24.0,
+    dialogue_wav_path: str | Path | None = None,
+    dialogue_lufs: float | None = None,
+    build_preview_mix: bool = True,
+) -> dict[str, object]:
+    """Stitch multiple generated scene WAVs, apply silence drops & voice ducking, and export Track A4 WAV + markers."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    scene_items: list[tuple[BgmSceneCue, np.ndarray, int]] = []
+    markers: list[BgmTimelineMarker] = []
+
+    for scene in sorted(scenes, key=lambda s: (s.start_sec, s.index)):
+        if not scene.audio_path or not Path(scene.audio_path).is_file():
+            raise FileNotFoundError(f"Audio missing for scene '{scene.id}': {scene.audio_path}")
+        pcm, sr = read_stereo_wav_float32(scene.audio_path)
+        scene_items.append((scene, pcm, sr))
+        markers.append(
+            BgmTimelineMarker(
+                timestamp_sec=round(scene.start_sec, 4),
+                frame_offset=max(0, int(round(scene.start_sec * timeline_fps))),
+                color="Purple",
+                name=f"BGM: {scene.label}",
+                note=f"{scene.mood} | {scene.bpm} BPM | {scene.musical_key}",
+            )
+        )
+
+    for drop in silence_drops:
+        markers.append(
+            BgmTimelineMarker(
+                timestamp_sec=round(drop.start_sec, 4),
+                frame_offset=max(0, int(round(drop.start_sec * timeline_fps))),
+                color="Red",
+                name="BGM Silence Drop",
+                note=drop.reason or "Pre-reveal silence drop",
+            )
+        )
+
+    markers.sort(key=lambda m: m.timestamp_sec)
+
+    stitched = splice_multicue_scenes(
+        scene_audio_items=scene_items,
+        timeline_duration_sec=timeline_duration_sec,
+        sr=BGM_SAMPLE_RATE,
+    )
+
+    result = _finalize_bgm_mix(
+        arranged_raw=stitched,
+        sr=BGM_SAMPLE_RATE,
+        out_root=out_root,
+        speech_intervals=speech_intervals,
+        sfx_timestamps_sec=sfx_timestamps_sec,
+        settings=settings,
+        silence_drops=silence_drops,
+        dialogue_wav_path=dialogue_wav_path,
+        dialogue_lufs=dialogue_lufs,
+        build_preview_mix=build_preview_mix,
+    )
+    result["markers"] = markers
+    result["scenes_rendered"] = len(scene_items)
+    result["silence_drops_applied"] = len(silence_drops)
+    return result
