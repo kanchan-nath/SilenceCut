@@ -3,31 +3,23 @@ import {
   Activity,
   AlertTriangle,
   Brain,
-  Camera,
   Captions,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clapperboard,
   Cpu,
   Download,
   FileText,
   Gauge,
   HardDrive,
   HeartPulse,
-  Mic,
-  Music,
-  PenTool,
   RefreshCw,
   RotateCcw,
   Scissors,
-  Shuffle,
-  Sliders,
   SlidersHorizontal,
   Snowflake,
   Sparkles,
   Upload,
-  Volume2,
   Wand2,
   Zap,
 } from "lucide-react";
@@ -46,12 +38,19 @@ import { AutoBgmPanel } from "./components/AutoBgmPanel";
 import { AutoBrollPanel } from "./components/AutoBrollPanel";
 import { AutoSfxPanel } from "./components/AutoSfxPanel";
 import { CaptionPreview } from "./components/CaptionPreview";
+import { DynamicZoomPanel } from "./components/DynamicZoomPanel";
 import { FacecamPanel } from "./components/FacecamPanel";
+import { FrameMaskPanel } from "./components/FrameMaskPanel";
 import { MarkingsPanel } from "./components/MarkingsPanel";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
 import { TransitionsPanel } from "./components/TransitionsPanel";
 import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
 import { WaveformViewer } from "./components/WaveformViewer";
+import {
+  WORKFLOW_STEPS,
+  WorkflowStepper,
+  type TabId,
+} from "./components/WorkflowStepper";
 import { applyCorrectedSrtToCues, exportCuesToSrt } from "./srtUtils";
 import type {
   AccuracyPipelineParams,
@@ -116,7 +115,21 @@ const DEFAULT_STYLE: CaptionStyle = {
 const DEFAULT_GLOSSARY_TEXT =
   "DaVinci Resolve, SilenceCut, Next.js, Supabase, API, GitHub, hackathon, TypeScript, Python, FastAPI";
 const GLOSSARY_STORAGE_KEY = "silencecut_personal_glossary_v1";
+const WORKFLOW_STORAGE_PREFIX = "silencecut_workflow_done_v1:";
 const LOW_CONFIDENCE_THRESHOLD = 0.72;
+
+function loadCompletedSteps(projectKey: string): Set<TabId> {
+  try {
+    const raw = window.localStorage.getItem(`${WORKFLOW_STORAGE_PREFIX}${projectKey}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    const validIds = new Set<string>(WORKFLOW_STEPS.map((s) => s.id));
+    return new Set(parsed.filter((id): id is TabId => typeof id === "string" && validIds.has(id)));
+  } catch {
+    return new Set();
+  }
+}
 
 function parseGlossaryText(raw: string): string[] {
   return raw
@@ -140,7 +153,10 @@ function estimateWordWeight(word: string): number {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<"silence" | "captions" | "sfx" | "bgm" | "voice" | "markings" | "broll" | "audio_fx" | "transitions" | "facecam">("silence");
+  const [tab, setTab] = useState<TabId>("silence");
+  const [completedTabs, setCompletedTabs] = useState<Set<TabId>>(() =>
+    loadCompletedSteps("default")
+  );
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [sourceMode, setSourceMode] = useState<"resolve_timeline" | "file">("resolve_timeline");
   const [filePath, setFilePath] = useState("");
@@ -240,6 +256,70 @@ export default function App() {
       // Ignore storage quota / privacy errors
     }
   }, [glossaryText]);
+
+  const activeProjectKey = (health?.bridge.project_name || "default").trim() || "default";
+
+  // Load per-project workflow progress when active Resolve project changes
+  useEffect(() => {
+    setCompletedTabs(loadCompletedSteps(activeProjectKey));
+  }, [activeProjectKey]);
+
+  const persistCompletedTabs = useCallback(
+    (next: Set<TabId>) => {
+      try {
+        window.localStorage.setItem(
+          `${WORKFLOW_STORAGE_PREFIX}${activeProjectKey}`,
+          JSON.stringify(Array.from(next))
+        );
+      } catch {
+        // Ignore storage quota / privacy errors
+      }
+    },
+    [activeProjectKey]
+  );
+
+  const markStepDone = useCallback(
+    (stepId: TabId) => {
+      setCompletedTabs((prev) => {
+        if (prev.has(stepId)) return prev;
+        const next = new Set(prev);
+        next.add(stepId);
+        persistCompletedTabs(next);
+        return next;
+      });
+    },
+    [persistCompletedTabs]
+  );
+
+  const handleToggleStepCompleted = useCallback(
+    (stepId: TabId) => {
+      setCompletedTabs((prev) => {
+        const next = new Set(prev);
+        if (next.has(stepId)) {
+          next.delete(stepId);
+        } else {
+          next.add(stepId);
+        }
+        persistCompletedTabs(next);
+        return next;
+      });
+    },
+    [persistCompletedTabs]
+  );
+
+  const handleCompleteAndNext = useCallback(() => {
+    markStepDone(tab);
+    const idx = WORKFLOW_STEPS.findIndex((s) => s.id === tab);
+    if (idx >= 0 && idx < WORKFLOW_STEPS.length - 1) {
+      setTab(WORKFLOW_STEPS[idx + 1].id);
+    }
+  }, [markStepDone, tab]);
+
+  const handleResetWorkflow = useCallback(() => {
+    const empty = new Set<TabId>();
+    setCompletedTabs(empty);
+    persistCompletedTabs(empty);
+  }, [persistCompletedTabs]);
 
   // Animated stage cycling while caption transcription runs
   useEffect(() => {
@@ -374,6 +454,7 @@ export default function App() {
         kept_segments: analysis.kept_segments,
         crossfade_frames: silenceParams.crossfade_frames,
       });
+      markStepDone("silence");
       setSuccessMsg(
         `Created timeline "${String(res.timeline_name ?? newTimelineName)}" with ${String(res.appended_clips ?? analysis.kept_segments.length)} stacked clips.`
       );
@@ -636,6 +717,7 @@ export default function App() {
         track_index: trackIndex,
         timeline_fps: fps,
       });
+      markStepDone("captions");
       setSuccessMsg(
         `Placed ${String(res.placed_cues ?? cues.length)} OGraf captions on V${String(res.track_index ?? trackIndex)} (${String(res.timeline_name ?? "active timeline")}).`
       );
@@ -734,152 +816,20 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl flex-1 space-y-5 px-5 py-5">
-        {/* Source Bar + Mode Tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setTab("silence")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "silence"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Scissors className="h-4 w-4" />
-              1. Silence Removal
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("captions")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "captions"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Captions className="h-4 w-4" />
-              2. Pop-Up Captions (OGraf)
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("sfx")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "sfx"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Volume2 className="h-4 w-4" />
-              3. Auto-SFX
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("bgm")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "bgm"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Music className="h-4 w-4" />
-              4. Auto-BGM
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("voice")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "voice"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Mic className="h-4 w-4" />
-              5. Voice Enhancer
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("markings")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "markings"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <PenTool className="h-4 w-4" />
-              6. Hand Markings
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("broll")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "broll"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Clapperboard className="h-4 w-4" />
-              7. Auto B-Roll
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("audio_fx")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "audio_fx"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Sliders className="h-4 w-4" />
-              8. Audio FX
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("transitions")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "transitions"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Shuffle className="h-4 w-4" />
-              9. Transitions
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("facecam")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                tab === "facecam"
-                  ? "bg-amber-500 text-zinc-950 shadow-sm"
-                  : "text-zinc-300 hover:bg-zinc-800"
-              }`}
-            >
-              <Camera className="h-4 w-4" />
-              10. Facecam Pro
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 text-xs">
-            <span className="text-zinc-400">Source:</span>
-            <select
-              value={sourceMode}
-              onChange={(e) => setSourceMode(e.target.value as "resolve_timeline" | "file")}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-200"
-            >
-              <option value="resolve_timeline">Active Resolve Timeline</option>
-              <option value="file">Standalone Local File</option>
-            </select>
-            {sourceMode === "file" && (
-              <input
-                type="text"
-                placeholder="/Users/kanchannath/Downloads/video.mp4"
-                value={filePath}
-                onChange={(e) => setFilePath(e.target.value)}
-                className="w-72 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-zinc-200 placeholder:text-zinc-600"
-              />
-            )}
-          </div>
-        </div>
+        {/* Stepped Workflow Order (1 → 10) + Source Selector */}
+        <WorkflowStepper
+          activeTab={tab}
+          onSelectTab={setTab}
+          completedTabs={completedTabs}
+          onToggleCompleted={handleToggleStepCompleted}
+          onCompleteAndNext={handleCompleteAndNext}
+          onResetProgress={handleResetWorkflow}
+          sourceMode={sourceMode}
+          onSourceModeChange={setSourceMode}
+          filePath={filePath}
+          onFilePathChange={setFilePath}
+          projectName={health?.bridge.project_name}
+        />
 
         {/* Outdated Backend Guard */}
         {health && health.version !== "2.2.0" && (
@@ -2054,6 +2004,23 @@ export default function App() {
             onRefreshHealth={pollHealth}
           />
         )}
+
+        {/* TAB 11: DYNAMIC ZOOM (COMPOUND CLIP / TRACK) */}
+        {tab === "dynamic_zoom" && (
+          <DynamicZoomPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+            onApplied={() => markStepDone("dynamic_zoom")}
+          />
+        )}
+
+        {/* TAB 12: FRAME & MASK STUDIO */}
+        {tab === "frame_mask" && <FrameMaskPanel resolveConnected={bridgeConnected} />}
       </main>
 
       {/* MacBook M2 Health Footer */}
