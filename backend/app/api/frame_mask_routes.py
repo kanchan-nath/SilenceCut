@@ -1,0 +1,416 @@
+"""FastAPI routes for Tab 12: Frame & Mask (Rounded Corners, Circular Facecam & PiP)."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
+
+from app.bridge.manager import (
+    BridgeExecutionError,
+    BridgeUnavailableError,
+    bridge_manager,
+)
+from app.core.frame_mask_engine import (
+    FRAME_MASK_PRESETS,
+    compute_fusion_mask_payload,
+    ensure_base_fusion_comp,
+    extract_preview_frame_jpg,
+)
+from app.core.frame_mask_schemas import (
+    FrameMaskApplyRequest,
+    FrameMaskApplyResponse,
+    FrameMaskClipInfo,
+    FrameMaskContextResponse,
+    FrameMaskPresetInfo,
+    FrameMaskPreviewRequest,
+    FrameMaskPreviewResponse,
+    FrameMaskRemoveRequest,
+    FrameMaskRemoveResponse,
+)
+from app.core.media_storage import find_job_media_file, get_project_media_dir
+
+router = APIRouter(prefix="/api/frame-mask", tags=["frame_mask"])
+
+
+@router.get("/presets", response_model=list[FrameMaskPresetInfo])
+async def list_frame_mask_presets() -> list[FrameMaskPresetInfo]:
+    """Return built-in Frame & Mask presets (Circular Facecam, macOS 13\" Screen, Ellipse, etc.)."""
+    return FRAME_MASK_PRESETS
+
+
+@router.get("/context", response_model=FrameMaskContextResponse)
+async def get_frame_mask_context(
+    track_index: int = Query(default=2, ge=1, le=16),
+    bg_track_index: int = Query(default=1, ge=0, le=16),
+) -> FrameMaskContextResponse:
+    """Inspect Resolve video track clips, Mark In/Out range, timeline resolution, and background clip."""
+    if not bridge_manager.is_connected():
+        return FrameMaskContextResponse(
+            connected=False,
+            track_index=track_index,
+            bg_track_index=bg_track_index,
+        )
+
+    try:
+        snap = await bridge_manager.execute_command(
+            "get_frame_mask_context",
+            {"track_index": track_index, "bg_track_index": bg_track_index},
+        )
+    except BridgeUnavailableError:
+        return FrameMaskContextResponse(
+            connected=False,
+            track_index=track_index,
+            bg_track_index=bg_track_index,
+        )
+    except BridgeExecutionError as exc:
+        if "Unsupported bridge action: get_frame_mask_context" in str(exc):
+            try:
+                snap = await bridge_manager.execute_command(
+                    "get_facecam_context",
+                    {"track_index": track_index},
+                )
+            except (BridgeUnavailableError, BridgeExecutionError) as fb_exc:
+                raise HTTPException(status_code=502, detail=str(fb_exc)) from fb_exc
+        else:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    tl_fps = float(snap.get("timeline_fps") or 24.0)
+    raw_items = snap.get("items") or []
+    clips: list[FrameMaskClipInfo] = []
+    for idx, it in enumerate(raw_items):
+        tl_start = max(0.0, float(it.get("tl_start") or 0.0))
+        tl_end = max(tl_start, float(it.get("tl_end") or tl_start))
+        clips.append(
+            FrameMaskClipInfo(
+                clip_index=int(it.get("clip_index", idx)),
+                name=str(it.get("name") or f"Clip {idx + 1}"),
+                file_path=str(it.get("file_path") or ""),
+                tl_start=round(tl_start, 3),
+                tl_end=round(tl_end, 3),
+                duration_sec=round(max(0.0, tl_end - tl_start), 3),
+                src_start_frame=float(it.get("src_start_frame") or 0.0),
+                src_end_frame=float(it.get("src_end_frame") or 0.0),
+                clip_fps=float(it.get("clip_fps") or tl_fps),
+                source_width=(int(it["source_width"]) if it.get("source_width") else None),
+                source_height=(int(it["source_height"]) if it.get("source_height") else None),
+                in_marked_range=bool(it.get("in_marked_range", True)),
+                has_fusion_comp=bool(it.get("has_fusion_comp", False)),
+                has_frame_mask=bool(it.get("has_frame_mask", False)),
+            )
+        )
+
+    bg_info = snap.get("bg_clip") if isinstance(snap.get("bg_clip"), dict) else None
+    return FrameMaskContextResponse(
+        connected=True,
+        project_name=str(snap.get("project_name") or ""),
+        timeline_name=str(snap.get("timeline_name") or ""),
+        timeline_fps=tl_fps,
+        timeline_start_frame=int(snap.get("timeline_start_frame") or 0),
+        timeline_width=max(320, int(snap.get("timeline_width") or 1920)),
+        timeline_height=max(240, int(snap.get("timeline_height") or 1080)),
+        track_index=int(snap.get("track_index") or track_index),
+        bg_track_index=int(snap.get("bg_track_index") or bg_track_index),
+        video_track_count=max(1, int(snap.get("video_track_count") or 1)),
+        playhead_sec=round(max(0.0, float(snap.get("playhead_sec") or 0.0)), 3),
+        has_mark_in_out=bool(snap.get("has_mark_in_out", False)),
+        mark_in_sec=(
+            round(float(snap["mark_in_sec"]), 3)
+            if snap.get("mark_in_sec") is not None
+            else None
+        ),
+        mark_out_sec=(
+            round(float(snap["mark_out_sec"]), 3)
+            if snap.get("mark_out_sec") is not None
+            else None
+        ),
+        clips=clips,
+        bg_clip_name=str(bg_info.get("name")) if bg_info and bg_info.get("name") else None,
+        bg_clip_file_path=str(bg_info.get("file_path")) if bg_info and bg_info.get("file_path") else None,
+    )
+
+
+@router.post("/preview-frame", response_model=FrameMaskPreviewResponse)
+async def generate_frame_mask_preview(
+    payload: FrameMaskPreviewRequest,
+) -> FrameMaskPreviewResponse:
+    """Extract live foreground clip frame + optional background track frame for interactive composite preview."""
+    if not bridge_manager.is_connected():
+        raise HTTPException(
+            status_code=503,
+            detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
+        )
+
+    try:
+        snap = await bridge_manager.execute_command(
+            "get_frame_mask_context",
+            {
+                "track_index": payload.track_index,
+                "bg_track_index": payload.bg_track_index if payload.include_background else 0,
+            },
+        )
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    tl_fps = float(snap.get("timeline_fps") or 24.0)
+    tl_width = max(320, int(snap.get("timeline_width") or 1920))
+    tl_height = max(240, int(snap.get("timeline_height") or 1080))
+    raw_items = snap.get("items") or []
+    if not raw_items:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No video clips found on Track V{payload.track_index}.",
+        )
+
+    has_mark = bool(snap.get("has_mark_in_out", False))
+    mark_in = float(snap["mark_in_sec"]) if snap.get("mark_in_sec") is not None else None
+    mark_out = float(snap["mark_out_sec"]) if snap.get("mark_out_sec") is not None else None
+    playhead = float(snap.get("playhead_sec") or 0.0)
+
+    # Pick foreground clip strictly by user intent (NEVER skip Compound Clips and leak an unrelated clip!)
+    # Priority: explicit clip_index > clip in Mark In/Out > clip under playhead > first clip on track
+    fg_item = None
+    if payload.clip_index is not None:
+        fg_item = next(
+            (it for it in raw_items if int(it.get("clip_index", -1)) == payload.clip_index),
+            None,
+        )
+    if fg_item is None and payload.use_mark_in_out and has_mark:
+        fg_item = next(
+            (it for it in raw_items if it.get("in_marked_range")),
+            None,
+        )
+    if fg_item is None:
+        fg_item = next(
+            (
+                it
+                for it in raw_items
+                if float(it.get("tl_start") or 0.0) <= playhead <= float(it.get("tl_end") or 0.0)
+            ),
+            None,
+        )
+    if fg_item is None:
+        fg_item = raw_items[0]
+
+    fg_tl_start = float(fg_item.get("tl_start") or 0.0)
+    fg_tl_end = max(fg_tl_start + 0.1, float(fg_item.get("tl_end") or fg_tl_start + 0.1))
+
+    # Choose timeline sample timestamp inside the selected foreground clip
+    if payload.sample_time_sec is not None:
+        sample_tl_sec = max(fg_tl_start, min(fg_tl_end, float(payload.sample_time_sec)))
+    elif payload.use_mark_in_out and has_mark and mark_in is not None and mark_out is not None and mark_out > mark_in:
+        ov_s = max(fg_tl_start, mark_in)
+        ov_e = min(fg_tl_end, mark_out)
+        sample_tl_sec = (ov_s + ov_e) * 0.5 if ov_e > ov_s else (fg_tl_start + fg_tl_end) * 0.5
+    elif fg_tl_start <= playhead <= fg_tl_end:
+        sample_tl_sec = playhead
+    else:
+        sample_tl_sec = (fg_tl_start + fg_tl_end) * 0.5
+
+    resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
+    work_dir = get_project_media_dir("frame_mask", resolved_job_id)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex[:6]
+    fg_name = f"fg_{tag}.jpg"
+    fg_out_path = work_dir / fg_name
+
+    fg_file_path_str = str(fg_item.get("file_path") or "").strip()
+    fg_has_local_file = bool(fg_file_path_str and Path(fg_file_path_str).is_file())
+
+    bg_info = snap.get("bg_clip") if isinstance(snap.get("bg_clip"), dict) else None
+    want_bg = bool(
+        payload.include_background
+        and payload.bg_track_index > 0
+        and payload.bg_track_index != payload.track_index
+        and bg_info is not None
+    )
+    bg_file_path_str = str(bg_info.get("file_path") or "").strip() if bg_info else ""
+    bg_has_local_file = bool(want_bg and bg_file_path_str and Path(bg_file_path_str).is_file())
+
+    bg_name = f"bg_{tag}.jpg"
+    bg_out_path = work_dir / bg_name
+    bg_preview_url: str | None = None
+    bg_clip_name: str | None = None
+
+    # Use native DaVinci Resolve ExportCurrentFrameAsStill for Compound Clips / Fusion Clips (no local file_path)
+    need_resolve_fg = not fg_has_local_file
+    need_resolve_bg = want_bg and not bg_has_local_file
+    if need_resolve_fg or need_resolve_bg:
+        try:
+            still_res = await bridge_manager.execute_command(
+                "export_frame_mask_stills",
+                {
+                    "trackIndex": payload.track_index,
+                    "bgTrackIndex": payload.bg_track_index if need_resolve_bg else 0,
+                    "sampleTimeSec": round(sample_tl_sec, 4),
+                    "fgPath": str(fg_out_path) if need_resolve_fg else "",
+                    "bgPath": str(bg_out_path) if need_resolve_bg else "",
+                },
+            )
+        except (BridgeUnavailableError, BridgeExecutionError) as exc:
+            if need_resolve_fg:
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"Selected clip '{fg_item.get('name', 'Clip')}' is a Compound/Fusion clip and "
+                        f"Resolve still export failed: {exc}"
+                    ),
+                ) from exc
+            still_res = {}
+
+        if need_resolve_fg and not (still_res.get("fg_exported") and fg_out_path.is_file()):
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Could not export live frame for Compound Clip '{fg_item.get('name', 'Clip')}' "
+                    f"from DaVinci Resolve. Re-run Workspace → Scripts → SilenceCut after updating the bridge."
+                ),
+            )
+        if need_resolve_bg and still_res.get("bg_exported") and bg_out_path.is_file():
+            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}"
+            bg_clip_name = str(bg_info.get("name") or "") if bg_info else None
+
+    if fg_has_local_file:
+        fg_fps = float(fg_item.get("clip_fps") or tl_fps)
+        if fg_fps <= 0:
+            fg_fps = tl_fps
+        fg_src_base = max(0.0, float(fg_item.get("src_start_frame") or 0.0) / fg_fps)
+        fg_src_sec = fg_src_base + max(0.0, sample_tl_sec - fg_tl_start)
+        try:
+            extract_preview_frame_jpg(Path(fg_file_path_str), fg_src_sec, fg_out_path)
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if bg_has_local_file and bg_info is not None:
+        bg_tl_start = float(bg_info.get("tl_start") or 0.0)
+        bg_fps = float(bg_info.get("clip_fps") or tl_fps)
+        if bg_fps <= 0:
+            bg_fps = tl_fps
+        bg_src_base = max(0.0, float(bg_info.get("src_start_frame") or 0.0) / bg_fps)
+        bg_src_sec = bg_src_base + max(0.0, sample_tl_sec - bg_tl_start)
+        try:
+            extract_preview_frame_jpg(Path(bg_file_path_str), bg_src_sec, bg_out_path)
+            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}"
+            bg_clip_name = str(bg_info.get("name") or "")
+        except (FileNotFoundError, RuntimeError):
+            bg_preview_url = None
+
+    return FrameMaskPreviewResponse(
+        job_id=resolved_job_id,
+        timeline_width=tl_width,
+        timeline_height=tl_height,
+        sample_time_sec=round(sample_tl_sec, 3),
+        fg_clip_name=str(fg_item.get("name") or "Clip"),
+        bg_clip_name=bg_clip_name,
+        fg_preview_url=f"/api/frame-mask/preview/{resolved_job_id}/{fg_name}",
+        bg_preview_url=bg_preview_url,
+    )
+
+
+@router.get("/preview/{job_id}/{filename}")
+async def stream_frame_mask_preview(job_id: str, filename: str) -> FileResponse:
+    """Stream extracted foreground/background JPEG preview frames."""
+    safe_name = Path(filename).name
+    if not safe_name.endswith(".jpg"):
+        raise HTTPException(status_code=400, detail="Only .jpg preview frames are served here.")
+    target = find_job_media_file("frame_mask", job_id, safe_name)
+    if target is None or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Preview frame not found: {safe_name}")
+    return FileResponse(target, media_type="image/jpeg")
+
+
+@router.post("/apply", response_model=FrameMaskApplyResponse)
+async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResponse:
+    """Apply native Fusion Frame & Mask (shape, corner radius, inner face pan, placement, border, shadow, pop-in/out)."""
+    if not bridge_manager.is_connected():
+        raise HTTPException(
+            status_code=503,
+            detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
+        )
+
+    fps = payload.timeline_fps
+    st_fps = bridge_manager.status().get("timeline_fps")
+    if st_fps and float(st_fps) > 0:
+        fps = float(st_fps)
+
+    fusion_cfg = compute_fusion_mask_payload(
+        payload.params,
+        timeline_width=payload.timeline_width,
+        timeline_height=payload.timeline_height,
+    )
+
+    template_dir = get_project_media_dir("frame_mask", "_templates")
+    base_comp_path, export_comp_path = ensure_base_fusion_comp(template_dir)
+
+    bridge_payload = {
+        "trackIndex": payload.track_index,
+        "scope": payload.scope,
+        "clipIndices": payload.clip_indices,
+        "useMarkInOut": bool(payload.use_mark_in_out and payload.scope == "marked_range"),
+        "markInSec": payload.mark_in_sec,
+        "markOutSec": payload.mark_out_sec,
+        "fps": round(fps, 4),
+        "baseCompPath": str(base_comp_path),
+        "exportCompPath": str(export_comp_path),
+        **fusion_cfg,
+    }
+
+    try:
+        bridge_res = await bridge_manager.execute_command("apply_frame_mask", bridge_payload)
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    applied = int(bridge_res.get("applied_clips") or 0)
+    skipped = int(bridge_res.get("skipped_clips") or 0)
+    scoped_io = bool(bridge_res.get("scoped_to_mark_in_out", False))
+    range_note = " within Mark In/Out" if scoped_io else ""
+    return FrameMaskApplyResponse(
+        track_index=payload.track_index,
+        applied_clips=applied,
+        skipped_clips=skipped,
+        scoped_to_mark_in_out=scoped_io,
+        bridge_result=bridge_res,
+        message=(
+            f"Applied Frame & Mask ({payload.params.shape_type}, radius {payload.params.corner_radius_pct:.0f}%) "
+            f"to {applied} clip(s) on Track V{payload.track_index}{range_note} natively in Fusion."
+        ),
+    )
+
+
+@router.post("/remove", response_model=FrameMaskRemoveResponse)
+async def remove_frame_mask(payload: FrameMaskRemoveRequest) -> FrameMaskRemoveResponse:
+    """Remove all SilenceCut Frame & Mask Fusion nodes from the target video track/clips."""
+    if not bridge_manager.is_connected():
+        raise HTTPException(
+            status_code=503,
+            detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
+        )
+
+    bridge_payload = {
+        "trackIndex": payload.track_index,
+        "clipIndices": payload.clip_indices,
+    }
+    try:
+        bridge_res = await bridge_manager.execute_command("remove_frame_mask", bridge_payload)
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    removed = int(bridge_res.get("removed_clips") or 0)
+    return FrameMaskRemoveResponse(
+        track_index=payload.track_index,
+        removed_clips=removed,
+        bridge_result=bridge_res,
+        message=(
+            f"Removed Frame & Mask from {removed} clip(s) on Track V{payload.track_index}."
+            if removed > 0
+            else f"No SilenceCut Frame & Mask nodes found on Track V{payload.track_index}."
+        ),
+    )
