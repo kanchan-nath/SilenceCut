@@ -1,0 +1,478 @@
+"""Frame & Mask engine: built-in presets, Fusion geometry math, and FFmpeg live frame extraction.
+
+Computes aspect-ratio-accurate Fusion RectangleMask/EllipseMask geometry so circles are true 1:1
+pixel circles on any timeline resolution (16:9, 9:16, 4K) and macOS 13" screen corner presets
+match real Apple display/window curvature.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from app.core.frame_mask_schemas import FrameMaskParams, FrameMaskPresetInfo
+
+FRAME_MASK_PRESETS: list[FrameMaskPresetInfo] = [
+    FrameMaskPresetInfo(
+        id="circular_facecam",
+        name="Circular Facecam",
+        category="facecam",
+        tagline="1:1 Circle · Bottom-Right PiP",
+        description=(
+            "True 1:1 circular facecam bubble with a crisp white outline ring, soft drop shadow, "
+            "and smooth pop-in animation for screen-recording tutorials."
+        ),
+        params=FrameMaskParams(
+            preset_id="circular_facecam",
+            shape_type="circle",
+            mask_width=0.78,
+            mask_height=0.78,
+            lock_square=True,
+            corner_radius_pct=100.0,
+            soft_edge=0.001,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.18,
+            pos_x=0.84,
+            pos_y=0.76,
+            outer_scale=0.34,
+            border_enabled=True,
+            border_color="#FFFFFF",
+            border_width_px=6.0,
+            border_opacity=0.95,
+            shadow_enabled=True,
+            shadow_opacity=0.45,
+            shadow_blur=0.035,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.015,
+            animation_enabled=True,
+            animation_style="pop_scale",
+            pop_in_sec=0.35,
+            pop_out_sec=0.30,
+        ),
+    ),
+    FrameMaskPresetInfo(
+        id="macos_13_screen",
+        name='MacBook Air 13.6"',
+        category="screen",
+        tagline="2560×1664 · floating rounded screen",
+        description=(
+            "Calibrated to your MacBook Air 13.6\" (2560×1664) screen aspect and corner curvature: "
+            "clean bezel-less rounded corners, 84% floating scale, and soft ambient drop shadow."
+        ),
+        params=FrameMaskParams(
+            preset_id="macos_13_screen",
+            shape_type="rounded_rect",
+            mask_width=1.0,
+            mask_height=1.0,
+            lock_square=False,
+            fit_to_source_aspect=True,
+            source_aspect_ratio=round(2560.0 / 1664.0, 5),
+            corner_radius_pct=5.5,
+            soft_edge=0.0008,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.0,
+            pos_x=0.50,
+            pos_y=0.50,
+            outer_scale=0.84,
+            border_enabled=False,
+            border_color="#FFFFFF",
+            border_width_px=0.0,
+            border_opacity=0.22,
+            shadow_enabled=True,
+            shadow_opacity=0.55,
+            shadow_blur=0.055,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.016,
+            animation_enabled=False,
+            animation_style="smooth_zoom",
+            pop_in_sec=0.30,
+            pop_out_sec=0.25,
+        ),
+    ),
+    FrameMaskPresetInfo(
+        id="macos_full_bleed",
+        name='MacBook 13.6" Full',
+        category="screen",
+        tagline="100% scale · rounded display corners",
+        description=(
+            "Keeps your MacBook Air 13.6\" screen recording at full 100% scale while curving the "
+            "four outer corners to match your display curvature."
+        ),
+        params=FrameMaskParams(
+            preset_id="macos_full_bleed",
+            shape_type="rounded_rect",
+            mask_width=1.0,
+            mask_height=1.0,
+            lock_square=False,
+            fit_to_source_aspect=True,
+            source_aspect_ratio=round(2560.0 / 1664.0, 5),
+            corner_radius_pct=5.5,
+            soft_edge=0.0008,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.0,
+            pos_x=0.50,
+            pos_y=0.50,
+            outer_scale=1.0,
+            border_enabled=False,
+            border_color="#FFFFFF",
+            border_width_px=0.0,
+            border_opacity=0.0,
+            shadow_enabled=False,
+            shadow_opacity=0.0,
+            shadow_blur=0.02,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.0,
+            animation_enabled=False,
+            animation_style="none",
+            pop_in_sec=0.30,
+            pop_out_sec=0.25,
+        ),
+    ),
+    FrameMaskPresetInfo(
+        id="elliptical_facecam",
+        name="Elliptical Facecam",
+        category="facecam",
+        tagline="Vertical portrait oval · compact PiP",
+        description=(
+            "Tall portrait oval framing that focuses tightly on your face and shoulders while "
+            "freeing up extra screen real estate."
+        ),
+        params=FrameMaskParams(
+            preset_id="elliptical_facecam",
+            shape_type="ellipse",
+            mask_width=0.62,
+            mask_height=0.84,
+            lock_square=False,
+            corner_radius_pct=100.0,
+            soft_edge=0.001,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.15,
+            pos_x=0.86,
+            pos_y=0.74,
+            outer_scale=0.36,
+            border_enabled=True,
+            border_color="#F59E0B",
+            border_width_px=5.0,
+            border_opacity=0.95,
+            shadow_enabled=True,
+            shadow_opacity=0.45,
+            shadow_blur=0.035,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.015,
+            animation_enabled=True,
+            animation_style="pop_scale",
+            pop_in_sec=0.35,
+            pop_out_sec=0.30,
+        ),
+    ),
+    FrameMaskPresetInfo(
+        id="rounded_square_pip",
+        name="macOS Squircle PiP",
+        category="facecam",
+        tagline="Apple-style rounded square webcam",
+        description=(
+            "Modern rounded-square facecam overlay inspired by Loom and Apple FaceTime PiP "
+            "windows with balanced corner curvature."
+        ),
+        params=FrameMaskParams(
+            preset_id="rounded_square_pip",
+            shape_type="rounded_rect",
+            mask_width=0.78,
+            mask_height=0.78,
+            lock_square=True,
+            corner_radius_pct=26.0,
+            soft_edge=0.001,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.10,
+            pos_x=0.84,
+            pos_y=0.76,
+            outer_scale=0.34,
+            border_enabled=True,
+            border_color="#FFFFFF",
+            border_width_px=4.0,
+            border_opacity=0.85,
+            shadow_enabled=True,
+            shadow_opacity=0.48,
+            shadow_blur=0.04,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.016,
+            animation_enabled=True,
+            animation_style="pop_scale",
+            pop_in_sec=0.35,
+            pop_out_sec=0.30,
+        ),
+    ),
+    FrameMaskPresetInfo(
+        id="vertical_pill_cam",
+        name="Capsule / Pill Cam",
+        category="creative",
+        tagline="Full-radius stadium capsule",
+        description=(
+            "Sleek stadium pill cutout that works great for energetic commentary overlays "
+            "or side-by-side code walkthroughs."
+        ),
+        params=FrameMaskParams(
+            preset_id="vertical_pill_cam",
+            shape_type="pill",
+            mask_width=0.58,
+            mask_height=0.86,
+            lock_square=False,
+            corner_radius_pct=100.0,
+            soft_edge=0.001,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.20,
+            pos_x=0.87,
+            pos_y=0.72,
+            outer_scale=0.36,
+            border_enabled=True,
+            border_color="#38BDF8",
+            border_width_px=5.0,
+            border_opacity=0.90,
+            shadow_enabled=True,
+            shadow_opacity=0.45,
+            shadow_blur=0.035,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.015,
+            animation_enabled=True,
+            animation_style="pop_scale",
+            pop_in_sec=0.35,
+            pop_out_sec=0.30,
+        ),
+    ),
+]
+
+
+def hex_to_rgb_floats(hex_color: str) -> tuple[float, float, float]:
+    """Convert '#RRGGBB' hex string into normalized (r, g, b) floats in [0.0, 1.0]."""
+    raw = (hex_color or "#FFFFFF").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6:
+        return (1.0, 1.0, 1.0)
+    try:
+        r = int(raw[0:2], 16) / 255.0
+        g = int(raw[2:4], 16) / 255.0
+        b = int(raw[4:6], 16) / 255.0
+        return (round(r, 4), round(g, 4), round(b, 4))
+    except ValueError:
+        return (1.0, 1.0, 1.0)
+
+
+def compute_fusion_mask_payload(
+    params: FrameMaskParams,
+    timeline_width: int = 1920,
+    timeline_height: int = 1080,
+) -> dict[str, Any]:
+    """Convert UI parameters into exact DaVinci Resolve Fusion node inputs.
+
+    Handles:
+    - Aspect-ratio correction so 1:1 circles and squares are true pixel squares on 16:9 / 9:16.
+    - Y-axis inversion between HTML Canvas (0=top) and Fusion (0=bottom).
+    - Border width conversion from pixels at timeline resolution to Fusion normalized BorderWidth.
+    """
+    w = max(320, int(timeline_width))
+    h = max(240, int(timeline_height))
+    aspect = w / h
+
+    use_ellipse_tool = params.shape_type in ("circle", "ellipse")
+
+    if use_ellipse_tool:
+        # In DaVinci Resolve Fusion, EllipseMask measures BOTH Width and Height in uniform
+        # image-width units, so Width == Height ALWAYS draws a true 1:1 pixel circle on both
+        # 16:9 (1920x1080) and 9:16 (1080x1920) timelines.
+        if params.shape_type == "circle" or params.lock_square:
+            if aspect >= 1.0:
+                diameter = max(0.10, min(1.0, float(params.mask_height))) / aspect
+            else:
+                diameter = max(0.10, min(1.0, float(params.mask_width)))
+            norm_w = max(0.05, min(1.0, diameter))
+            norm_h = norm_w
+        else:
+            # Ellipse: preserve exact mask_width : mask_height pixel ratio relative to shorter side
+            if aspect >= 1.0:
+                norm_w = max(0.05, min(1.0, float(params.mask_width) / aspect))
+                norm_h = max(0.05, min(1.0, float(params.mask_height) / aspect))
+            else:
+                norm_w = max(0.05, min(1.0, float(params.mask_width)))
+                norm_h = max(0.05, min(1.0, float(params.mask_height)))
+    elif params.lock_square:
+        # RectangleMask measures Width in frame-width units and Height in frame-height units
+        if aspect >= 1.0:
+            norm_h = max(0.10, min(1.0, float(params.mask_height)))
+            norm_w = max(0.05, min(1.0, norm_h / aspect))
+        else:
+            norm_w = max(0.10, min(1.0, float(params.mask_width)))
+            norm_h = max(0.05, min(1.0, norm_w * aspect))
+    elif params.shape_type == "pill":
+        # RectangleMask with CornerRadius=1.0: scale relative to shorter dimension
+        if aspect >= 1.0:
+            norm_h = max(0.10, min(1.0, float(params.mask_height)))
+            norm_w = max(0.05, min(1.0, float(params.mask_width) / aspect))
+        else:
+            norm_w = max(0.10, min(1.0, float(params.mask_width)))
+            norm_h = max(0.05, min(1.0, float(params.mask_height) * aspect))
+    elif params.fit_to_source_aspect:
+        # Fit rounded_rect mask to the real screen recording aspect ratio (default: MacBook Air 13.6" 2560x1664)
+        # so the 4 rounded corners hug the actual screen edges on BOTH 16:9 and 9:16 timelines.
+        src_aspect = float(params.source_aspect_ratio or (2560.0 / 1664.0))
+        if aspect >= src_aspect:
+            fit_w = src_aspect / aspect
+            fit_h = 1.0
+        else:
+            fit_w = 1.0
+            fit_h = aspect / src_aspect
+        norm_w = max(0.10, min(1.0, fit_w * float(params.mask_width)))
+        norm_h = max(0.10, min(1.0, fit_h * float(params.mask_height)))
+    else:
+        # rounded_rect: direct normalized frame coordinates (1.0 x 1.0 = full timeline frame)
+        norm_w = max(0.10, min(1.0, float(params.mask_width)))
+        norm_h = max(0.10, min(1.0, float(params.mask_height)))
+
+    corner_radius_norm = (
+        1.0
+        if params.shape_type in ("circle", "ellipse", "pill")
+        else round(max(0.0, min(1.0, float(params.corner_radius_pct) / 100.0)), 4)
+    )
+
+    # Border width in Fusion mask coordinates (relative to frame width)
+    border_width_norm = round(max(0.0, float(params.border_width_px)) / float(w), 5)
+    br, bg, bb = hex_to_rgb_floats(params.border_color)
+
+    # Inner pan: +pan_x shifts face right; +pan_y shifts face down (Fusion Y is inverted)
+    inner_center_x = round(0.5 + float(params.inner_pan_x), 4)
+    inner_center_y = round(0.5 - float(params.inner_pan_y), 4)
+
+    # Outer screen position: UI (0=top..1=bottom) -> Fusion (0=bottom..1=top)
+    place_center_x = round(float(params.pos_x), 4)
+    place_center_y = round(1.0 - float(params.pos_y), 4)
+
+    # Fusion Shadow.ShadowOffset is an absolute coordinate centered at {0.5, 0.5} (Y upward)
+    shadow_center_x = round(0.5 + float(params.shadow_offset_x), 4)
+    shadow_center_y = round(0.5 - float(params.shadow_offset_y), 4)
+
+    return {
+        "fusionMaskTool": "EllipseMask" if use_ellipse_tool else "RectangleMask",
+        "shapeType": params.shape_type,
+        "maskWidth": round(norm_w, 5),
+        "maskHeight": round(norm_h, 5),
+        "rawMaskWidth": round(float(params.mask_width), 5),
+        "rawMaskHeight": round(float(params.mask_height), 5),
+        "fitToSourceAspect": bool(params.fit_to_source_aspect and not use_ellipse_tool and not params.lock_square),
+        "sourceAspectRatio": round(float(params.source_aspect_ratio or (2560.0 / 1664.0)), 5),
+        "cornerRadius": corner_radius_norm,
+        "softEdge": round(float(params.soft_edge), 5),
+        "innerCenterX": inner_center_x,
+        "innerCenterY": inner_center_y,
+        "innerZoom": round(float(params.inner_zoom), 4),
+        "placeCenterX": place_center_x,
+        "placeCenterY": place_center_y,
+        "outerScale": round(float(params.outer_scale), 4),
+        "borderEnabled": bool(params.border_enabled and params.border_width_px > 0.1),
+        "borderWidth": border_width_norm,
+        "borderRGB": [br, bg, bb],
+        "borderOpacity": round(float(params.border_opacity), 4),
+        "shadowEnabled": bool(params.shadow_enabled and params.shadow_opacity > 0.01),
+        "shadowOpacity": round(float(params.shadow_opacity), 4),
+        "shadowBlur": round(float(params.shadow_blur), 4),
+        "shadowOffsetX": shadow_center_x,
+        "shadowOffsetY": shadow_center_y,
+        "animationEnabled": bool(params.animation_enabled and params.animation_style != "none"),
+        "animationStyle": params.animation_style,
+        "popInSec": round(float(params.pop_in_sec), 3),
+        "popOutSec": round(float(params.pop_out_sec), 3),
+    }
+
+
+def extract_preview_frame_jpg(
+    video_path: Path,
+    sample_sec: float,
+    output_path: Path,
+    max_width: int = 1280,
+) -> Path:
+    """Extract a single crisp JPEG preview frame from a local video file using FFmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg binary not found in PATH.")
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    seek_sec = max(0.0, float(sample_sec))
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{seek_sec:.3f}",
+        "-i",
+        str(video_path),
+        "-vframes",
+        "1",
+        "-vf",
+        f"scale='min({int(max_width)},iw)':-2",
+        "-q:v",
+        "3",
+        str(output_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+    if proc.returncode != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
+        # Retry at 0.0s in case sample_sec exceeded clip duration
+        cmd[cmd.index("-ss") + 1] = "0.000"
+        proc2 = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        if proc2.returncode != 0 or not output_path.is_file():
+            raise RuntimeError(
+                f"FFmpeg frame extraction failed for {video_path.name}: {proc2.stderr.strip()}"
+            )
+    return output_path
+
+
+_MINIMAL_RESOLVE_BASE_COMP = """Composition {
+\tCurrentTime = 0,
+\tRenderRange = { 0, 1000 },
+\tGlobalRange = { 0, 1000 },
+\tTools = ordered() {
+\t\tMediaIn1 = MediaIn {
+\t\t\tExtentSet = true,
+\t\t\tViewInfo = OperatorInfo { Pos = { 55, 49.5 } },
+\t\t},
+\t\tMediaOut1 = MediaOut {
+\t\t\tInputs = {
+\t\t\t\tIndex = Input { Value = "0", },
+\t\t\t\tInput = Input {
+\t\t\t\t\tSourceOp = "MediaIn1",
+\t\t\t\t\tSource = "Output",
+\t\t\t\t},
+\t\t\t},
+\t\t\tViewInfo = OperatorInfo { Pos = { 385, 49.5 } },
+\t\t},
+\t},
+}
+"""
+
+
+def ensure_base_fusion_comp(template_dir: Path) -> tuple[Path, Path]:
+    """Ensure a valid minimal DaVinci Resolve .comp template and a writable export scratch path exist.
+
+    Works around the DaVinci Resolve scripting API bug where ``TimelineItem:AddFusionComp()``
+    creates an unprimed/inactive composition (no Fusion badge, ignored by Edit-page render),
+    whereas ``TimelineItem:ImportFusionComp(path)`` + ``LoadFusionCompByName(...)`` creates an
+    active, rendering Fusion composition.
+    """
+    template_dir.mkdir(parents=True, exist_ok=True)
+    base_comp_path = template_dir / "silencecut_base.comp"
+    if not base_comp_path.is_file() or "MediaOut1" not in base_comp_path.read_text(encoding="utf-8"):
+        base_comp_path.write_text(_MINIMAL_RESOLVE_BASE_COMP, encoding="utf-8")
+    export_comp_path = template_dir / "silencecut_export_tmp.comp"
+    return base_comp_path, export_comp_path
+
