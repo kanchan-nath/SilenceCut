@@ -5,6 +5,7 @@ export interface SystemHealth {
   memory_ok: boolean;
   temp_free_gb: number;
   temp_root: string;
+  media_root?: string;
 }
 
 export interface BridgeStatus {
