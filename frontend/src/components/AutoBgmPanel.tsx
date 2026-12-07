@@ -26,6 +26,7 @@ import {
 } from "../bgmApi";
 import { fetchResolveSfxContext } from "../sfxApi";
 import type { SilenceAnalyzeResponse } from "../types";
+import { BgmSceneDirectorPanel } from "./BgmSceneDirectorPanel";
 
 interface AutoBgmPanelProps {
   fps: number;
@@ -144,6 +145,7 @@ export function AutoBgmPanel({
   onSuccess,
   onRefreshHealth,
 }: AutoBgmPanelProps) {
+  const [bgmMode, setBgmMode] = useState<"director" | "single">("director");
   const [uploaded, setUploaded] = useState<BgmUploadResponse | null>(null);
   const [plan, setPlan] = useState<BgmPlanResponse | null>(null);
   const [renderRes, setRenderRes] = useState<BgmRenderResponse | null>(null);
@@ -477,7 +479,72 @@ export function AutoBgmPanel({
   }, [uploaded, renderRes, previewKind, audioBust]);
 
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+    <div className="space-y-4">
+      {/* Mode Switcher: AI Scene Director vs Single Track Upload */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-2.5">
+        <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setBgmMode("director")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold transition ${
+              bgmMode === "director"
+                ? "bg-emerald-500 text-zinc-950"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            AI Scene Director (Free Local)
+          </button>
+          <button
+            type="button"
+            onClick={() => setBgmMode("single")}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold transition ${
+              bgmMode === "single"
+                ? "bg-amber-500 text-zinc-950"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Music className="h-3.5 w-3.5" />
+            Single Track (Upload)
+          </button>
+        </div>
+        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+          <span>
+            Timeline: {fmtSec(timelineDurationSec)} · {speechIntervals.length} speech regions
+          </span>
+          <button
+            type="button"
+            disabled={!bridgeConnected || Boolean(busyLabel)}
+            onClick={handleSyncResolveContext}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Pull Resolve Timeline
+          </button>
+        </div>
+      </div>
+
+      {bgmMode === "director" ? (
+        <BgmSceneDirectorPanel
+          fps={fps}
+          bridgeConnected={bridgeConnected}
+          timelineDurationSec={timelineDurationSec}
+          timelineStartFrame={timelineStartFrame}
+          speechIntervals={speechIntervals}
+          sfxTimestamps={sfxTimestamps}
+          settings={settings}
+          onSettingsChange={setSettings}
+          trackIndex={trackIndex}
+          replaceExisting={replaceExisting}
+          addMarkers={addMarkers}
+          busyLabel={busyLabel}
+          onBusyChange={onBusyChange}
+          onError={onError}
+          onSuccess={onSuccess}
+          onRefreshHealth={onRefreshHealth}
+        />
+      ) : (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* Left Controls Column */}
       <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
         <div className="flex items-center justify-between">
@@ -901,6 +968,8 @@ export function AutoBgmPanel({
           )}
         </div>
       </section>
+    </div>
+      )}
     </div>
   );
 }
