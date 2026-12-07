@@ -12,7 +12,9 @@ from fastapi.staticfiles import StaticFiles
 from app.api.audio_fx_routes import router as audio_fx_router
 from app.api.bgm_routes import router as bgm_router
 from app.api.broll_routes import router as broll_router
+from app.api.dynamic_zoom_routes import router as dynamic_zoom_router
 from app.api.facecam_routes import router as facecam_router
+from app.api.frame_mask_routes import router as frame_mask_router
 from app.api.markings_routes import router as markings_router
 from app.api.routes import router as api_router
 from app.api.sfx_routes import router as sfx_router
@@ -47,6 +49,8 @@ app.include_router(broll_router)
 app.include_router(audio_fx_router)
 app.include_router(transitions_router)
 app.include_router(facecam_router)
+app.include_router(dynamic_zoom_router)
+app.include_router(frame_mask_router)
 app.include_router(bridge_router)
 
 if FRONTEND_ASSETS_DIR.is_dir():
