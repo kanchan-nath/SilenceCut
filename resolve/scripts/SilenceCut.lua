@@ -1891,6 +1891,1703 @@ local function handle_apply_facecam_video_overlay(payload)
   }
 end
 
+local function _find_fusion_tool_by_id(comp, reg_id)
+  if not comp then return nil end
+  local ok_list, tools = pcall(function() return comp:GetToolList(false, reg_id) end)
+  if ok_list and type(tools) == "table" and tools[1] then
+    return tools[1]
+  end
+  return nil
+end
+
+local function handle_get_dynamic_zoom_context(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local p = type(payload) == "table" and payload or {}
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local video_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local track_idx = math.max(1, math.floor(safe_num(p.track_index, 1)))
+  local node_name = safe_str(p.node_name, "SilenceCut_DynamicZoom")
+
+  local has_mark = false
+  local mark_in_sec = nil
+  local mark_out_sec = nil
+  local in_abs = nil
+  local out_abs = nil
+  local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+  if ok_io and type(marks) == "table" then
+    local vm = marks["video"]
+    if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
+      local vin = safe_num(vm["in"], -1)
+      local vout = safe_num(vm["out"], -1)
+      if vin >= 0 and vout > vin then
+        has_mark = true
+        mark_in_sec = vin / tl_fps
+        mark_out_sec = vout / tl_fps
+        in_abs = tl_start_frame + vin
+        out_abs = tl_start_frame + vout
+      end
+    end
+  end
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local items = json.arr({})
+
+  for idx, it in ipairs(v_items) do
+    local s_frame = safe_num(it:GetStart(), tl_start_frame)
+    local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+    local in_range = true
+    if has_mark and in_abs and out_abs then
+      in_range = (e_frame > in_abs) and (s_frame < out_abs)
+    end
+    local comp_count = 0
+    local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+    if ok_cc and type(cc) == "number" then comp_count = cc end
+    local has_dz = false
+    if comp_count > 0 then
+      local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
+      if ok_c and comp then
+        local ok_f, existing = pcall(function() return comp:FindTool(node_name) end)
+        if ok_f and existing then has_dz = true end
+      end
+    end
+
+    items[#items + 1] = {
+      clip_index = idx - 1,
+      name = safe_str(it:GetName(), "Clip " .. idx),
+      tl_start = (s_frame - tl_start_frame) / tl_fps,
+      tl_end = (e_frame - tl_start_frame) / tl_fps,
+      in_marked_range = in_range,
+      has_fusion_comp = comp_count > 0,
+      has_dynamic_zoom = has_dz,
+    }
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    track_index = track_idx,
+    video_track_count = video_track_count,
+    has_mark_in_out = has_mark,
+    mark_in_sec = mark_in_sec,
+    mark_out_sec = mark_out_sec,
+    items = items,
+  }
+end
+
+local function _find_tool_input(tool, input_id)
+  if not tool then return nil end
+  local ok_d, direct = pcall(function() return tool[input_id] end)
+  if ok_d and direct ~= nil then return direct end
+  local ok_l, inputs = pcall(function() return tool:GetInputList() end)
+  if ok_l and type(inputs) == "table" then
+    for _, inp in pairs(inputs) do
+      local ok_a, attrs = pcall(function() return inp:GetAttrs() end)
+      if ok_a and type(attrs) == "table" and (attrs.INPS_ID == input_id or attrs.INPS_Name == input_id) then
+        return inp
+      end
+    end
+  end
+  return nil
+end
+
+local function _build_dynamic_zoom_keyframes(start_frame, end_frame, fps, payload)
+  local min_z = safe_num(payload.minZoom, 1.0)
+  local max_z = safe_num(payload.maxZoom, 1.08)
+  local pattern = safe_str(payload.pattern, "hold_zoom_hold")
+  local delay = math.max(0.0, safe_num(payload.startDelaySec, 0.0))
+  local hold_out = math.max(0.0, safe_num(payload.holdOutSec, 2.0))
+  local zoom_in = math.max(0.25, safe_num(payload.zoomInSec, 1.6))
+  local hold_in = math.max(0.0, safe_num(payload.holdInSec, 1.2))
+  local zoom_out = math.max(0.25, safe_num(payload.zoomOutSec, 1.6))
+  local cycle_sec = math.max(0.5, safe_num(payload.cycleSec, hold_out + zoom_in + hold_in + zoom_out))
+
+  local kf = {}
+  local function set_kf(frame_f, val, lh_dx, rh_dx)
+    local f = math.floor(frame_f + 0.5)
+    local entry = { val }
+    if lh_dx ~= nil then entry.LH = { lh_dx, 0.0 } end
+    if rh_dx ~= nil then entry.RH = { rh_dx, 0.0 } end
+    kf[f] = entry
+  end
+
+  local t_cursor = delay
+  if delay > 0.01 then
+    set_kf(start_frame, min_z, 0.0, 0.0)
+  end
+
+  local total_sec = math.max(cycle_sec + delay + 1.0, (end_frame - start_frame) / fps)
+  local max_cycles = 400
+  local c_idx = 0
+
+  while t_cursor <= total_sec + 0.01 and c_idx < max_cycles do
+    c_idx = c_idx + 1
+    if pattern == "continuous_breathe" then
+      local half = cycle_sec * 0.5
+      local half_f = half * fps
+      local h = half_f * 0.42
+      local f0 = start_frame + t_cursor * fps
+      local f1 = start_frame + (t_cursor + half) * fps
+      local f2 = start_frame + (t_cursor + cycle_sec) * fps
+      set_kf(f0, min_z, -h, h)
+      set_kf(f1, max_z, -h, h)
+      set_kf(f2, min_z, -h, h)
+      t_cursor = t_cursor + cycle_sec
+    else
+      local zin_f = zoom_in * fps
+      local zout_f = zoom_out * fps
+      local hin = zin_f * 0.42
+      local hout = zout_f * 0.42
+
+      local f_base0 = start_frame + t_cursor * fps
+      local f_zin0 = start_frame + (t_cursor + hold_out) * fps
+      local f_peak0 = start_frame + (t_cursor + hold_out + zoom_in) * fps
+      local f_zout0 = start_frame + (t_cursor + hold_out + zoom_in + hold_in) * fps
+      local f_end = start_frame + (t_cursor + hold_out + zoom_in + hold_in + zoom_out) * fps
+
+      if hold_out > 0.02 then
+        set_kf(f_base0, min_z, 0.0, 0.0)
+      end
+      set_kf(f_zin0, min_z, 0.0, hin)
+      if hold_in > 0.02 then
+        set_kf(f_peak0, max_z, -hin, 0.0)
+        set_kf(f_zout0, max_z, 0.0, hout)
+      else
+        set_kf(f_peak0, max_z, -hin, hout)
+      end
+      set_kf(f_end, min_z, -hout, 0.0)
+
+      t_cursor = t_cursor + hold_out + zoom_in + hold_in + zoom_out
+    end
+  end
+
+  return kf
+end
+
+local _ensure_active_fusion_comp
+
+local function handle_apply_dynamic_zoom(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 1)))
+  local scope = safe_str(payload.scope, "entire_track")
+  local use_mark = (payload.useMarkInOut == true) or (scope == "marked_range")
+  local size_expr = safe_str(payload.sizeExpression, "")
+  if #size_expr == 0 then error("sizeExpression is required.") end
+  local center_x = safe_num(payload.centerX, 0.5)
+  local center_y = safe_num(payload.centerY, 0.54)
+  local edge_mode = math.floor(safe_num(payload.edgeMode, 2))
+  local node_name = safe_str(payload.nodeName, "SilenceCut_DynamicZoom")
+  if #node_name == 0 then node_name = "SilenceCut_DynamicZoom" end
+  local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local base_comp_path = safe_str(payload.baseCompPath, "")
+  local export_comp_path = safe_str(payload.exportCompPath, "")
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.fps, 24.0))
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local min_zoom = safe_num(payload.minZoom, 1.0)
+  local max_zoom = safe_num(payload.maxZoom, 1.08)
+  local zoom_delta = math.max(0.0, max_zoom - min_zoom)
+  local pattern = safe_str(payload.pattern, "hold_zoom_hold")
+  local delay_sec = math.max(0.0, safe_num(payload.startDelaySec, 0.0))
+  local hold_out_sec = math.max(0.0, safe_num(payload.holdOutSec, 2.0))
+  local zoom_in_sec = math.max(0.25, safe_num(payload.zoomInSec, 1.6))
+  local hold_in_sec = math.max(0.0, safe_num(payload.holdInSec, 1.2))
+  local cycle_sec = math.max(0.5, safe_num(payload.cycleSec, 6.4))
+
+  local peak_offset_sec
+  if pattern == "continuous_breathe" then
+    peak_offset_sec = delay_sec + (cycle_sec * 0.5)
+  else
+    peak_offset_sec = delay_sec + hold_out_sec + zoom_in_sec + (hold_in_sec * 0.5)
+  end
+
+  local has_mark = false
+  local in_abs = nil
+  local out_abs = nil
+  if use_mark then
+    if payload.markInSec ~= nil and payload.markOutSec ~= nil and safe_num(payload.markOutSec, 0) > safe_num(payload.markInSec, 0) then
+      has_mark = true
+      in_abs = tl_start_frame + math.floor(safe_num(payload.markInSec, 0) * tl_fps + 0.5)
+      out_abs = tl_start_frame + math.floor(safe_num(payload.markOutSec, 0) * tl_fps + 0.5)
+    else
+      local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+      if ok_io and type(marks) == "table" then
+        local vm = marks["video"]
+        if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
+          local vin = safe_num(vm["in"], -1)
+          local vout = safe_num(vm["out"], -1)
+          if vin >= 0 and vout > vin then
+            has_mark = true
+            in_abs = tl_start_frame + vin
+            out_abs = tl_start_frame + vout
+          end
+        end
+      end
+    end
+  end
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  if #v_items == 0 then
+    error("No video clips found on Track V" .. tostring(track_idx))
+  end
+
+  local target_set = {}
+  if scope == "selected_clips" and #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  elseif scope == "marked_range" and has_mark and in_abs and out_abs then
+    for idx, item in ipairs(v_items) do
+      local sf = safe_num(item:GetStart(), tl_start_frame)
+      local ef = safe_num(item:GetEnd(), tl_start_frame)
+      if ef > in_abs and sf < out_abs then
+        target_set[idx] = true
+      end
+    end
+  elseif #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  else
+    for idx = 1, #v_items do target_set[idx] = true end
+  end
+
+  local applied = 0
+  local skipped = 0
+  local last_method = "none"
+  local last_verified_peak = nil
+  local last_err = nil
+
+  for idx, item in ipairs(v_items) do
+    if target_set[idx] then
+      local comp, primed_method = _ensure_active_fusion_comp(item, base_comp_path, export_comp_path, true)
+
+      if comp then
+        local clip_start_abs = safe_num(item:GetStart(), tl_start_frame)
+        local clip_end_abs = safe_num(item:GetEnd(), clip_start_abs + 1)
+        local clip_len_frames = math.max(1, math.floor(clip_end_abs - clip_start_abs))
+        local render_start = 0
+        local render_end = clip_len_frames
+        local ok_ca, cattrs = pcall(function() return comp:GetAttrs() end)
+        if ok_ca and type(cattrs) == "table" then
+          local rs = cattrs.COMPN_RenderStart or cattrs.COMPN_GlobalStart
+          local re = cattrs.COMPN_RenderEnd or cattrs.COMPN_GlobalEnd
+          if type(rs) == "number" then render_start = math.floor(rs + 0.5) end
+          if type(re) == "number" and re >= render_start then
+            render_end = math.floor(re + 0.5)
+          else
+            render_end = render_start + clip_len_frames
+          end
+        end
+
+        local active_start = render_start
+        local active_end = render_end
+        local is_partial_subrange = false
+        local render_span = math.max(1, render_end - render_start)
+        local retime_ratio = render_span / math.max(1, clip_len_frames)
+        if has_mark and in_abs and out_abs then
+          if in_abs > clip_start_abs + 4 then
+            active_start = render_start + math.floor((in_abs - clip_start_abs) * retime_ratio + 0.5)
+            is_partial_subrange = true
+          end
+          if out_abs < clip_end_abs - 4 then
+            active_end = render_start + math.floor((out_abs - clip_start_abs) * retime_ratio + 0.5)
+            is_partial_subrange = true
+          end
+          if active_end <= active_start + 2 then
+            active_start = render_start
+            active_end = render_end
+            is_partial_subrange = false
+          end
+        end
+
+        local peak_frame = math.floor(active_start + peak_offset_sec * tl_fps + 0.5)
+        if is_partial_subrange and peak_frame > active_end then
+          peak_frame = math.max(active_start, math.floor((active_start + active_end) * 0.5))
+        end
+        local baked_expr = size_expr:gsub("__RENDER_START__", tostring(active_start))
+        baked_expr = baked_expr:gsub("comp%.RenderStart", tostring(active_start))
+
+        local xf = nil
+        local upstream_found = false
+        local media_out_found = false
+
+        pcall(function() comp:Lock() end)
+        local ok_wire, wire_err = pcall(function()
+          local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+          media_out_found = (media_out ~= nil)
+          xf = comp:FindTool(node_name)
+
+          if not xf then
+            local upstream_out = nil
+            if media_out then
+              local m_in = media_out:FindMainInput(1)
+              if m_in then upstream_out = m_in:GetConnectedOutput() end
+            end
+            if not upstream_out then
+              local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+              if media_in then upstream_out = media_in:FindMainOutput(1) end
+            end
+            upstream_found = (upstream_out ~= nil)
+
+            xf = comp:AddTool("Transform", -32768, -32768)
+            if not xf then error("Failed to add Fusion Transform tool") end
+            pcall(function() xf:SetAttrs({ TOOLS_Name = node_name }) end)
+
+            if upstream_out then
+              local xf_in = xf:FindMainInput(1)
+              if xf_in then xf_in:ConnectTo(upstream_out) end
+            end
+            if media_out then
+              local m_in = media_out:FindMainInput(1)
+              local xf_out = xf:FindMainOutput(1)
+              if m_in and xf_out then m_in:ConnectTo(xf_out) end
+            end
+          else
+            -- Re-verify wiring on existing SilenceCut_DynamicZoom node
+            local xf_in = xf:FindMainInput(1)
+            local existing_up = xf_in and xf_in:GetConnectedOutput() or nil
+            if not existing_up then
+              local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+              local m_out_port = media_in and media_in:FindMainOutput(1) or nil
+              if xf_in and m_out_port then
+                xf_in:ConnectTo(m_out_port)
+                existing_up = m_out_port
+              end
+            end
+            upstream_found = (existing_up ~= nil)
+            if media_out then
+              local m_in = media_out:FindMainInput(1)
+              local xf_out = xf:FindMainOutput(1)
+              if m_in and xf_out and m_in:GetConnectedOutput() ~= xf_out then
+                m_in:ConnectTo(xf_out)
+              end
+            end
+          end
+
+          pcall(function() xf:SetInput("Center", { 0.5, 0.5 }) end)
+          pcall(function() xf:SetInput("Pivot", { center_x, center_y }) end)
+          pcall(function() xf:SetInput("UseSizeAndAspect", 1) end)
+          pcall(function() xf:SetInput("Edges", edge_mode) end)
+        end)
+        pcall(function() comp:Unlock() end)
+
+        local method_used = "failed"
+        local z_start = min_zoom
+        local z_peak = min_zoom
+
+        if ok_wire and xf then
+          local size_in = _find_tool_input(xf, "Size")
+          local min_expected = min_zoom + (zoom_delta * 0.35)
+
+          local function read_size(f)
+            local ok_r, v = pcall(function() return xf:GetInput("Size", f) end)
+            if ok_r and type(v) == "number" then return v end
+            return min_zoom
+          end
+
+          -- Reset previous expression / spline cleanly
+          pcall(function()
+            if size_in and size_in.SetExpression then size_in:SetExpression(nil) end
+          end)
+          pcall(function() xf.Size = nil end)
+          pcall(function() xf:SetInput("Size", min_zoom) end)
+
+          -- Method 1: Native Fusion BezierSpline S-curve keyframes (visible in Spline Editor, works on all Resolve versions)
+          local kf_start = active_start
+          local kf_end = is_partial_subrange and active_end or math.max(render_end, peak_frame + math.ceil(tl_fps))
+          local kf_table = _build_dynamic_zoom_keyframes(kf_start, kf_end, tl_fps, payload)
+          if is_partial_subrange then
+            local clamped_kf = {}
+            for f_num, entry in pairs(kf_table) do
+              if f_num >= active_start and f_num <= active_end then
+                clamped_kf[f_num] = entry
+              end
+            end
+            clamped_kf[render_start] = { min_zoom, LH = { 0.0, 0.0 }, RH = { 0.0, 0.0 } }
+            if active_start > render_start + 1 then
+              clamped_kf[active_start - 1] = { min_zoom, LH = { 0.0, 0.0 }, RH = { 0.0, 0.0 } }
+            end
+            if active_end < render_end - 1 then
+              clamped_kf[active_end + 1] = { min_zoom, LH = { 0.0, 0.0 }, RH = { 0.0, 0.0 } }
+            end
+            clamped_kf[render_end] = { min_zoom, LH = { 0.0, 0.0 }, RH = { 0.0, 0.0 } }
+            kf_table = clamped_kf
+          end
+
+          pcall(function() comp:Lock() end)
+          local ok_sp = pcall(function()
+            local sp = comp:BezierSpline()
+            if not sp then error("comp:BezierSpline() returned nil") end
+            xf.Size = sp
+            sp:SetKeyFrames(kf_table)
+          end)
+          pcall(function() comp:Unlock() end)
+
+          z_start = read_size(active_start)
+          z_peak = read_size(peak_frame)
+
+          if ok_sp and (zoom_delta <= 0.002 or z_peak >= min_expected) then
+            method_used = "bezier_spline"
+          else
+            -- Method 2: Per-keyframe SetInput on attached BezierSpline
+            pcall(function() comp:Lock() end)
+            local ok_sp2 = pcall(function()
+              xf.Size = nil
+              local sp2 = comp:BezierSpline()
+              if not sp2 then error("comp:BezierSpline() returned nil") end
+              xf:SetInput("Size", sp2)
+              for f_num, entry in pairs(kf_table) do
+                xf:SetInput("Size", entry[1], f_num)
+              end
+            end)
+            pcall(function() comp:Unlock() end)
+
+            z_start = read_size(active_start)
+            z_peak = read_size(peak_frame)
+            if ok_sp2 and (zoom_delta <= 0.002 or z_peak >= min_expected) then
+              method_used = "bezier_spline_setinput"
+            else
+              -- Method 3: Simple Expression with baked numeric active_start (no comp.RenderStart)
+              pcall(function() comp:Lock() end)
+              local ok_ex = pcall(function()
+                xf.Size = nil
+                xf:SetInput("Size", min_zoom)
+                if size_in and size_in.SetExpression then
+                  size_in:SetExpression(baked_expr)
+                else
+                  xf.Size:SetExpression(baked_expr)
+                end
+              end)
+              pcall(function() comp:Unlock() end)
+
+              z_start = read_size(active_start)
+              z_peak = read_size(peak_frame)
+              if ok_ex and (zoom_delta <= 0.002 or z_peak >= min_expected) then
+                method_used = "expression"
+              else
+                last_err = string.format(
+                  "Transform.Size stayed at %.4f (expected ~%.4f at frame %d, start=%d, end=%d)",
+                  z_peak, max_zoom, peak_frame, render_start, render_end
+                )
+              end
+            end
+          end
+        else
+          last_err = tostring(wire_err or "Failed to create/wire Transform node")
+        end
+
+        http_request("POST", "/bridge/debug", {
+          event = "apply_dynamic_zoom_clip",
+          clip_index = idx - 1,
+          primed_method = primed_method,
+          method = method_used,
+          render_start = render_start,
+          render_end = render_end,
+          active_start = active_start,
+          active_end = active_end,
+          is_partial_subrange = is_partial_subrange,
+          peak_frame = peak_frame,
+          z_start = z_start,
+          z_peak = z_peak,
+          upstream_found = upstream_found,
+          media_out_found = media_out_found,
+          err = last_err,
+        })
+
+        if method_used ~= "failed" then
+          applied = applied + 1
+          last_method = method_used
+          last_verified_peak = z_peak
+        else
+          skipped = skipped + 1
+        end
+      else
+        skipped = skipped + 1
+        last_err = "_ensure_active_fusion_comp() returned nil"
+      end
+      wait_sec(0.01)
+    end
+  end
+
+  if applied == 0 then
+    error(
+      "Could not apply Dynamic Zoom to any clip on Track V"
+        .. tostring(track_idx)
+        .. (last_err and (" (" .. tostring(last_err) .. ")") or "")
+    )
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    node_name = node_name,
+    applied_clips = applied,
+    skipped_clips = skipped,
+    scoped_to_mark_in_out = has_mark,
+    method = last_method,
+    verified_peak_zoom = last_verified_peak,
+  }
+end
+
+local function handle_remove_dynamic_zoom(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 1)))
+  local scope = safe_str(payload.scope, "entire_track")
+  local use_mark = (payload.useMarkInOut == true) or (scope == "marked_range")
+  local node_name = safe_str(payload.nodeName, "SilenceCut_DynamicZoom")
+  if #node_name == 0 then node_name = "SilenceCut_DynamicZoom" end
+  local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+
+  local has_mark = false
+  local in_abs = nil
+  local out_abs = nil
+  if use_mark then
+    if payload.markInSec ~= nil and payload.markOutSec ~= nil and safe_num(payload.markOutSec, 0) > safe_num(payload.markInSec, 0) then
+      has_mark = true
+      in_abs = tl_start_frame + math.floor(safe_num(payload.markInSec, 0) * tl_fps + 0.5)
+      out_abs = tl_start_frame + math.floor(safe_num(payload.markOutSec, 0) * tl_fps + 0.5)
+    else
+      local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+      if ok_io and type(marks) == "table" then
+        local vm = marks["video"]
+        if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
+          local vin = safe_num(vm["in"], -1)
+          local vout = safe_num(vm["out"], -1)
+          if vin >= 0 and vout > vin then
+            has_mark = true
+            in_abs = tl_start_frame + vin
+            out_abs = tl_start_frame + vout
+          end
+        end
+      end
+    end
+  end
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local target_set = {}
+  if scope == "selected_clips" and #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  elseif scope == "marked_range" and has_mark and in_abs and out_abs then
+    for idx, item in ipairs(v_items) do
+      local sf = safe_num(item:GetStart(), tl_start_frame)
+      local ef = safe_num(item:GetEnd(), tl_start_frame)
+      if ef > in_abs and sf < out_abs then
+        target_set[idx] = true
+      end
+    end
+  elseif #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  else
+    for idx = 1, #v_items do target_set[idx] = true end
+  end
+
+  local removed = 0
+  for idx, item in ipairs(v_items) do
+    if target_set[idx] then
+      local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
+      if ok_cc and type(cc) == "number" and cc > 0 then
+        local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(1) end)
+        if ok_g and comp then
+          pcall(function() comp:Lock() end)
+          local ok_rem, did_rem = pcall(function()
+            local xf = comp:FindTool(node_name)
+            if not xf then return false end
+            local xf_in = xf:FindMainInput(1)
+            local upstream_out = xf_in and xf_in:GetConnectedOutput() or nil
+            local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+            if upstream_out and media_out then
+              local m_in = media_out:FindMainInput(1)
+              if m_in then m_in:ConnectTo(upstream_out) end
+            end
+            xf:Delete()
+            return true
+          end)
+          pcall(function() comp:Unlock() end)
+          if ok_rem and did_rem == true then
+            removed = removed + 1
+          end
+        end
+      end
+      wait_sec(0.01)
+    end
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    node_name = node_name,
+    removed_clips = removed,
+  }
+end
+
+local _FM_NODE_NAMES = {
+  "SilenceCut_FM_RangeMix",
+  "SilenceCut_FM_PlaceXF",
+  "SilenceCut_FM_Shadow",
+  "SilenceCut_FM_BorderMerge",
+  "SilenceCut_FM_BorderBG",
+  "SilenceCut_FM_BorderShape",
+  "SilenceCut_FM_Cutout",
+  "SilenceCut_FM_ClearBG",
+  "SilenceCut_FM_Shape",
+  "SilenceCut_FM_InnerXF",
+}
+
+local function _find_frame_mask_tools(comp)
+  local found = {}
+  local seen = {}
+  if not comp then return found end
+  local ok_all, all_tools = pcall(function() return comp:GetToolList(false) end)
+  if ok_all and type(all_tools) == "table" then
+    for _, t in pairs(all_tools) do
+      local ok_a, attrs = pcall(function() return t:GetAttrs() end)
+      local tname = (ok_a and type(attrs) == "table" and attrs.TOOLS_Name) and tostring(attrs.TOOLS_Name) or ""
+      if tname:sub(1, 14) == "SilenceCut_FM_" then
+        found[#found + 1] = t
+        seen[tname] = true
+      end
+    end
+  end
+  for _, nm in ipairs(_FM_NODE_NAMES) do
+    if not seen[nm] then
+      local t = comp:FindTool(nm)
+      if t then
+        found[#found + 1] = t
+        seen[nm] = true
+      end
+    end
+  end
+  return found
+end
+
+local function _find_frame_mask_upstream(comp)
+  if not comp then return nil end
+  local inner_xf = comp:FindTool("SilenceCut_FM_InnerXF")
+  if inner_xf then
+    local inp = inner_xf:FindMainInput(1)
+    if inp then
+      local up = inp:GetConnectedOutput()
+      if up then return up end
+    end
+  end
+  local range_mix = comp:FindTool("SilenceCut_FM_RangeMix")
+  if range_mix then
+    local bg_in = range_mix:FindMainInput(1)
+    if bg_in then
+      local up = bg_in:GetConnectedOutput()
+      if up then return up end
+    end
+  end
+  local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+  if media_in then return media_in:FindMainOutput(1) end
+  return nil
+end
+
+local function _remove_frame_mask_nodes(comp)
+  if not comp then return false end
+  local fm_tools = _find_frame_mask_tools(comp)
+  if #fm_tools == 0 then
+    return false
+  end
+
+  local upstream_out = _find_frame_mask_upstream(comp)
+  local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+  if upstream_out and media_out then
+    local m_in = media_out:FindMainInput(1)
+    if m_in then m_in:ConnectTo(upstream_out) end
+  end
+
+  for _, t in ipairs(fm_tools) do
+    pcall(function() t:Delete() end)
+  end
+  return true
+end
+
+local function _get_edit_transform(item)
+  if not item then return nil end
+  local function gp(k, def)
+    local ok, v = pcall(function() return item:GetProperty(k) end)
+    if ok and type(v) == "number" then return v end
+    return def
+  end
+  return {
+    ZoomX = gp("ZoomX", 1.0),
+    ZoomY = gp("ZoomY", 1.0),
+    Pan = gp("Pan", 0.0),
+    Tilt = gp("Tilt", 0.0),
+    AnchorPointX = gp("AnchorPointX", 0.0),
+    AnchorPointY = gp("AnchorPointY", 0.0),
+  }
+end
+
+local function _is_non_identity_edit_transform(tf)
+  if type(tf) ~= "table" then return false end
+  return math.abs((tf.ZoomX or 1.0) - 1.0) > 0.001
+    or math.abs((tf.ZoomY or 1.0) - 1.0) > 0.001
+    or math.abs(tf.Pan or 0.0) > 0.05
+    or math.abs(tf.Tilt or 0.0) > 0.05
+    or math.abs(tf.AnchorPointX or 0.0) > 0.05
+    or math.abs(tf.AnchorPointY or 0.0) > 0.05
+end
+
+local function _set_edit_transform(item, tf)
+  if not item or type(tf) ~= "table" then return end
+  if tf.ZoomX ~= nil then pcall(function() item:SetProperty("ZoomX", tf.ZoomX) end) end
+  if tf.ZoomY ~= nil then pcall(function() item:SetProperty("ZoomY", tf.ZoomY) end) end
+  if tf.Pan ~= nil then pcall(function() item:SetProperty("Pan", tf.Pan) end) end
+  if tf.Tilt ~= nil then pcall(function() item:SetProperty("Tilt", tf.Tilt) end) end
+  if tf.AnchorPointX ~= nil then pcall(function() item:SetProperty("AnchorPointX", tf.AnchorPointX) end) end
+  if tf.AnchorPointY ~= nil then pcall(function() item:SetProperty("AnchorPointY", tf.AnchorPointY) end) end
+end
+
+local function _reset_edit_transform(item)
+  _set_edit_transform(item, {
+    ZoomX = 1.0,
+    ZoomY = 1.0,
+    Pan = 0.0,
+    Tilt = 0.0,
+    AnchorPointX = 0.0,
+    AnchorPointY = 0.0,
+  })
+end
+
+local function handle_get_frame_mask_context(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local p = type(payload) == "table" and payload or {}
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+  local video_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local track_idx = math.max(1, math.floor(safe_num(p.track_index, 2)))
+  local bg_track_idx = math.max(0, math.floor(safe_num(p.bg_track_index, 1)))
+
+  local tc = safe_str(tl:GetCurrentTimecode(), "")
+  local cur_frame = _timecode_to_frames(tc, tl_fps) or tl_start_frame
+  local playhead_sec = math.max(0.0, (cur_frame - tl_start_frame) / tl_fps)
+
+  local has_mark = false
+  local mark_in_sec = nil
+  local mark_out_sec = nil
+  local in_abs = nil
+  local out_abs = nil
+
+  local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+  if ok_io and type(marks) == "table" then
+    local vm = marks["video"]
+    if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
+      local vin = safe_num(vm["in"], -1)
+      local vout = safe_num(vm["out"], -1)
+      if vin >= 0 and vout > vin then
+        has_mark = true
+        mark_in_sec = vin / tl_fps
+        mark_out_sec = vout / tl_fps
+        in_abs = tl_start_frame + vin
+        out_abs = tl_start_frame + vout
+      end
+    end
+  end
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local items = json.arr({})
+
+  for idx, it in ipairs(v_items) do
+    local mpi = it:GetMediaPoolItem()
+    local props = mpi and mpi:GetClipProperty() or {}
+    if type(props) ~= "table" then props = {} end
+    local clip_fps = safe_num(props["FPS"], tl_fps)
+    if clip_fps <= 0 then clip_fps = tl_fps end
+    local file_path = safe_str(props["File Path"], "")
+    local s_frame = safe_num(it:GetStart(), tl_start_frame)
+    local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+    local in_range = true
+    if has_mark and in_abs and out_abs then
+      in_range = (e_frame > in_abs) and (s_frame < out_abs)
+    end
+
+    local comp_count = 0
+    local has_fm = false
+    local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+    if ok_cc and type(cc) == "number" then comp_count = cc end
+    if comp_count > 0 then
+      local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
+      if ok_c and comp then
+        local ok_f, existing = pcall(function() return comp:FindTool("SilenceCut_FM_Shape") end)
+        if ok_f and existing then has_fm = true end
+      end
+    end
+
+    local src_w, src_h = nil, nil
+    local res_str = safe_str(props["Resolution"], "")
+    local rw, rh = res_str:match("(%d+)%s*[xX×]%s*(%d+)")
+    if rw and rh then
+      local nw, nh = tonumber(rw), tonumber(rh)
+      if nw and nh and nw > 0 and nh > 0 then
+        src_w, src_h = nw, nh
+      end
+    end
+
+    items[#items + 1] = {
+      clip_index = idx - 1,
+      name = safe_str(it:GetName(), "Clip " .. idx),
+      file_path = file_path,
+      tl_start = (s_frame - tl_start_frame) / tl_fps,
+      tl_end = (e_frame - tl_start_frame) / tl_fps,
+      src_start_frame = safe_num(it:GetSourceStartFrame(), 0),
+      src_end_frame = safe_num(it:GetSourceEndFrame(), 0),
+      clip_fps = clip_fps,
+      source_width = src_w,
+      source_height = src_h,
+      in_marked_range = in_range,
+      has_fusion_comp = comp_count > 0,
+      has_frame_mask = has_fm,
+    }
+  end
+
+  -- Find overlapping background track clip for live composite preview
+  local bg_clip = nil
+  if bg_track_idx >= 1 and bg_track_idx ~= track_idx and bg_track_idx <= video_track_count then
+    local bg_items = tl:GetItemListInTrack("video", bg_track_idx) or {}
+    local target_sec = playhead_sec
+    if has_mark and mark_in_sec ~= nil and mark_out_sec ~= nil then
+      target_sec = (mark_in_sec + mark_out_sec) * 0.5
+    elseif #items > 0 then
+      target_sec = (items[1].tl_start + items[1].tl_end) * 0.5
+    end
+    for _, bit in ipairs(bg_items) do
+      local mpi = bit:GetMediaPoolItem()
+      local props = mpi and mpi:GetClipProperty() or {}
+      if type(props) ~= "table" then props = {} end
+      local fp = safe_str(props["File Path"], "")
+      local bs = (safe_num(bit:GetStart(), tl_start_frame) - tl_start_frame) / tl_fps
+      local be = (safe_num(bit:GetEnd(), tl_start_frame) - tl_start_frame) / tl_fps
+      local bfps = safe_num(props["FPS"], tl_fps)
+      if bfps <= 0 then bfps = tl_fps end
+      if bs <= target_sec + 0.05 and be >= target_sec - 0.05 then
+        bg_clip = {
+          name = safe_str(bit:GetName(), "Background"),
+          file_path = fp,
+          tl_start = bs,
+          tl_end = be,
+          src_start_frame = safe_num(bit:GetSourceStartFrame(), 0),
+          clip_fps = bfps,
+        }
+        break
+      end
+    end
+    if not bg_clip and #bg_items > 0 then
+      local bit = bg_items[1]
+      local mpi = bit:GetMediaPoolItem()
+      local props = mpi and mpi:GetClipProperty() or {}
+      if type(props) ~= "table" then props = {} end
+      local fp = safe_str(props["File Path"], "")
+      local bs = (safe_num(bit:GetStart(), tl_start_frame) - tl_start_frame) / tl_fps
+      local be = (safe_num(bit:GetEnd(), tl_start_frame) - tl_start_frame) / tl_fps
+      local bfps = safe_num(props["FPS"], tl_fps)
+      if bfps <= 0 then bfps = tl_fps end
+      bg_clip = {
+        name = safe_str(bit:GetName(), "Background"),
+        file_path = fp,
+        tl_start = bs,
+        tl_end = be,
+        src_start_frame = safe_num(bit:GetSourceStartFrame(), 0),
+        clip_fps = bfps,
+      }
+    end
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    timeline_width = tl_width,
+    timeline_height = tl_height,
+    track_index = track_idx,
+    bg_track_index = bg_track_idx,
+    video_track_count = video_track_count,
+    playhead_sec = playhead_sec,
+    has_mark_in_out = has_mark,
+    mark_in_sec = mark_in_sec,
+    mark_out_sec = mark_out_sec,
+    items = items,
+    bg_clip = bg_clip,
+  }
+end
+
+local function _get_fusion_comp_names(item)
+  if not item then return {} end
+  local ok_l, list = pcall(function() return item:GetFusionCompNameList() end)
+  if ok_l and type(list) == "table" then return list end
+  local ok_n, names = pcall(function() return item:GetFusionCompNames() end)
+  if ok_n and type(names) == "table" then return names end
+  return {}
+end
+
+_ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, skip_fm_cleanup)
+  if not item then return nil, "no_item" end
+
+  local cc = 0
+  local ok_cc, raw_cc = pcall(function() return item:GetFusionCompCount() end)
+  if ok_cc and type(raw_cc) == "number" then cc = raw_cc end
+
+  local existing_comp = nil
+  if cc > 0 then
+    local ok_g, c = pcall(function() return item:GetFusionCompByIndex(1) end)
+    if ok_g and c then existing_comp = c end
+  end
+
+  -- Fast path: already primed via ImportFusionComp + LoadFusionCompByName
+  if existing_comp then
+    local ok_p, is_primed = pcall(function() return existing_comp:GetData("SilenceCut.FM.Primed") end)
+    local ok_sp, is_sc_primed = pcall(function() return existing_comp:GetData("SilenceCut.SC.Primed") end)
+    if (ok_p and is_primed == true) or (ok_sp and is_sc_primed == true) then
+      return existing_comp, "already_primed"
+    end
+  end
+
+  -- Preserve saved Edit-page Transform across comp promotion/replacement
+  local saved_orig_tf = nil
+  if existing_comp then
+    local ok_tf, tf = pcall(function() return existing_comp:GetData("SilenceCut.FM.OrigEditTransform") end)
+    if ok_tf and type(tf) == "table" then saved_orig_tf = tf end
+    if not skip_fm_cleanup then
+      pcall(function()
+        existing_comp:Lock()
+        _remove_frame_mask_nodes(existing_comp)
+        existing_comp:Unlock()
+      end)
+    end
+  end
+
+  -- Work around DaVinci Resolve API bug where AddFusionComp() creates an unprimed/inactive comp
+  -- (no Fusion badge, silently ignored on Edit page). ExportFusionComp -> ImportFusionComp ->
+  -- LoadFusionCompByName creates a genuinely active Fusion comp with native MediaIn1 MediaProps.
+  local had_seed = (cc > 0)
+  if not existing_comp then
+    local ok_a, c = pcall(function() return item:AddFusionComp() end)
+    if ok_a and c then
+      existing_comp = c
+      had_seed = true
+    end
+  end
+
+  local names_before = _get_fusion_comp_names(item)
+  local before_set = {}
+  for _, nm in ipairs(names_before) do before_set[tostring(nm)] = true end
+
+  local import_src = nil
+  local method = "add_fallback"
+
+  if had_seed and export_comp_path and #export_comp_path > 0 then
+    local ok_ex, ex_res = pcall(function() return item:ExportFusionComp(export_comp_path, 1) end)
+    if ok_ex and ex_res == true then
+      import_src = export_comp_path
+      method = "export_reimport"
+    end
+  end
+
+  if not import_src and base_comp_path and #base_comp_path > 0 then
+    import_src = base_comp_path
+    method = "base_import"
+  end
+
+  local active_comp = nil
+  if import_src then
+    local ok_imp, imp_comp = pcall(function() return item:ImportFusionComp(import_src) end)
+    if ok_imp and imp_comp then
+      active_comp = imp_comp
+      local names_after = _get_fusion_comp_names(item)
+      local new_name = nil
+      for _, nm in ipairs(names_after) do
+        local s = tostring(nm)
+        if not before_set[s] then
+          new_name = s
+        end
+      end
+      if not new_name and #names_after > 0 then
+        new_name = tostring(names_after[#names_after])
+      end
+      if new_name and #new_name > 0 then
+        local ok_ld, loaded = pcall(function() return item:LoadFusionCompByName(new_name) end)
+        if ok_ld and loaded then active_comp = loaded end
+        for _, old_nm in ipairs(names_before) do
+          local os = tostring(old_nm)
+          if os ~= new_name then
+            pcall(function() item:DeleteFusionCompByName(os) end)
+          end
+        end
+      end
+    end
+  end
+
+  if not active_comp then
+    active_comp = existing_comp
+    method = "add_fallback"
+  end
+
+  if active_comp then
+    if saved_orig_tf then
+      pcall(function() active_comp:SetData("SilenceCut.FM.OrigEditTransform", saved_orig_tf) end)
+    end
+    if method ~= "add_fallback" then
+      pcall(function() active_comp:SetData("SilenceCut.FM.Primed", true) end)
+      pcall(function() active_comp:SetData("SilenceCut.SC.Primed", true) end)
+    end
+  end
+
+  return active_comp, method
+end
+
+local function handle_apply_frame_mask(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local scope = safe_str(payload.scope, "marked_range")
+  local use_mark = (payload.useMarkInOut == true) or (scope == "marked_range")
+  local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.fps, 24.0))
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+  local tl_aspect = tl_width / math.max(1, tl_height)
+
+  local mask_tool_id = safe_str(payload.fusionMaskTool, "RectangleMask")
+  if mask_tool_id ~= "EllipseMask" then mask_tool_id = "RectangleMask" end
+  local mask_w = safe_num(payload.maskWidth, 0.45)
+  local mask_h = safe_num(payload.maskHeight, 0.80)
+  local raw_mask_w = safe_num(payload.rawMaskWidth, 1.0)
+  local raw_mask_h = safe_num(payload.rawMaskHeight, 1.0)
+  local fit_to_source = (payload.fitToSourceAspect == true)
+  local corner_r = safe_num(payload.cornerRadius, 1.0)
+  local soft_edge = safe_num(payload.softEdge, 0.001)
+  local inner_cx = safe_num(payload.innerCenterX, 0.5)
+  local inner_cy = safe_num(payload.innerCenterY, 0.5)
+  local inner_zoom = safe_num(payload.innerZoom, 1.0)
+  local place_cx = safe_num(payload.placeCenterX, 0.84)
+  local place_cy = safe_num(payload.placeCenterY, 0.24)
+  local outer_scale = safe_num(payload.outerScale, 0.34)
+
+  local border_enabled = (payload.borderEnabled == true)
+  local border_w = safe_num(payload.borderWidth, 0.003)
+  local border_rgb = type(payload.borderRGB) == "table" and payload.borderRGB or { 1.0, 1.0, 1.0 }
+  local border_opacity = safe_num(payload.borderOpacity, 0.95)
+
+  local shadow_enabled = (payload.shadowEnabled == true)
+  local shadow_opacity = safe_num(payload.shadowOpacity, 0.45)
+  local shadow_blur = safe_num(payload.shadowBlur, 0.035)
+  local shadow_ox = safe_num(payload.shadowOffsetX, 0.5)
+  local shadow_oy = safe_num(payload.shadowOffsetY, 0.485)
+
+  local anim_enabled = (payload.animationEnabled == true)
+  local anim_style = safe_str(payload.animationStyle, "pop_scale")
+  local pop_in_sec = math.max(0.05, safe_num(payload.popInSec, 0.35))
+  local pop_out_sec = math.max(0.05, safe_num(payload.popOutSec, 0.30))
+  local base_comp_path = safe_str(payload.baseCompPath, "")
+  local export_comp_path = safe_str(payload.exportCompPath, "")
+
+  -- Read Mark In/Out from Resolve if requested
+  local has_mark = false
+  local in_abs = nil
+  local out_abs = nil
+  if use_mark then
+    if payload.markInSec ~= nil and payload.markOutSec ~= nil and safe_num(payload.markOutSec, 0) > safe_num(payload.markInSec, 0) then
+      has_mark = true
+      in_abs = tl_start_frame + math.floor(safe_num(payload.markInSec, 0) * tl_fps + 0.5)
+      out_abs = tl_start_frame + math.floor(safe_num(payload.markOutSec, 0) * tl_fps + 0.5)
+    else
+      local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+      if ok_io and type(marks) == "table" then
+        local vm = marks["video"]
+        if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
+          local vin = safe_num(vm["in"], -1)
+          local vout = safe_num(vm["out"], -1)
+          if vin >= 0 and vout > vin then
+            has_mark = true
+            in_abs = tl_start_frame + vin
+            out_abs = tl_start_frame + vout
+          end
+        end
+      end
+    end
+  end
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  if #v_items == 0 then
+    error("No video clips found on Track V" .. tostring(track_idx))
+  end
+
+  local target_set = {}
+  if scope == "selected_clips" and #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  elseif scope == "marked_range" and has_mark and in_abs and out_abs then
+    for idx, item in ipairs(v_items) do
+      local sf = safe_num(item:GetStart(), tl_start_frame)
+      local ef = safe_num(item:GetEnd(), tl_start_frame)
+      if ef > in_abs and sf < out_abs then
+        target_set[idx] = true
+      end
+    end
+  elseif #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  else
+    for idx = 1, #v_items do target_set[idx] = true end
+  end
+
+  local applied = 0
+  local skipped = 0
+  local last_err = nil
+
+  for idx, item in ipairs(v_items) do
+    if target_set[idx] then
+      local comp, primed_method = _ensure_active_fusion_comp(item, base_comp_path, export_comp_path)
+
+      if comp then
+        local clip_start_abs = safe_num(item:GetStart(), tl_start_frame)
+        local clip_end_abs = safe_num(item:GetEnd(), clip_start_abs + 1)
+        local clip_len_frames = math.max(1, math.floor(clip_end_abs - clip_start_abs))
+
+        local render_start = 0
+        local render_end = clip_len_frames
+        local ok_ca, cattrs = pcall(function() return comp:GetAttrs() end)
+        if ok_ca and type(cattrs) == "table" then
+          local rs = cattrs.COMPN_RenderStart or cattrs.COMPN_GlobalStart
+          local re = cattrs.COMPN_RenderEnd or cattrs.COMPN_GlobalEnd
+          if type(rs) == "number" then render_start = math.floor(rs + 0.5) end
+          if type(re) == "number" and re >= render_start then
+            render_end = math.floor(re + 0.5)
+          else
+            render_end = render_start + clip_len_frames
+          end
+        end
+
+        -- Compute active window inside this clip (supports partial Mark In/Out on a long single clip,
+        -- scaled proportionally to render_span so retimed/speed-changed clips stay in sync!)
+        local active_start = render_start
+        local active_end = render_end
+        local is_partial_subrange = false
+        local render_span = math.max(1, render_end - render_start)
+        local retime_ratio = render_span / math.max(1, clip_len_frames)
+        if has_mark and in_abs and out_abs then
+          if in_abs > clip_start_abs + 4 then
+            active_start = render_start + math.floor((in_abs - clip_start_abs) * retime_ratio + 0.5)
+            is_partial_subrange = true
+          end
+          if out_abs < clip_end_abs - 4 then
+            active_end = render_start + math.floor((out_abs - clip_start_abs) * retime_ratio + 0.5)
+            is_partial_subrange = true
+          end
+          if active_end <= active_start + 2 then
+            active_start = render_start
+            active_end = render_end
+            is_partial_subrange = false
+          end
+        end
+
+        -- Neutralize any Edit-page Transform (e.g. Zoom 0.820) so it does not shrink or pull
+        -- the Fusion circle toward screen center; save original values for clean 1-click Undo.
+        local orig_tf = _get_edit_transform(item)
+        if _is_non_identity_edit_transform(orig_tf) then
+          local ok_prev, prev_saved = pcall(function() return comp:GetData("SilenceCut.FM.OrigEditTransform") end)
+          if not (ok_prev and type(prev_saved) == "table") then
+            pcall(function() comp:SetData("SilenceCut.FM.OrigEditTransform", orig_tf) end)
+          end
+          _reset_edit_transform(item)
+        end
+
+        pcall(function() comp:Lock() end)
+        local ok_build, build_err = pcall(function()
+          -- Idempotently clean any previous SilenceCut Frame & Mask nodes
+          _remove_frame_mask_nodes(comp)
+
+          local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+          if not media_out then error("MediaOut1 not found in Fusion comp") end
+
+          local upstream_out = nil
+          local m_in = media_out:FindMainInput(1)
+          if m_in then upstream_out = m_in:GetConnectedOutput() end
+          if not upstream_out then
+            local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+            if media_in then upstream_out = media_in:FindMainOutput(1) end
+          end
+          if not upstream_out then error("No upstream MediaIn output found") end
+
+          -- 1. Inner pan & zoom Transform (shifts face inside fixed shape mask)
+          local inner_xf = comp:AddTool("Transform", -32768, -32768)
+          if not inner_xf then error("Failed to add SilenceCut_FM_InnerXF") end
+          pcall(function() inner_xf:SetAttrs({ TOOLS_Name = "SilenceCut_FM_InnerXF" }) end)
+          inner_xf:FindMainInput(1):ConnectTo(upstream_out)
+          pcall(function() inner_xf:SetInput("Center", { inner_cx, inner_cy }) end)
+          pcall(function() inner_xf:SetInput("Size", inner_zoom) end)
+          pcall(function() inner_xf:SetInput("Edges", 0) end)
+
+          -- Auto-fit RectangleMask & Merge scale to the clip's real Resolution (e.g. MacBook Air 2560x1664)
+          -- so Fusion Merge scales the screen recording to fit inside the timeline canvas instead of
+          -- compositing 2560x1664 at unscaled 1:1 pixels (which crops left/right on 1080x1920).
+          local eff_mask_w = mask_w
+          local eff_mask_h = mask_h
+          local fit_merge_scale = 1.0
+          if fit_to_source and mask_tool_id == "RectangleMask" then
+            local cw, ch = nil, nil
+            local mpi = item:GetMediaPoolItem()
+            local props = mpi and mpi:GetClipProperty() or nil
+            if type(props) == "table" and props["Resolution"] then
+              local rw, rh = tostring(props["Resolution"]):match("(%d+)%s*[xX×]%s*(%d+)")
+              cw, ch = tonumber(rw), tonumber(rh)
+            end
+            if not (cw and ch and cw > 0 and ch > 0) then
+              local mi = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+              if mi then
+                local ok_ma, mattrs = pcall(function() return mi:GetAttrs() end)
+                if ok_ma and type(mattrs) == "table" then
+                  cw = tonumber(mattrs.TOOLI_ImageWidth)
+                  ch = tonumber(mattrs.TOOLI_ImageHeight)
+                end
+              end
+            end
+            if cw and ch and cw > 0 and ch > 0 then
+              local clip_aspect = cw / ch
+              if tl_aspect >= clip_aspect then
+                eff_mask_w = math.max(0.10, math.min(1.0, (clip_aspect / tl_aspect) * raw_mask_w))
+                eff_mask_h = math.max(0.10, math.min(1.0, raw_mask_h))
+              else
+                eff_mask_w = math.max(0.10, math.min(1.0, raw_mask_w))
+                eff_mask_h = math.max(0.10, math.min(1.0, (tl_aspect / clip_aspect) * raw_mask_h))
+              end
+              fit_merge_scale = math.min(tl_width / cw, tl_height / ch)
+            end
+          end
+
+          -- 2. Shape Mask (RectangleMask with CornerRadius or EllipseMask)
+          local shape = comp:AddTool(mask_tool_id, -32768, -32768)
+          if not shape then error("Failed to add " .. mask_tool_id) end
+          pcall(function() shape:SetAttrs({ TOOLS_Name = "SilenceCut_FM_Shape" }) end)
+          pcall(function() shape:SetInput("Center", { 0.5, 0.5 }) end)
+          pcall(function() shape:SetInput("Width", eff_mask_w) end)
+          pcall(function() shape:SetInput("Height", eff_mask_h) end)
+          if mask_tool_id == "RectangleMask" then
+            pcall(function() shape:SetInput("CornerRadius", corner_r) end)
+          end
+          pcall(function() shape:SetInput("SoftEdge", soft_edge) end)
+          pcall(function() shape:SetInput("Solid", 1) end)
+
+          -- 3. Transparent canvas pinned to exact timeline resolution + masked Merge cutout
+          -- (ensures MediaOut1 always matches timeline dimensions so Edit-page scaling never crops)
+          local clear_bg = comp:AddTool("Background", -32768, -32768)
+          if not clear_bg then error("Failed to add SilenceCut_FM_ClearBG") end
+          pcall(function() clear_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_ClearBG" }) end)
+          pcall(function() clear_bg:SetInput("UseFrameFormatSettings", 0) end)
+          pcall(function() clear_bg:SetInput("Width", tl_width) end)
+          pcall(function() clear_bg:SetInput("Height", tl_height) end)
+          pcall(function() clear_bg:SetInput("TopLeftRed", 0.0) end)
+          pcall(function() clear_bg:SetInput("TopLeftGreen", 0.0) end)
+          pcall(function() clear_bg:SetInput("TopLeftBlue", 0.0) end)
+          pcall(function() clear_bg:SetInput("TopLeftAlpha", 0.0) end)
+
+          local cutout = comp:AddTool("Merge", -32768, -32768)
+          if not cutout then error("Failed to add SilenceCut_FM_Cutout") end
+          pcall(function() cutout:SetAttrs({ TOOLS_Name = "SilenceCut_FM_Cutout" }) end)
+          cutout:FindMainInput(1):ConnectTo(clear_bg:FindMainOutput(1))
+          cutout:FindMainInput(2):ConnectTo(inner_xf:FindMainOutput(1))
+          if math.abs(fit_merge_scale - 1.0) > 0.0005 then
+            pcall(function() cutout:SetInput("Size", fit_merge_scale) end)
+          end
+          local cutout_mask_in = _find_tool_input(cutout, "EffectMask")
+          if cutout_mask_in then
+            cutout_mask_in:ConnectTo(shape:FindMainOutput(1))
+          end
+
+          local current_out = cutout:FindMainOutput(1)
+
+          -- 4. Optional Border / Outline Ring
+          if border_enabled and border_w > 0.0001 then
+            local b_shape = comp:AddTool(mask_tool_id, -32768, -32768)
+            local b_bg = comp:AddTool("Background", -32768, -32768)
+            local b_merge = comp:AddTool("Merge", -32768, -32768)
+            if b_shape and b_bg and b_merge then
+              pcall(function() b_shape:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderShape" }) end)
+              pcall(function() b_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderBG" }) end)
+              pcall(function() b_merge:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderMerge" }) end)
+
+              pcall(function() b_shape:SetInput("Center", { 0.5, 0.5 }) end)
+              pcall(function() b_shape:SetInput("Width", eff_mask_w) end)
+              pcall(function() b_shape:SetInput("Height", eff_mask_h) end)
+              if mask_tool_id == "RectangleMask" then
+                pcall(function() b_shape:SetInput("CornerRadius", corner_r) end)
+              end
+              pcall(function() b_shape:SetInput("Solid", 0) end)
+              pcall(function() b_shape:SetInput("BorderWidth", border_w) end)
+              pcall(function() b_shape:SetInput("SoftEdge", 0.0008) end)
+
+              pcall(function() b_bg:SetInput("UseFrameFormatSettings", 0) end)
+              pcall(function() b_bg:SetInput("Width", tl_width) end)
+              pcall(function() b_bg:SetInput("Height", tl_height) end)
+              pcall(function() b_bg:SetInput("TopLeftRed", tonumber(border_rgb[1]) or 1.0) end)
+              pcall(function() b_bg:SetInput("TopLeftGreen", tonumber(border_rgb[2]) or 1.0) end)
+              pcall(function() b_bg:SetInput("TopLeftBlue", tonumber(border_rgb[3]) or 1.0) end)
+              pcall(function() b_bg:SetInput("TopLeftAlpha", border_opacity) end)
+
+              b_merge:FindMainInput(1):ConnectTo(current_out)
+              b_merge:FindMainInput(2):ConnectTo(b_bg:FindMainOutput(1))
+              local bm_mask = _find_tool_input(b_merge, "EffectMask")
+              if bm_mask then bm_mask:ConnectTo(b_shape:FindMainOutput(1)) end
+              current_out = b_merge:FindMainOutput(1)
+            end
+          end
+
+          -- 5. Outer Screen Placement Transform (+ optional smooth Pop-In / Pop-Out)
+          local place_xf = comp:AddTool("Transform", -32768, -32768)
+          if not place_xf then error("Failed to add SilenceCut_FM_PlaceXF") end
+          pcall(function() place_xf:SetAttrs({ TOOLS_Name = "SilenceCut_FM_PlaceXF" }) end)
+          place_xf:FindMainInput(1):ConnectTo(current_out)
+          pcall(function() place_xf:SetInput("Center", { place_cx, place_cy }) end)
+          pcall(function() place_xf:SetInput("Size", outer_scale) end)
+          pcall(function() place_xf:SetInput("Edges", 0) end)
+
+          if anim_enabled and anim_style ~= "none" and (active_end - active_start) >= 6 then
+            local in_f = math.max(2, math.floor(pop_in_sec * tl_fps + 0.5))
+            local out_f = math.max(2, math.floor(pop_out_sec * tl_fps + 0.5))
+            local span = active_end - active_start
+            if in_f + out_f > span - 2 then
+              in_f = math.max(1, math.floor(span * 0.4))
+              out_f = math.max(1, math.floor(span * 0.4))
+            end
+
+            local start_val = (anim_style == "smooth_zoom") and (outer_scale * 0.82) or 0.0
+            local h_in = in_f * 0.42
+            local h_out = out_f * 0.42
+            local kf = {}
+            kf[active_start] = { start_val, RH = { h_in, 0.0 } }
+            kf[active_start + in_f] = { outer_scale, LH = { -h_in, 0.0 }, RH = { 0.0, 0.0 } }
+            kf[active_end - out_f] = { outer_scale, LH = { 0.0, 0.0 }, RH = { h_out, 0.0 } }
+            kf[active_end] = { start_val, LH = { -h_out, 0.0 } }
+
+            pcall(function()
+              local sp = comp:BezierSpline()
+              if sp then
+                place_xf.Size = sp
+                sp:SetKeyFrames(kf)
+              end
+            end)
+          end
+
+          local final_out = place_xf:FindMainOutput(1)
+
+          -- 6. Optional Soft Drop Shadow (applied AFTER PlaceXF so full-bleed macOS 13" frames
+          -- never clip their shadow and ShadowOffset/Softness match screen space 1:1)
+          if shadow_enabled and shadow_opacity > 0.01 then
+            local sh = comp:AddTool("Shadow", -32768, -32768)
+            if sh then
+              pcall(function() sh:SetAttrs({ TOOLS_Name = "SilenceCut_FM_Shadow" }) end)
+              sh:FindMainInput(1):ConnectTo(final_out)
+              pcall(function() sh:SetInput("ShadowOffset", { shadow_ox, shadow_oy }) end)
+              pcall(function() sh:SetInput("Softness", shadow_blur) end)
+              pcall(function() sh:SetInput("Red", 0.0) end)
+              pcall(function() sh:SetInput("Green", 0.0) end)
+              pcall(function() sh:SetInput("Blue", 0.0) end)
+              pcall(function() sh:SetInput("Alpha", shadow_opacity) end)
+              final_out = sh:FindMainOutput(1)
+            end
+          end
+
+          -- 7. If Mark In/Out targets only a sub-window of a single long clip, Dissolve cleanly!
+          if is_partial_subrange then
+            local mix = comp:AddTool("Dissolve", -32768, -32768)
+            if mix then
+              pcall(function() mix:SetAttrs({ TOOLS_Name = "SilenceCut_FM_RangeMix" }) end)
+              mix:FindMainInput(1):ConnectTo(upstream_out)
+              mix:FindMainInput(2):ConnectTo(final_out)
+              local mkf = {}
+              mkf[math.max(render_start, active_start - 1)] = { 0.0 }
+              mkf[active_start] = { 1.0 }
+              mkf[active_end] = { 1.0 }
+              mkf[math.min(render_end, active_end + 1)] = { 0.0 }
+              pcall(function()
+                local msp = comp:BezierSpline()
+                if msp then
+                  mix.Mix = msp
+                  msp:SetKeyFrames(mkf)
+                end
+              end)
+              final_out = mix:FindMainOutput(1)
+            end
+          end
+
+          m_in:ConnectTo(final_out)
+        end)
+        pcall(function() comp:Unlock() end)
+
+        local cc_after = 0
+        pcall(function() cc_after = item:GetFusionCompCount() or 0 end)
+        http_request("POST", "/bridge/debug", {
+          event = "apply_frame_mask_clip",
+          clip_index = idx - 1,
+          clip_name = safe_str(item:GetName(), ""),
+          primed_method = primed_method,
+          comp_count_after = cc_after,
+          tl_width = tl_width,
+          tl_height = tl_height,
+          render_start = render_start,
+          render_end = render_end,
+          is_partial_subrange = is_partial_subrange,
+          ok_build = ok_build,
+          err = ok_build and "" or tostring(build_err),
+        })
+
+        if ok_build then
+          applied = applied + 1
+        else
+          skipped = skipped + 1
+          last_err = tostring(build_err)
+        end
+      else
+        skipped = skipped + 1
+        last_err = "_ensure_active_fusion_comp() returned nil"
+      end
+      wait_sec(0.01)
+    end
+  end
+
+  if applied == 0 then
+    error(
+      "Could not apply Frame & Mask to any clip on Track V"
+        .. tostring(track_idx)
+        .. (last_err and (" (" .. tostring(last_err) .. ")") or "")
+    )
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    applied_clips = applied,
+    skipped_clips = skipped,
+    scoped_to_mark_in_out = has_mark,
+  }
+end
+
+local function handle_remove_frame_mask(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local target_set = {}
+  if #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  else
+    for idx = 1, #v_items do target_set[idx] = true end
+  end
+
+  local removed = 0
+  for idx, item in ipairs(v_items) do
+    if target_set[idx] then
+      local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
+      if ok_cc and type(cc) == "number" and cc > 0 then
+        local clip_cleaned = false
+        for ci = 1, cc do
+          local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(ci) end)
+          if ok_g and comp then
+            pcall(function() comp:Lock() end)
+            local ok_r, did_r = pcall(_remove_frame_mask_nodes, comp)
+            pcall(function() comp:Unlock() end)
+            if ok_r and did_r == true then
+              clip_cleaned = true
+            end
+            local ok_orig, orig_tf = pcall(function() return comp:GetData("SilenceCut.FM.OrigEditTransform") end)
+            if ok_orig and type(orig_tf) == "table" then
+              _set_edit_transform(item, orig_tf)
+              pcall(function() comp:SetData("SilenceCut.FM.OrigEditTransform", nil) end)
+            end
+          end
+        end
+        if clip_cleaned then removed = removed + 1 end
+      end
+      wait_sec(0.01)
+    end
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    removed_clips = removed,
+  }
+end
+
+local function _frames_to_timecode(total_frames, fps)
+  local r_fps = math.max(1, math.floor(safe_num(fps, 24.0) + 0.5))
+  local f_tot = math.max(0, math.floor(safe_num(total_frames, 0) + 0.5))
+  local frames = f_tot % r_fps
+  local total_sec = math.floor(f_tot / r_fps)
+  local secs = total_sec % 60
+  local mins = math.floor(total_sec / 60) % 60
+  local hrs = math.floor(total_sec / 3600)
+  return string.format("%02d:%02d:%02d:%02d", hrs, mins, secs, frames)
+end
+
+local function handle_export_frame_mask_stills(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local bg_track_idx = math.max(0, math.floor(safe_num(payload.bgTrackIndex, 0)))
+  local sample_sec = math.max(0.0, safe_num(payload.sampleTimeSec, 0.0))
+  local fg_path = safe_str(payload.fgPath, "")
+  local bg_path = safe_str(payload.bgPath, "")
+
+  local orig_tc = safe_str(tl:GetCurrentTimecode(), "")
+  local orig_enabled = {}
+  for i = 1, v_count do
+    local ok_e, en = pcall(function() return tl:GetIsTrackEnabled("video", i) end)
+    orig_enabled[i] = (not ok_e) or (en ~= false)
+  end
+
+  local target_frame = tl_start_frame + math.floor(sample_sec * tl_fps + 0.5)
+  local target_tc = _frames_to_timecode(target_frame, tl_fps)
+  local fg_ok = false
+  local bg_ok = false
+  local export_err = nil
+
+  local bypassed_comps = {}
+  local bypassed_transforms = {}
+  local function _restore_bypassed()
+    for _, rec in ipairs(bypassed_comps) do
+      pcall(function()
+        rec.comp:Lock()
+        rec.m_in:ConnectTo(rec.prev_out)
+        rec.comp:Unlock()
+      end)
+    end
+    bypassed_comps = {}
+    for _, trec in ipairs(bypassed_transforms) do
+      _set_edit_transform(trec.item, trec.orig_tf)
+    end
+    bypassed_transforms = {}
+  end
+
+  local ok_run, run_err = pcall(function()
+    pcall(function() tl:SetCurrentTimecode(target_tc) end)
+    wait_sec(0.08)
+
+    if #fg_path > 0 then
+      -- Temporarily bypass existing SilenceCut_FM_* nodes AND Edit-page Transform
+      -- (e.g. Zoom 0.820) on the sampled clip so Pull Live Frame previews the exact
+      -- 1:1 raw MediaIn1 frame that Fusion receives.
+      local track_items = tl:GetItemListInTrack("video", track_idx) or {}
+      for _, it in ipairs(track_items) do
+        local sf = safe_num(it:GetStart(), tl_start_frame)
+        local ef = safe_num(it:GetEnd(), tl_start_frame)
+        if target_frame >= sf - 1 and target_frame <= ef + 1 then
+          local orig_tf = _get_edit_transform(it)
+          if _is_non_identity_edit_transform(orig_tf) then
+            _reset_edit_transform(it)
+            bypassed_transforms[#bypassed_transforms + 1] = { item = it, orig_tf = orig_tf }
+          end
+          local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+          if ok_cc and type(cc) == "number" and cc > 0 then
+            local ok_g, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
+            if ok_g and comp and #_find_frame_mask_tools(comp) > 0 then
+              local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+              local m_in = media_out and media_out:FindMainInput(1) or nil
+              local prev_out = m_in and m_in:GetConnectedOutput() or nil
+              local raw_up = _find_frame_mask_upstream(comp)
+              if m_in and prev_out and raw_up and prev_out ~= raw_up then
+                pcall(function()
+                  comp:Lock()
+                  m_in:ConnectTo(raw_up)
+                  comp:Unlock()
+                end)
+                bypassed_comps[#bypassed_comps + 1] = { comp = comp, m_in = m_in, prev_out = prev_out }
+              end
+            end
+          end
+        end
+      end
+
+      for i = 1, v_count do
+        pcall(function() tl:SetTrackEnable("video", i, i == track_idx) end)
+      end
+      wait_sec(0.12)
+      local ok_ex, res_ex = pcall(function() return proj:ExportCurrentFrameAsStill(fg_path) end)
+      fg_ok = (ok_ex and res_ex == true)
+      _restore_bypassed()
+    end
+
+    if #bg_path > 0 and bg_track_idx >= 1 and bg_track_idx <= v_count then
+      for i = 1, v_count do
+        pcall(function() tl:SetTrackEnable("video", i, i == bg_track_idx) end)
+      end
+      wait_sec(0.10)
+      local ok_ex, res_ex = pcall(function() return proj:ExportCurrentFrameAsStill(bg_path) end)
+      bg_ok = (ok_ex and res_ex == true)
+    end
+  end)
+
+  _restore_bypassed()
+
+  if not ok_run then export_err = tostring(run_err) end
+
+  -- Always restore original video track enable states & playhead timecode
+  for i = 1, v_count do
+    pcall(function() tl:SetTrackEnable("video", i, orig_enabled[i]) end)
+  end
+  if #orig_tc > 0 then
+    pcall(function() tl:SetCurrentTimecode(orig_tc) end)
+  end
+
+  return {
+    fg_exported = fg_ok,
+    bg_exported = bg_ok,
+    sample_timecode = target_tc,
+    error = export_err,
+  }
+end
+
 local _MUTATING_ACTIONS = {
   create_cut_timeline = true,
   insert_captions = true,
@@ -1904,6 +3601,10 @@ local _MUTATING_ACTIONS = {
   apply_overlay_transitions = true,
   apply_facecam_color_grade = true,
   apply_facecam_video_overlay = true,
+  apply_dynamic_zoom = true,
+  remove_dynamic_zoom = true,
+  apply_frame_mask = true,
+  remove_frame_mask = true,
 }
 
 local function _save_current_project()
@@ -1950,6 +3651,20 @@ local function _run_action(action, payload)
     return handle_apply_facecam_color_grade(payload)
   elseif action == "apply_facecam_video_overlay" then
     return handle_apply_facecam_video_overlay(payload)
+  elseif action == "get_dynamic_zoom_context" then
+    return handle_get_dynamic_zoom_context(payload)
+  elseif action == "apply_dynamic_zoom" then
+    return handle_apply_dynamic_zoom(payload)
+  elseif action == "remove_dynamic_zoom" then
+    return handle_remove_dynamic_zoom(payload)
+  elseif action == "get_frame_mask_context" then
+    return handle_get_frame_mask_context(payload)
+  elseif action == "apply_frame_mask" then
+    return handle_apply_frame_mask(payload)
+  elseif action == "remove_frame_mask" then
+    return handle_remove_frame_mask(payload)
+  elseif action == "export_frame_mask_stills" then
+    return handle_export_frame_mask_stills(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end
