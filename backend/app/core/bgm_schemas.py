@@ -1,4 +1,4 @@
-"""Pydantic schemas for Phase 6 (Tab 4) Auto-BGM analysis, peak-sync arrangement, mixing, and Resolve export."""
+"""Pydantic schemas for Phase 6 (Tab 4) Auto-BGM analysis, peak-sync arrangement, multi-cue AI scoring, mixing, and Resolve export."""
 
 from __future__ import annotations
 
@@ -17,6 +17,32 @@ BgmPreset = Literal[
 
 BgmSectionKind = Literal["non_peak", "build", "peak", "outro"]
 BgmAnchorKind = Literal["hook", "sfx_hit", "broll_gap", "manual_peak"]
+
+BgmMood = Literal[
+    "hook_tension",
+    "curious_pluck",
+    "tech_explain_minimal",
+    "build_momentum",
+    "reveal_lift",
+    "dramatic_pause",
+    "warm_outro",
+]
+
+BgmBackendId = Literal[
+    "procedural_bed",
+    "stem_library",
+    "stable_audio_3_small",
+    "acestep_mlx",
+]
+
+BgmTransitionKind = Literal[
+    "fade_in",
+    "crossfade",
+    "fade_out",
+    "hard_cut",
+    "silence_cut",
+    "swell",
+]
 
 
 class BgmSection(BaseModel):
@@ -58,6 +84,7 @@ class BgmMixSettings(BaseModel):
     duck_attack_ms: int = Field(default=60, ge=10, le=300)
     duck_release_ms: int = Field(default=500, ge=80, le=1500)
     duck_lookahead_ms: int = Field(default=80, ge=0, le=250)
+    min_swell_gap_ms: int = Field(default=550, ge=0, le=2000)
     chunk_leveling_enabled: bool = True
     chunk_sec: float = Field(default=2.0, ge=0.5, le=8.0)
     vocal_pocket_eq: bool = True
@@ -177,6 +204,162 @@ class BgmRenderResponse(BaseModel):
     rendered_bgm_path: str
     preview_mix_path: str | None = None
     duration_sec: float
+    resolve_payload: dict[str, Any]
+    dispatched: bool = False
+    bridge_result: dict[str, Any] | None = None
+
+
+# ── Multi-Cue AI Scene Director & Local Generator Schemas ─────────────────────
+
+
+class BgmSceneCue(BaseModel):
+    """One narrative-aligned musical cue on the video timeline."""
+
+    id: str
+    index: int = Field(ge=0)
+    label: str
+    mood: BgmMood = "tech_explain_minimal"
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    energy: float = Field(default=0.5, ge=0.0, le=1.0)
+    bpm: int = Field(default=108, ge=60, le=180)
+    musical_key: str = "A minor"
+    prompt: str = ""
+    transition_in: BgmTransitionKind = "crossfade"
+    transition_out: BgmTransitionKind = "crossfade"
+    crossfade_ms: int = Field(default=600, ge=0, le=3000)
+    seed: int = 42
+    audio_path: str | None = None
+
+
+class BgmSilenceDrop(BaseModel):
+    """Deliberate silence cut right before a punchline, reveal, or key stat."""
+
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    fade_out_ms: int = Field(default=140, ge=20, le=1000)
+    fade_in_ms: int = Field(default=200, ge=20, le=1500)
+    reason: str = ""
+
+
+class BgmCueSheet(BaseModel):
+    """Complete multi-scene background music score matching the Gemini bgm-director skill."""
+
+    version: str = "1.0"
+    video_title: str = ""
+    timeline_duration_sec: float = Field(gt=0.5)
+    global_bpm: int = Field(default=108, ge=60, le=180)
+    global_key: str = "A minor"
+    preset: BgmPreset = "dynamic_youtube"
+    scenes: list[BgmSceneCue] = Field(default_factory=list)
+    silence_drops: list[BgmSilenceDrop] = Field(default_factory=list)
+
+
+class BgmEngineInfo(BaseModel):
+    """Availability and resource metadata for one free local BGM generation backend."""
+
+    id: BgmBackendId
+    name: str
+    available: bool
+    cost: str
+    license: str
+    ram_gb: float
+    speed_hint: str
+    setup_hint: str = ""
+    track_count: int | None = None
+    library_dir: str | None = None
+    server_running: bool | None = None
+    server_url: str | None = None
+
+
+class BgmEnginesResponse(BaseModel):
+    """List of available local free BGM engines on this machine."""
+
+    engines: list[BgmEngineInfo]
+    recommended_default: BgmBackendId = "procedural_bed"
+
+
+class BgmDirectRequest(BaseModel):
+    """Request to build or validate a multi-scene BgmCueSheet from SRT/script or imported JSON."""
+
+    job_id: str | None = None
+    srt_text: str = ""
+    script_text: str = ""
+    cue_sheet_json: str | None = None
+    timeline_duration_sec: float | None = Field(default=None, gt=0.5)
+    video_title: str = ""
+    preset: BgmPreset = "dynamic_youtube"
+    use_local_llm: bool = False
+    clamp_to_timeline: bool = True
+
+
+class BgmDirectResponse(BaseModel):
+    """Generated or validated multi-scene cue sheet."""
+
+    job_id: str
+    cue_sheet: BgmCueSheet
+    source: Literal["imported_json", "srt_director", "local_llm"]
+
+
+class BgmGenerateSceneRequest(BaseModel):
+    """Request to generate or re-roll audio for a single scene cue."""
+
+    job_id: str
+    scene: BgmSceneCue
+    backend: BgmBackendId = "procedural_bed"
+    allow_fallback: bool = True
+
+
+class BgmGenerateSceneResponse(BaseModel):
+    """Metadata and preview URL for a generated scene WAV."""
+
+    job_id: str
+    scene_id: str
+    backend_used: str
+    requested_backend: str
+    fallback_used: bool = False
+    audio_path: str
+    audio_url: str
+    duration_sec: float
+    cached: bool = False
+
+
+class BgmMultiCueRenderRequest(BaseModel):
+    """Request to generate missing cues, stitch, apply silence drops & ducking, and export to Track A4."""
+
+    job_id: str
+    cue_sheet: BgmCueSheet
+    backend: BgmBackendId = "procedural_bed"
+    allow_fallback: bool = True
+    speech_intervals: list[TimeInterval] = Field(default_factory=list)
+    sfx_timestamps_sec: list[float] = Field(default_factory=list)
+    dialogue_wav_path: str | None = None
+    dialogue_lufs: float | None = None
+    settings: BgmMixSettings = Field(default_factory=BgmMixSettings)
+    timeline_fps: float = Field(default=24.0, gt=0.0)
+    timeline_start_frame: int = 86400
+    track_index: int = Field(default=4, ge=2, le=12)
+    bin_name: str = "SilenceCut_BGM"
+    replace_existing: bool = True
+    add_markers: bool = True
+    clamp_to_timeline: bool = True
+    build_preview_mix: bool = True
+    dispatch_to_resolve: bool = False
+
+
+class BgmMultiCueRenderResponse(BaseModel):
+    """Result of rendering a multi-scene scored Track A4 WAV and optional Resolve dispatch."""
+
+    job_id: str
+    backend_used: str
+    dialogue_lufs: float
+    bgm_lufs: float
+    rendered_bgm_path: str
+    preview_mix_path: str | None = None
+    duration_sec: float
+    scenes_rendered: int
+    silence_drops_applied: int
+    markers: list[BgmTimelineMarker] = Field(default_factory=list)
     resolve_payload: dict[str, Any]
     dispatched: bool = False
     bridge_result: dict[str, Any] | None = None
