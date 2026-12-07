@@ -1,4 +1,4 @@
-"""FastAPI routes for Phase 6 (Tab 4) Auto-BGM upload, peak-sync planning, mixing, and Resolve export."""
+"""FastAPI routes for Phase 6 (Tab 4) Auto-BGM upload, peak-sync planning, AI Multi-Cue Scene Director, local generation, mixing, and Resolve export."""
 
 from __future__ import annotations
 
@@ -14,26 +14,44 @@ from app.bridge.manager import (
     BridgeUnavailableError,
     bridge_manager,
 )
-from app.core.media_storage import find_job_media_file, get_project_media_dir
 from app.core.bgm_analyzer import (
     BgmAnalysisResult,
     analyze_bgm_track,
     decode_bgm_to_48k_stereo_wav,
 )
 from app.core.bgm_arranger import plan_bgm_arrangement
-from app.core.bgm_mixer import render_synced_bgm
+from app.core.bgm_director import (
+    generate_cue_sheet_from_srt,
+    parse_and_validate_cue_sheet,
+)
+from app.core.bgm_generator import (
+    generate_scene_audio,
+    get_available_engines,
+)
+from app.core.bgm_mixer import render_multicue_bgm, render_synced_bgm
 from app.core.bgm_schemas import (
+    BgmCueSheet,
+    BgmDirectRequest,
+    BgmDirectResponse,
+    BgmEngineInfo,
+    BgmEnginesResponse,
+    BgmGenerateSceneRequest,
+    BgmGenerateSceneResponse,
+    BgmMultiCueRenderRequest,
+    BgmMultiCueRenderResponse,
     BgmPlanRequest,
     BgmPlanResponse,
     BgmRenderRequest,
     BgmRenderResponse,
     BgmUploadResponse,
 )
+from app.core.media_storage import find_job_media_file, get_project_media_dir
 
 router = APIRouter(prefix="/api/bgm", tags=["bgm"])
 
 ALLOWED_BGM_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
 _ANALYSIS_CACHE: dict[str, BgmAnalysisResult] = {}
+_SCENE_AUDIO_INDEX: dict[tuple[str, str], Path] = {}
 
 
 def _get_or_analyze(bgm_id: str, raw_wav_path: str) -> BgmAnalysisResult:
@@ -46,6 +64,78 @@ def _get_or_analyze(bgm_id: str, raw_wav_path: str) -> BgmAnalysisResult:
     analysis = analyze_bgm_track(wav)
     _ANALYSIS_CACHE[bgm_id] = analysis
     return analysis
+
+
+async def _resolve_timeline_bounds() -> tuple[float | None, list[dict[str, float]], list[float]]:
+    """Query active Resolve timeline V1 end duration, speech intervals, and cut boundaries."""
+    if not bridge_manager.is_connected():
+        return None, [], []
+    try:
+        snapshot = await bridge_manager.execute_command("get_timeline_snapshot", {}, timeout_sec=10.0)
+    except (BridgeUnavailableError, BridgeExecutionError):
+        return None, [], []
+
+    items = snapshot.get("items") or []
+    max_end = 0.0
+    speech: list[dict[str, float]] = []
+    cuts: list[float] = []
+    for idx, item in enumerate(items):
+        tl_start = float(item.get("tl_start") or 0.0)
+        tl_end = float(item.get("tl_end") or 0.0)
+        if tl_end > max_end:
+            max_end = tl_end
+        if tl_end > tl_start:
+            speech.append({"start_sec": round(tl_start, 3), "end_sec": round(tl_end, 3)})
+        if idx < len(items) - 1 and tl_end > 0.2:
+            cuts.append(round(tl_end, 3))
+    return (round(max_end, 4) if max_end > 0.5 else None), speech, cuts
+
+
+async def _dispatch_bgm_to_resolve(
+    resolve_payload: dict,
+    rendered_bgm_path: str,
+    bin_name: str,
+    timeline_fps: float,
+    track_index: int,
+    timeline_start_frame: int,
+    duration_frames: int,
+    duration_sec: float,
+) -> dict:
+    """Send rendered Track A4 WAV to DaVinci Resolve with automatic apply_sfx fallback."""
+    if not bridge_manager.is_connected():
+        raise HTTPException(
+            status_code=503,
+            detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
+        )
+    try:
+        return await bridge_manager.execute_command("apply_bgm", resolve_payload)
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        if "Unsupported bridge action: apply_bgm" in str(exc):
+            fallback_payload = {
+                "binName": bin_name,
+                "timelineFps": timeline_fps,
+                "clips": [
+                    {
+                        "filePath": rendered_bgm_path,
+                        "trackIndex": track_index,
+                        "recordFrame": timeline_start_frame,
+                        "offsetSec": 0.0,
+                        "durationFrames": duration_frames,
+                        "durationMs": int(round(duration_sec * 1000.0)),
+                        "category": "ambient",
+                        "label": "SilenceCut_BGM_TrackA4",
+                    }
+                ],
+            }
+            try:
+                bridge_result = await bridge_manager.execute_command("apply_sfx", fallback_payload)
+                bridge_result["fallback_used"] = "apply_sfx"
+                return bridge_result
+            except BridgeExecutionError as fallback_exc:
+                raise HTTPException(status_code=502, detail=str(fallback_exc)) from fallback_exc
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.post("/upload", response_model=BgmUploadResponse)
@@ -96,31 +186,6 @@ async def upload_bgm_track(
         sections=analysis.sections,
         peak_ratio=analysis.peak_ratio,
     )
-
-
-async def _resolve_timeline_bounds() -> tuple[float | None, list[dict[str, float]], list[float]]:
-    """Query active Resolve timeline V1 end duration, speech intervals, and cut boundaries."""
-    if not bridge_manager.is_connected():
-        return None, [], []
-    try:
-        snapshot = await bridge_manager.execute_command("get_timeline_snapshot", {}, timeout_sec=10.0)
-    except (BridgeUnavailableError, BridgeExecutionError):
-        return None, [], []
-
-    items = snapshot.get("items") or []
-    max_end = 0.0
-    speech: list[dict[str, float]] = []
-    cuts: list[float] = []
-    for idx, item in enumerate(items):
-        tl_start = float(item.get("tl_start") or 0.0)
-        tl_end = float(item.get("tl_end") or 0.0)
-        if tl_end > max_end:
-            max_end = tl_end
-        if tl_end > tl_start:
-            speech.append({"start_sec": round(tl_start, 3), "end_sec": round(tl_end, 3)})
-        if idx < len(items) - 1 and tl_end > 0.2:
-            cuts.append(round(tl_end, 3))
-    return (round(max_end, 4) if max_end > 0.5 else None), speech, cuts
 
 
 @router.post("/plan", response_model=BgmPlanResponse)
@@ -221,43 +286,17 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
     dispatched = False
     bridge_result = None
     if payload.dispatch_to_resolve:
-        if not bridge_manager.is_connected():
-            raise HTTPException(
-                status_code=503,
-                detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
-            )
-        try:
-            bridge_result = await bridge_manager.execute_command("apply_bgm", resolve_payload)
-            dispatched = True
-        except BridgeUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except BridgeExecutionError as exc:
-            if "Unsupported bridge action: apply_bgm" in str(exc):
-                # Seamless fallback for older running SilenceCut.lua workers before restart
-                fallback_payload = {
-                    "binName": payload.bin_name,
-                    "timelineFps": payload.timeline_fps,
-                    "clips": [
-                        {
-                            "filePath": str(result["rendered_bgm_path"]),
-                            "trackIndex": payload.track_index,
-                            "recordFrame": payload.timeline_start_frame,
-                            "offsetSec": 0.0,
-                            "durationFrames": duration_frames,
-                            "durationMs": int(round(duration_sec * 1000.0)),
-                            "category": "ambient",
-                            "label": "SilenceCut_BGM_TrackA4",
-                        }
-                    ],
-                }
-                try:
-                    bridge_result = await bridge_manager.execute_command("apply_sfx", fallback_payload)
-                    bridge_result["fallback_used"] = "apply_sfx"
-                    dispatched = True
-                except BridgeExecutionError as fallback_exc:
-                    raise HTTPException(status_code=502, detail=str(fallback_exc)) from fallback_exc
-            else:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        bridge_result = await _dispatch_bgm_to_resolve(
+            resolve_payload=resolve_payload,
+            rendered_bgm_path=str(result["rendered_bgm_path"]),
+            bin_name=payload.bin_name,
+            timeline_fps=payload.timeline_fps,
+            track_index=payload.track_index,
+            timeline_start_frame=payload.timeline_start_frame,
+            duration_frames=duration_frames,
+            duration_sec=duration_sec,
+        )
+        dispatched = True
 
     return BgmRenderResponse(
         job_id=payload.job_id,
@@ -267,6 +306,218 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
         rendered_bgm_path=str(result["rendered_bgm_path"]),
         preview_mix_path=result["preview_mix_path"] if isinstance(result["preview_mix_path"], str) else None,
         duration_sec=duration_sec,
+        resolve_payload=resolve_payload,
+        dispatched=dispatched,
+        bridge_result=bridge_result,
+    )
+
+
+@router.get("/engines", response_model=BgmEnginesResponse)
+async def list_bgm_engines() -> BgmEnginesResponse:
+    """Inspect and return availability of all free local BGM generation backends."""
+    raw_engines = get_available_engines()
+    engines = [BgmEngineInfo(**item) for item in raw_engines]
+    recommended = "procedural_bed"
+    for preferred in ("acestep_mlx", "stable_audio_3_small", "stem_library", "procedural_bed"):
+        if any(e.id == preferred and e.available for e in engines):
+            recommended = preferred
+            break
+    return BgmEnginesResponse(engines=engines, recommended_default=recommended)
+
+
+@router.post("/direct", response_model=BgmDirectResponse)
+async def direct_bgm_cues(payload: BgmDirectRequest) -> BgmDirectResponse:
+    """Parse an imported bgm_cue_sheet.json or auto-direct scenes & silence drops from SRT + script."""
+    resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
+    effective_duration = payload.timeline_duration_sec
+
+    if payload.clamp_to_timeline and bridge_manager.is_connected():
+        tl_dur, _, _ = await _resolve_timeline_bounds()
+        if tl_dur is not None:
+            effective_duration = tl_dur
+
+    try:
+        if payload.cue_sheet_json and payload.cue_sheet_json.strip():
+            raw_sheet = parse_and_validate_cue_sheet(
+                payload.cue_sheet_json,
+                timeline_duration_sec=effective_duration,
+            )
+            source = "imported_json"
+        else:
+            if not payload.srt_text.strip() and not payload.script_text.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Provide srt_text, script_text, or cue_sheet_json to direct BGM scenes.",
+                )
+            raw_sheet = generate_cue_sheet_from_srt(
+                srt_text=payload.srt_text,
+                script_text=payload.script_text,
+                timeline_duration_sec=effective_duration,
+                video_title=payload.video_title,
+                preset=payload.preset,
+                use_local_llm=payload.use_local_llm,
+            )
+            source = "local_llm" if payload.use_local_llm else "srt_director"
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cue_sheet = BgmCueSheet(**raw_sheet)
+    return BgmDirectResponse(
+        job_id=resolved_job_id,
+        cue_sheet=cue_sheet,
+        source=source,
+    )
+
+
+@router.post("/generate-scene", response_model=BgmGenerateSceneResponse)
+async def generate_single_bgm_scene(payload: BgmGenerateSceneRequest) -> BgmGenerateSceneResponse:
+    """Generate or re-roll a single scene WAV locally with seed caching."""
+    bgm_dir = get_project_media_dir("bgm", payload.job_id) / "scenes"
+    try:
+        gen = generate_scene_audio(
+            scene=payload.scene.model_dump(),
+            out_dir=bgm_dir,
+            backend=payload.backend,
+            pad_tail_sec=1.5,
+            allow_fallback=payload.allow_fallback,
+        )
+    except (ValueError, RuntimeError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    audio_path = Path(str(gen["audio_path"])).resolve()
+    _SCENE_AUDIO_INDEX[(payload.job_id, payload.scene.id)] = audio_path
+
+    return BgmGenerateSceneResponse(
+        job_id=payload.job_id,
+        scene_id=payload.scene.id,
+        backend_used=str(gen["backend"]),
+        requested_backend=str(gen["requested_backend"]),
+        fallback_used=bool(gen.get("fallback_used", False)),
+        audio_path=str(audio_path),
+        audio_url=f"/api/bgm/scene-audio/{payload.job_id}/{payload.scene.id}",
+        duration_sec=float(gen["duration_sec"]),
+        cached=bool(gen.get("cached", False)),
+    )
+
+
+@router.get("/scene-audio/{job_id}/{scene_id}")
+async def stream_scene_audio(job_id: str, scene_id: str) -> FileResponse:
+    """Stream an individual generated scene WAV for quick auditioning in Tab 4."""
+    cached = _SCENE_AUDIO_INDEX.get((job_id, scene_id))
+    if cached and cached.is_file():
+        return FileResponse(cached, media_type="audio/wav")
+
+    scenes_dir = get_project_media_dir("bgm", job_id) / "scenes"
+    if scenes_dir.is_dir():
+        matches = sorted(scenes_dir.glob(f"{scene_id}_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if matches:
+            return FileResponse(matches[0], media_type="audio/wav")
+    raise HTTPException(status_code=404, detail=f"Scene audio not generated yet: {scene_id}")
+
+
+@router.post("/render-multicue", response_model=BgmMultiCueRenderResponse)
+async def render_multicue_bgm_job(payload: BgmMultiCueRenderRequest) -> BgmMultiCueRenderResponse:
+    """Generate any missing scene cues, stitch with beat crossfades & silence drops, duck, and export to Track A4."""
+    effective_duration = payload.cue_sheet.timeline_duration_sec
+    speech_intervals = list(payload.speech_intervals)
+    sfx_timestamps = list(payload.sfx_timestamps_sec)
+
+    if payload.clamp_to_timeline and bridge_manager.is_connected():
+        tl_dur, tl_speech, tl_cuts = await _resolve_timeline_bounds()
+        if tl_dur is not None:
+            effective_duration = tl_dur
+        if not speech_intervals and tl_speech:
+            from app.core.sfx_schemas import TimeInterval
+
+            speech_intervals = [TimeInterval(**iv) for iv in tl_speech]
+        if not sfx_timestamps and tl_cuts:
+            sfx_timestamps = tl_cuts
+
+    bgm_dir = get_project_media_dir("bgm", payload.job_id)
+    scenes_dir = bgm_dir / "scenes"
+    backend_used = payload.backend
+
+    ready_scenes = []
+    for scene in payload.cue_sheet.scenes:
+        if scene.audio_path and Path(scene.audio_path).is_file():
+            ready_scenes.append(scene)
+            continue
+        try:
+            gen = generate_scene_audio(
+                scene=scene.model_dump(),
+                out_dir=scenes_dir,
+                backend=payload.backend,
+                pad_tail_sec=1.5,
+                allow_fallback=payload.allow_fallback,
+            )
+        except (ValueError, RuntimeError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        backend_used = str(gen["backend"])
+        audio_path = str(Path(str(gen["audio_path"])).resolve())
+        _SCENE_AUDIO_INDEX[(payload.job_id, scene.id)] = Path(audio_path)
+        ready_scenes.append(scene.model_copy(update={"audio_path": audio_path}))
+
+    try:
+        result = render_multicue_bgm(
+            scenes=ready_scenes,
+            silence_drops=payload.cue_sheet.silence_drops,
+            out_dir=bgm_dir,
+            timeline_duration_sec=effective_duration,
+            speech_intervals=speech_intervals,
+            sfx_timestamps_sec=sfx_timestamps,
+            settings=payload.settings,
+            timeline_fps=payload.timeline_fps,
+            dialogue_wav_path=payload.dialogue_wav_path,
+            dialogue_lufs=payload.dialogue_lufs,
+            build_preview_mix=payload.build_preview_mix,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    markers = result["markers"]
+    duration_sec = float(result["duration_sec"])
+    duration_frames = max(1, int(round(duration_sec * payload.timeline_fps)))
+    resolve_payload = {
+        "binName": payload.bin_name,
+        "timelineFps": payload.timeline_fps,
+        "trackIndex": payload.track_index,
+        "replaceExisting": payload.replace_existing,
+        "addMarkers": payload.add_markers,
+        "filePath": str(result["rendered_bgm_path"]),
+        "offsetSec": 0.0,
+        "durationFrames": duration_frames,
+        "durationMs": int(round(duration_sec * 1000.0)),
+        "markers": [m.model_dump() for m in markers] if payload.add_markers else [],
+    }
+
+    dispatched = False
+    bridge_result = None
+    if payload.dispatch_to_resolve:
+        bridge_result = await _dispatch_bgm_to_resolve(
+            resolve_payload=resolve_payload,
+            rendered_bgm_path=str(result["rendered_bgm_path"]),
+            bin_name=payload.bin_name,
+            timeline_fps=payload.timeline_fps,
+            track_index=payload.track_index,
+            timeline_start_frame=payload.timeline_start_frame,
+            duration_frames=duration_frames,
+            duration_sec=duration_sec,
+        )
+        dispatched = True
+
+    return BgmMultiCueRenderResponse(
+        job_id=payload.job_id,
+        backend_used=backend_used,
+        dialogue_lufs=float(result["dialogue_lufs"]),
+        bgm_lufs=float(result["bgm_lufs"]),
+        rendered_bgm_path=str(result["rendered_bgm_path"]),
+        preview_mix_path=result["preview_mix_path"] if isinstance(result["preview_mix_path"], str) else None,
+        duration_sec=duration_sec,
+        scenes_rendered=int(result["scenes_rendered"]),
+        silence_drops_applied=int(result["silence_drops_applied"]),
+        markers=markers,
         resolve_payload=resolve_payload,
         dispatched=dispatched,
         bridge_result=bridge_result,
