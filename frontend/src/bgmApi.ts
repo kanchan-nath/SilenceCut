@@ -1,4 +1,4 @@
-/** Standalone API client & types for Phase 6 (Tab 4) Auto-BGM. */
+/** Standalone API client & types for Phase 6 (Tab 4) Auto-BGM & AI Scene Director. */
 
 export type BgmPreset =
   | "clean_commentary"
@@ -8,6 +8,29 @@ export type BgmPreset =
 
 export type BgmSectionKind = "non_peak" | "build" | "peak" | "outro";
 export type BgmAnchorKind = "hook" | "sfx_hit" | "broll_gap" | "manual_peak";
+
+export type BgmMood =
+  | "hook_tension"
+  | "curious_pluck"
+  | "tech_explain_minimal"
+  | "build_momentum"
+  | "reveal_lift"
+  | "dramatic_pause"
+  | "warm_outro";
+
+export type BgmBackendId =
+  | "procedural_bed"
+  | "stem_library"
+  | "stable_audio_3_small"
+  | "acestep_mlx";
+
+export type BgmTransitionKind =
+  | "fade_in"
+  | "crossfade"
+  | "fade_out"
+  | "hard_cut"
+  | "silence_cut"
+  | "swell";
 
 export interface BgmSection {
   index: number;
@@ -42,6 +65,7 @@ export interface BgmMixSettings {
   duck_attack_ms: number;
   duck_release_ms: number;
   duck_lookahead_ms: number;
+  min_swell_gap_ms?: number;
   chunk_leveling_enabled: boolean;
   chunk_sec: number;
   vocal_pocket_eq: boolean;
@@ -150,6 +174,137 @@ export interface BgmRenderResponse {
   bridge_result?: Record<string, unknown> | null;
 }
 
+export interface BgmSceneCue {
+  id: string;
+  index: number;
+  label: string;
+  mood: BgmMood;
+  start_sec: number;
+  end_sec: number;
+  energy: number;
+  bpm: number;
+  musical_key: string;
+  prompt: string;
+  transition_in: BgmTransitionKind;
+  transition_out: BgmTransitionKind;
+  crossfade_ms: number;
+  seed: number;
+  audio_path?: string | null;
+}
+
+export interface BgmSilenceDrop {
+  start_sec: number;
+  end_sec: number;
+  fade_out_ms: number;
+  fade_in_ms: number;
+  reason: string;
+}
+
+export interface BgmCueSheet {
+  version: string;
+  video_title: string;
+  timeline_duration_sec: number;
+  global_bpm: number;
+  global_key: string;
+  preset: BgmPreset;
+  scenes: BgmSceneCue[];
+  silence_drops: BgmSilenceDrop[];
+}
+
+export interface BgmEngineInfo {
+  id: BgmBackendId;
+  name: string;
+  available: boolean;
+  cost: string;
+  license: string;
+  ram_gb: number;
+  speed_hint: string;
+  setup_hint: string;
+  track_count?: number | null;
+  library_dir?: string | null;
+  server_running?: boolean | null;
+  server_url?: string | null;
+}
+
+export interface BgmEnginesResponse {
+  engines: BgmEngineInfo[];
+  recommended_default: BgmBackendId;
+}
+
+export interface BgmDirectRequest {
+  job_id?: string | null;
+  srt_text?: string;
+  script_text?: string;
+  cue_sheet_json?: string | null;
+  timeline_duration_sec?: number | null;
+  video_title?: string;
+  preset?: BgmPreset;
+  use_local_llm?: boolean;
+  clamp_to_timeline?: boolean;
+}
+
+export interface BgmDirectResponse {
+  job_id: string;
+  cue_sheet: BgmCueSheet;
+  source: "imported_json" | "srt_director" | "local_llm";
+}
+
+export interface BgmGenerateSceneRequest {
+  job_id: string;
+  scene: BgmSceneCue;
+  backend: BgmBackendId;
+  allow_fallback?: boolean;
+}
+
+export interface BgmGenerateSceneResponse {
+  job_id: string;
+  scene_id: string;
+  backend_used: string;
+  requested_backend: string;
+  fallback_used: boolean;
+  audio_path: string;
+  audio_url: string;
+  duration_sec: number;
+  cached: boolean;
+}
+
+export interface BgmMultiCueRenderRequest {
+  job_id: string;
+  cue_sheet: BgmCueSheet;
+  backend: BgmBackendId;
+  allow_fallback?: boolean;
+  speech_intervals: Array<{ start_sec: number; end_sec: number }>;
+  sfx_timestamps_sec: number[];
+  dialogue_wav_path?: string | null;
+  dialogue_lufs?: number | null;
+  settings: BgmMixSettings;
+  timeline_fps: number;
+  timeline_start_frame: number;
+  track_index: number;
+  bin_name?: string;
+  replace_existing: boolean;
+  add_markers: boolean;
+  clamp_to_timeline?: boolean;
+  build_preview_mix: boolean;
+  dispatch_to_resolve: boolean;
+}
+
+export interface BgmMultiCueRenderResponse {
+  job_id: string;
+  backend_used: string;
+  dialogue_lufs: number;
+  bgm_lufs: number;
+  rendered_bgm_path: string;
+  preview_mix_path?: string | null;
+  duration_sec: number;
+  scenes_rendered: number;
+  silence_drops_applied: number;
+  markers: BgmTimelineMarker[];
+  resolve_payload: Record<string, unknown>;
+  dispatched: boolean;
+  bridge_result?: Record<string, unknown> | null;
+}
+
 async function parseResponse<T>(res: Response): Promise<T> {
   const text = await res.text();
   let data: unknown = {};
@@ -195,6 +350,42 @@ export async function renderAndApplyBgm(body: BgmRenderRequest): Promise<BgmRend
     body: JSON.stringify(body),
   });
   return parseResponse<BgmRenderResponse>(res);
+}
+
+export async function fetchBgmEngines(): Promise<BgmEnginesResponse> {
+  const res = await fetch("/api/bgm/engines");
+  return parseResponse<BgmEnginesResponse>(res);
+}
+
+export async function directBgmCueSheet(body: BgmDirectRequest): Promise<BgmDirectResponse> {
+  const res = await fetch("/api/bgm/direct", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<BgmDirectResponse>(res);
+}
+
+export async function generateBgmSceneAudio(
+  body: BgmGenerateSceneRequest
+): Promise<BgmGenerateSceneResponse> {
+  const res = await fetch("/api/bgm/generate-scene", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<BgmGenerateSceneResponse>(res);
+}
+
+export async function renderMulticueBgm(
+  body: BgmMultiCueRenderRequest
+): Promise<BgmMultiCueRenderResponse> {
+  const res = await fetch("/api/bgm/render-multicue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return parseResponse<BgmMultiCueRenderResponse>(res);
 }
 
 export function getBgmAudioUrl(
