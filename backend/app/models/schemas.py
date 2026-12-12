@@ -61,11 +61,51 @@ class TimelineClipItem(BaseModel):
     clip_fps: float = Field(gt=0.0)
 
 
+class TimelineAudioClipItem(BaseModel):
+    track_index: int = Field(default=1, ge=1)
+    clip_index: int = 0
+    media_pool_item_id: str = ""
+    name: str
+    file_path: str
+    tl_start: float
+    tl_end: float
+    src_start_frame: int = 0
+    src_end_frame: int = 0
+    clip_fps: float = Field(default=24.0, gt=0.0)
+
+
 class TimelineSnapshot(BaseModel):
     project_name: str
     timeline_name: str
     timeline_fps: float = Field(gt=0.0)
+    audio_track_count: int = 0
     items: list[TimelineClipItem] = Field(default_factory=list)
+    audio_items: list[TimelineAudioClipItem] = Field(default_factory=list)
+
+
+class TimelineTranscribeRequest(BaseModel):
+    audio_track_index: int = Field(default=1, ge=1, le=16)
+    model_key: WhisperModelKey = "small"
+    language: str | None = None
+    low_power_mode: bool = False
+
+
+class TimelineTranscribeWord(BaseModel):
+    word: str
+    start: float = Field(ge=0.0)
+    end: float = Field(ge=0.0)
+
+
+class TimelineTranscribeResponse(BaseModel):
+    text: str
+    words: list[TimelineTranscribeWord] = Field(default_factory=list)
+    duration_sec: float = Field(ge=0.0)
+    language: str = "en"
+    audio_track_index: int = 1
+    timeline_name: str = ""
+    clips_transcribed: int = 0
+    model_key: str = "small"
+    warnings: list[str] = Field(default_factory=list)
 
 
 class KeptSegment(BaseModel):
