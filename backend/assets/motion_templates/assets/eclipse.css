@@ -1,0 +1,29 @@
+@font-face { font-family: 'IT'; src: url('fonts/InterTight.woff2') format('woff2'); font-weight: 100 900; }
+:root { --red: #d30d0f; --ink: #0a0909; }
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { overflow: hidden; background: #000; }
+#root { position: relative; width: 1080px; height: 1920px; overflow: hidden; background: #000; font-family: 'IT', Arial, sans-serif; }
+#stage, #back, .scene { position: absolute; inset: 0; overflow: hidden; }
+#faceBase, #faceCut { position: absolute; left: -210px; top: 0; width: 1500px; height: 1920px; transform-origin: 750px 960px; visibility: hidden; }
+#faceBase video, #faceCut video { position: absolute; left: 0; top: 0; width: 1500px; height: 1920px; }
+.scene { display: none; }
+.ground { position: absolute; inset: 0; }
+.light .ground { background: radial-gradient(ellipse 78% 56% at 50% 46%, #ffffff 0%, #f6f4f5 22%, #dcd8d9 46%, #b3adad 70%, #8a8383 90%, #766d6d 100%); }
+.dark .ground { background: #000; }
+.lamp { position: absolute; inset: 0; pointer-events: none; }
+.l { position: absolute; left: 0; top: 0; will-change: transform; transform-origin: 0 0; }
+.c { position: absolute; transform: translate(-50%, -50%); }
+.c img { display: block; }
+.disc { border-radius: 50%; background: var(--red); }
+.micro { white-space: pre; color: inherit; font-weight: 500; font-size: 18px; line-height: 1.25; letter-spacing: 0.01em; }
+.micro.caps { font-weight: 700; letter-spacing: 0.14em; font-size: 14px; text-transform: uppercase; }
+.micro.head { font-weight: 800; font-size: 42px; line-height: 1.28; letter-spacing: -0.01em; }
+.pill { border: 1.6px solid currentColor; border-radius: 99px; padding: 8px 24px; font-size: 14px; font-weight: 700; letter-spacing: 0.1em; white-space: nowrap; text-transform: uppercase; }
+.light { color: var(--ink); }
+.dark { color: #f2f2f2; }
+.blk { position: absolute; left: 0; top: 0; white-space: nowrap; transform-origin: 0 0; }
+.ln { position: absolute; white-space: nowrap; line-height: 1; letter-spacing: -0.062em; }
+.w { display: inline-block; white-space: pre; will-change: transform, opacity; }
+.sh .w { text-shadow: 0 3px 10px rgba(0,0,0,0.38), 0 0 34px rgba(0,0,0,0.22); }
+.big { position: absolute; white-space: nowrap; line-height: 1; font-weight: 800; letter-spacing: -0.055em; }
+#faceBase { z-index: 0; } #back { z-index: 1; isolation: isolate; } #faceCut { z-index: 2; } #stage { z-index: 3; isolation: isolate; }
