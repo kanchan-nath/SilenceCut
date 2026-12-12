@@ -644,3 +644,74 @@ def test_fastapi_audio_master_presets_render_and_duplicated_apply(tmp_path: Path
     assert captured["payload"]["outputMode"] == "in_place_duplicated_timeline"
     assert len(captured["payload"]["clips"]) == 1
     assert captured["payload"]["clips"][0]["trackIndex"] == 2
+
+
+def test_bgm_stays_audible_under_vo_and_vocal_pocket_carves_speech_band(tmp_path: Path) -> None:
+    """Default preset keeps BGM clearly audible (~-18 dB) under VO and carves 1.8 kHz speech frequencies."""
+    sr = MASTER_SAMPLE_RATE
+    vo_wav = _make_sine_wav(tmp_path / "vo_steady.wav", 2.0, -14.0, freq_hz=320.0)
+    bgm_bass = _make_sine_wav(tmp_path / "bgm_bass.wav", 2.0, -12.0, freq_hz=180.0)
+    bgm_mid = _make_sine_wav(tmp_path / "bgm_mid.wav", 2.0, -12.0, freq_hz=1800.0)
+
+    def _run_for_bgm(bgm_path: Path, pocket_db: float) -> float:
+        snapshot = {
+            "timeline_fps": 24.0,
+            "tracks": [
+                {
+                    "track_index": 1,
+                    "track_name": "Voice",
+                    "enabled": True,
+                    "items": [
+                        {
+                            "clip_index": 0,
+                            "name": "VO",
+                            "file_path": str(vo_wav),
+                            "tl_start": 0.0,
+                            "tl_end": 2.0,
+                            "src_start_frame": 0,
+                            "src_end_frame": 48,
+                            "clip_fps": 24.0,
+                            "enabled": True,
+                        }
+                    ],
+                },
+                {
+                    "track_index": 2,
+                    "track_name": "BGM",
+                    "enabled": True,
+                    "items": [
+                        {
+                            "clip_index": 0,
+                            "name": "BGM_Track",
+                            "file_path": str(bgm_path),
+                            "tl_start": 0.0,
+                            "tl_end": 2.0,
+                            "src_start_frame": 0,
+                            "src_end_frame": 48,
+                            "clip_fps": 24.0,
+                            "enabled": True,
+                        }
+                    ],
+                },
+            ],
+        }
+        settings = AudioMasterMixSettings(bgm_vocal_pocket_db=pocket_db)
+        tracks, total_dur, _, _, vo_anchor = analyze_tracks_from_snapshot(snapshot, settings)
+        res = render_audio_master(
+            tracks,
+            settings,
+            timeline_duration_sec=total_dur,
+            vo_anchor_lufs=vo_anchor,
+            media_root=tmp_path / f"media_{bgm_path.stem}_{pocket_db}",
+        )
+        bgm_art = next(c for c in res.rendered_clips if c.role == "bgm")
+        bgm_stereo, _ = read_stereo_wav_float32(bgm_art.file_path)
+        mid_lufs, _, _ = measure_stereo_loudness(bgm_stereo[int(0.4 * sr) : int(1.6 * sr)], sr)
+        return mid_lufs
+
+    # Default YouTube Punchy keeps BGM under VO around -18 dB relative to VO (not buried at -28 dB)
+    bass_with_pocket = _run_for_bgm(bgm_bass, pocket_db=3.5)
+    mid_with_pocket = _run_for_bgm(bgm_mid, pocket_db=3.5)
+    assert -34.0 <= bass_with_pocket <= -28.0
+    # 1.8 kHz speech band in BGM is carved ~3.5 dB deeper than 180 Hz bass groove
+    assert bass_with_pocket - mid_with_pocket >= 2.0
