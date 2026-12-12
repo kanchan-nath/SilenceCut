@@ -1,7 +1,8 @@
-"""FastAPI routes for Tab 10: Facecam Pro Enhancer (Hybrid Color Page + Low-Light Polish)."""
+"""FastAPI routes for Tab 10: Facecam Pro Enhancer (3D LUT Color Suite + Low-Light Polish)."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 
@@ -26,6 +27,10 @@ from app.core.facecam_engine import (
     render_before_after_preview,
     render_mode_b_videotoolbox_clip,
     resolve_drx_path,
+)
+from app.core.facecam_lut import (
+    compute_adaptive_color_grade,
+    write_cube_lut,
 )
 from app.core.facecam_schemas import (
     FacecamAnalyzeRequest,
@@ -58,6 +63,7 @@ def _probe_video_duration(video_path: Path) -> float:
             "default=noprint_wrappers=1:nokey=1",
             str(video_path),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=10,
@@ -214,9 +220,72 @@ async def _resolve_source_and_range(
     )
 
 
+def _build_per_clip_lut_map(
+    clips: list[FacecamClipInfo],
+    target_indices: list[int],
+    timeline_fps: float,
+    payload: FacecamApplyRequest,
+    work_dir: Path,
+    default_lut_path: Path,
+) -> dict[str, str]:
+    """Sample 3 lightweight keyframes per clip (capped for M2 speed) and compile per-clip .cube LUTs."""
+    selected = (
+        [c for c in clips if c.clip_index in set(target_indices)]
+        if target_indices
+        else list(clips)
+    )
+    decodable = [c for c in selected if c.file_path and Path(c.file_path).is_file() and c.duration_sec > 0.1]
+    if not decodable:
+        return {}
+
+    # Cap direct per-clip sampling to 12 clips so long timelines stay fast & cool on M2
+    max_sampled = 12
+    if len(decodable) <= max_sampled:
+        sampled_clips = decodable
+    else:
+        step = (len(decodable) - 1) / float(max_sampled - 1)
+        sampled_clips = [decodable[int(round(i * step))] for i in range(max_sampled)]
+
+    sampled_luts: list[tuple[float, str]] = []
+    lut_map: dict[str, str] = {}
+    tag = uuid.uuid4().hex[:5]
+
+    for clip in sampled_clips:
+        c_fps = clip.clip_fps if clip.clip_fps > 0 else timeline_fps
+        c_src_in = max(0.0, clip.src_start_frame / c_fps)
+        c_src_out = c_src_in + max(0.2, clip.duration_sec)
+        try:
+            c_frames = sample_video_frames_rgb(
+                Path(clip.file_path), c_src_in, c_src_out, num_samples=3, target_width=240
+            )
+            c_tel = analyze_rgb_frames(c_frames)
+            c_grade = compute_adaptive_color_grade(c_tel, payload.overrides)
+            c_lut_path = work_dir / f"SilenceCut_Facecam_c{clip.clip_index}_{tag}.cube"
+            write_cube_lut(
+                c_grade,
+                c_lut_path,
+                lut_size=payload.overrides.lut_size,
+                title=f"SilenceCut Facecam Clip {clip.clip_index}",
+            )
+            lut_map[str(clip.clip_index)] = str(c_lut_path)
+            sampled_luts.append((clip.tl_start, str(c_lut_path)))
+        except Exception:
+            lut_map[str(clip.clip_index)] = str(default_lut_path)
+
+    # For any remaining clips on very long timelines, assign nearest sampled checkpoint LUT
+    if sampled_luts and len(decodable) > max_sampled:
+        for clip in decodable:
+            key = str(clip.clip_index)
+            if key not in lut_map:
+                nearest = min(sampled_luts, key=lambda pair: abs(pair[0] - clip.tl_start))
+                lut_map[key] = nearest[1]
+
+    return lut_map
+
+
 @router.post("/analyze", response_model=FacecamAnalyzeResponse)
 async def analyze_facecam(payload: FacecamAnalyzeRequest) -> FacecamAnalyzeResponse:
-    """Sample 5 frames across 1 representative In/Out facecam clip, compute adaptive CDL & preview."""
+    """Sample 5 frames across facecam range, compute adaptive Pro 3D LUT & pixel-accurate preview."""
     src_path, src_in, src_out, tl_in, tl_out, clip_indices, ctx = await _resolve_source_and_range(
         source_mode=payload.source_mode,
         file_path=payload.file_path,
@@ -229,27 +298,52 @@ async def analyze_facecam(payload: FacecamAnalyzeRequest) -> FacecamAnalyzeRespo
     resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
     work_dir = get_project_media_dir("facecam", resolved_job_id)
 
-    try:
+    def _run_analyze() -> tuple:
         frames = sample_video_frames_rgb(src_path, src_in, src_out, num_samples=5, target_width=320)
-        telemetry = analyze_rgb_frames(frames)
-        cdl = compute_adaptive_cdl(telemetry, payload.overrides)
-        eff_mode = resolve_effective_mode(payload.overrides.mode, telemetry)
-        include_denoise = eff_mode == "ffmpeg_lowlight"
-        filter_chain = build_ffmpeg_facecam_filter_chain(
-            telemetry, cdl, payload.overrides, include_denoise=include_denoise
+        telemetry_ = analyze_rgb_frames(frames)
+        cdl_ = compute_adaptive_cdl(telemetry_, payload.overrides)
+        pro_grade_ = compute_adaptive_color_grade(telemetry_, payload.overrides)
+        eff_mode_ = resolve_effective_mode(payload.overrides.mode, telemetry_)
+        include_denoise_ = eff_mode_ == "ffmpeg_lowlight"
+
+        tag_ = uuid.uuid4().hex[:6]
+        lut_path_: Path | None = None
+        if payload.overrides.use_3d_lut:
+            lut_path_ = work_dir / f"SilenceCut_Facecam_preview_{tag_}.cube"
+            write_cube_lut(
+                pro_grade_,
+                lut_path_,
+                lut_size=payload.overrides.lut_size,
+                title=f"SilenceCut Facecam {payload.overrides.preset_id}",
+            )
+
+        filter_chain_ = build_ffmpeg_facecam_filter_chain(
+            telemetry_, cdl_, payload.overrides, include_denoise=include_denoise_, lut_path=lut_path_
         )
 
-        tag = uuid.uuid4().hex[:6]
-        raw_name = f"raw_{tag}.jpg"
-        enh_name = f"enh_{tag}.jpg"
-        mid_sec = src_in + max(0.0, (src_out - src_in) * 0.5)
+        raw_name_ = f"raw_{tag_}.jpg"
+        enh_name_ = f"enh_{tag_}.jpg"
+        mid_sec_ = src_in + max(0.0, (src_out - src_in) * 0.5)
         render_before_after_preview(
             src_path,
-            sample_sec=mid_sec,
-            raw_out=work_dir / raw_name,
-            enhanced_out=work_dir / enh_name,
-            filter_chain=filter_chain,
+            sample_sec=mid_sec_,
+            raw_out=work_dir / raw_name_,
+            enhanced_out=work_dir / enh_name_,
+            filter_chain=filter_chain_,
         )
+        return telemetry_, cdl_, pro_grade_, eff_mode_, lut_path_, filter_chain_, raw_name_, enh_name_
+
+    try:
+        (
+            telemetry,
+            cdl,
+            pro_grade,
+            eff_mode,
+            lut_path,
+            filter_chain,
+            raw_name,
+            enh_name,
+        ) = await asyncio.to_thread(_run_analyze)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -264,6 +358,8 @@ async def analyze_facecam(payload: FacecamAnalyzeRequest) -> FacecamAnalyzeRespo
         telemetry=telemetry,
         effective_mode=eff_mode,
         cdl=cdl,
+        pro_grade=pro_grade,
+        lut_path=str(lut_path) if lut_path else None,
         raw_preview_url=f"/api/facecam/preview/{resolved_job_id}/{raw_name}",
         enhanced_preview_url=f"/api/facecam/preview/{resolved_job_id}/{enh_name}",
         filter_chain_summary=filter_chain,
@@ -272,7 +368,7 @@ async def analyze_facecam(payload: FacecamAnalyzeRequest) -> FacecamAnalyzeRespo
 
 @router.post("/apply", response_model=FacecamApplyResponse)
 async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamApplyResponse:
-    """Analyze 1 representative clip (In/Out or track) and apply to entire facecam track or marked range."""
+    """Compile 33x33x33 .cube 3D LUT(s) and apply to DaVinci Resolve Color Page or Mode B VideoToolbox."""
     src_path, src_in, src_out, tl_in, tl_out, auto_clip_indices, ctx = await _resolve_source_and_range(
         source_mode=payload.source_mode,
         file_path=payload.file_path,
@@ -285,19 +381,44 @@ async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamAppl
     resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
     work_dir = get_project_media_dir("facecam", resolved_job_id)
 
-    try:
-        frames = sample_video_frames_rgb(src_path, src_in, src_out, num_samples=5, target_width=320)
-        telemetry = analyze_rgb_frames(frames)
-        cdl = compute_adaptive_cdl(telemetry, payload.overrides)
-        eff_mode = resolve_effective_mode(payload.overrides.mode, telemetry)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
     # Empty clipIndices list = ALL clips on the facecam track in SilenceCut.lua
     if payload.apply_scope == "entire_track":
         target_clips: list[int] = []
     else:
         target_clips = payload.target_clip_indices or auto_clip_indices
+
+    def _prepare_grade_and_luts() -> tuple:
+        frames_ = sample_video_frames_rgb(src_path, src_in, src_out, num_samples=5, target_width=320)
+        telemetry_ = analyze_rgb_frames(frames_)
+        cdl_ = compute_adaptive_cdl(telemetry_, payload.overrides)
+        pro_grade_ = compute_adaptive_color_grade(telemetry_, payload.overrides)
+        eff_mode_ = resolve_effective_mode(payload.overrides.mode, telemetry_)
+
+        lut_path_: Path | None = None
+        clip_lut_map_: dict[str, str] = {}
+        if payload.overrides.use_3d_lut:
+            lut_path_ = work_dir / f"SilenceCut_Facecam_{payload.overrides.preset_id}_{uuid.uuid4().hex[:6]}.cube"
+            write_cube_lut(
+                pro_grade_,
+                lut_path_,
+                lut_size=payload.overrides.lut_size,
+                title=f"SilenceCut Facecam {payload.overrides.preset_id}",
+            )
+            if payload.overrides.per_clip_auto and ctx and len(ctx.clips) > 1:
+                clip_lut_map_ = _build_per_clip_lut_map(
+                    clips=ctx.clips,
+                    target_indices=target_clips,
+                    timeline_fps=ctx.timeline_fps or payload.timeline_fps,
+                    payload=payload,
+                    work_dir=work_dir,
+                    default_lut_path=lut_path_,
+                )
+        return telemetry_, cdl_, pro_grade_, eff_mode_, lut_path_, clip_lut_map_
+
+    try:
+        telemetry, cdl, pro_grade, eff_mode, lut_path, clip_lut_map = await asyncio.to_thread(_prepare_grade_and_luts)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     if eff_mode == "resolve_color_page":
         if not bridge_manager.is_connected():
@@ -311,6 +432,9 @@ async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamAppl
             "clipIndices": target_clips,
             "useMarkInOut": payload.apply_scope == "marked_range",
             "drxPath": str(drx_path) if drx_path else "",
+            "lutPath": str(lut_path) if lut_path else "",
+            "clipLutMap": clip_lut_map,
+            "lutNodeIndex": 1,
             "cdl": cdl.to_resolve_dict(),
             "backupVersionName": payload.backup_version_name,
             "gradeVersionName": payload.grade_version_name,
@@ -323,30 +447,35 @@ async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamAppl
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         applied = int(bridge_res.get("applied_clips") or 0)
+        lut_applied = int(bridge_res.get("lut_applied") or 0)
         scope_label = (
             f"entire Track V{payload.source_track_index}"
             if payload.apply_scope == "entire_track"
             else f"marked range on V{payload.source_track_index}"
+        )
+        engine_label = (
+            f"33x33x33 3D LUT ({len(clip_lut_map)} per-clip LUTs)"
+            if clip_lut_map
+            else ("33x33x33 3D LUT" if lut_applied > 0 else "ASC-CDL fallback")
         )
         return FacecamApplyResponse(
             job_id=resolved_job_id,
             effective_mode=eff_mode,
             telemetry=telemetry,
             cdl=cdl,
+            pro_grade=pro_grade,
+            lut_path=str(lut_path) if lut_path else None,
+            lut_applied_clips=lut_applied,
             applied_clips=applied,
             drx_path_used=str(drx_path) if drx_path else None,
             bridge_result=bridge_res,
             message=(
-                f"Mode A (Color Page): Graded {applied} clip(s) across {scope_label} "
-                f"using your analyzed lighting profile (0 MB disk, version '{payload.grade_version_name}')."
+                f"Mode A (Color Page {engine_label}): Graded {applied} clip(s) across {scope_label} "
+                f"natively on Metal GPU (version '{payload.grade_version_name}')."
             ),
         )
 
-    # Mode B: Hardware VideoToolbox FFmpeg Polish (hqdn3d + adaptive color + CAS + vignette)
-    filter_chain = build_ffmpeg_facecam_filter_chain(
-        telemetry, cdl, payload.overrides, include_denoise=True
-    )
-
+    # Mode B: Hardware VideoToolbox FFmpeg Polish (hqdn3d + 3D LUT + CAS + vignette)
     overlay_clips: list[dict] = []
     last_out_mov: Path | None = None
     total_rendered_sec = 0.0
@@ -360,15 +489,20 @@ async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamAppl
                 continue
             c_fps = clip.clip_fps if clip.clip_fps > 0 else ctx.timeline_fps
             c_src_start = max(0.0, clip.src_start_frame / c_fps)
+            c_lut = Path(clip_lut_map[str(clip.clip_index)]) if str(clip.clip_index) in clip_lut_map else lut_path
+            c_chain = build_ffmpeg_facecam_filter_chain(
+                telemetry, cdl, payload.overrides, include_denoise=True, lut_path=c_lut
+            )
             out_name = f"SilenceCut_Facecam_c{clip.clip_index}_{payload.overrides.preset_id}_{uuid.uuid4().hex[:5]}.mov"
             out_mov = work_dir / out_name
             try:
-                render_mode_b_videotoolbox_clip(
+                await asyncio.to_thread(
+                    render_mode_b_videotoolbox_clip,
                     video_path=Path(clip.file_path),
                     start_sec=c_src_start,
                     duration_sec=c_dur,
                     output_path=out_mov,
-                    filter_chain=filter_chain,
+                    filter_chain=c_chain,
                 )
             except (FileNotFoundError, ValueError, RuntimeError) as exc:
                 raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -382,11 +516,15 @@ async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamAppl
                 }
             )
     else:
+        filter_chain = build_ffmpeg_facecam_filter_chain(
+            telemetry, cdl, payload.overrides, include_denoise=True, lut_path=lut_path
+        )
         out_name = f"SilenceCut_Facecam_{payload.overrides.preset_id}_{uuid.uuid4().hex[:6]}.mov"
         out_mov = work_dir / out_name
         dur = max(0.1, src_out - src_in)
         try:
-            render_mode_b_videotoolbox_clip(
+            await asyncio.to_thread(
+                render_mode_b_videotoolbox_clip,
                 video_path=src_path,
                 start_sec=src_in,
                 duration_sec=dur,
@@ -436,12 +574,15 @@ async def apply_facecam_enhancement(payload: FacecamApplyRequest) -> FacecamAppl
         effective_mode=eff_mode,
         telemetry=telemetry,
         cdl=cdl,
+        pro_grade=pro_grade,
+        lut_path=str(lut_path) if lut_path else None,
+        lut_applied_clips=len(overlay_clips) if lut_path else 0,
         applied_clips=applied,
         output_video_path=str(last_out_mov) if last_out_mov else None,
         bridge_result=bridge_res,
         message=(
-            f"Mode B (VideoToolbox Polish): Rendered {len(overlay_clips)} clip(s) ({total_rendered_sec:.1f}s total) "
-            f"and placed on Track V{payload.target_video_track}."
+            f"Mode B (VideoToolbox 3D LUT + Denoise + CAS): Rendered {len(overlay_clips)} clip(s) "
+            f"({total_rendered_sec:.1f}s total) and placed on Track V{payload.target_video_track}."
         ),
     )
 
