@@ -32,6 +32,7 @@ def extract_audio_16k_mono(
     out_wav_path: str | Path,
     start_sec: float | None = None,
     duration_sec: float | None = None,
+    timeout_sec: float | None = None,
 ) -> Path:
     """Decode only audio as 16 kHz mono 16-bit PCM WAV into /tmp with zero video decode."""
     src = Path(file_path)
@@ -61,7 +62,25 @@ def extract_audio_16k_mono(
         ]
     )
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    effective_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else max(120.0, float(duration_sec or 0.0) * 0.5 + 90.0)
+    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ffmpeg audio extraction timed out after {effective_timeout:.0f}s for {src.name}"
+        ) from exc
+
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed ({proc.returncode}): {proc.stderr.strip()}")
     return out_path
@@ -71,6 +90,7 @@ def apply_asr_speech_clarity_filter(
     raw_wav_path: str | Path,
     out_wav_path: str | Path,
     filter_chain: str = ASR_SPEECH_CLARITY_FILTER,
+    timeout_sec: float = 180.0,
 ) -> tuple[Path, bool]:
     """Stage 1 ASR-only speech clarity pre-filter (85 Hz HPF + afftdn + dynaudnorm + 3 kHz boost).
 
@@ -109,10 +129,122 @@ def apply_asr_speech_clarity_filter(
         "wav",
         str(out_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        return src, False
     if proc.returncode != 0 or not out_path.is_file():
         return src, False
     return out_path, True
+
+
+ASR_NORMALIZE_FILTER = "highpass=f=80,dynaudnorm=f=150:g=15:p=0.92"
+
+
+def prepare_asr_audio_16k_mono(
+    src_wav_path: str | Path,
+    out_wav_path: str | Path,
+    normalize: bool = True,
+    timeout_sec: float = 180.0,
+) -> tuple[Path, bool]:
+    """Convert any WAV (e.g. Resolve 48 kHz export) to 16 kHz mono 16-bit PCM WAV.
+
+    When normalize=True, applies a lightweight 1-pass highpass + dynamic normalizer
+    so quiet or unclear voices are leveled and boosted before Silero VAD & Whisper.
+    Falls back cleanly to plain 16 kHz mono resample if the filter fails.
+    """
+    src = Path(src_wav_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Audio WAV not found: {src}")
+
+    out_path = Path(out_wav_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = resolve_ffmpeg_bin()
+
+    if normalize:
+        cmd_norm = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vn",
+            "-af",
+            ASR_NORMALIZE_FILTER,
+            "-ac",
+            "1",
+            "-ar",
+            str(SAMPLE_RATE_HZ),
+            "-sample_fmt",
+            "s16",
+            "-f",
+            "wav",
+            str(out_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd_norm,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_sec,
+            )
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 44:
+                return out_path, True
+        except subprocess.TimeoutExpired:
+            pass
+
+    extract_audio_16k_mono(src, out_path, timeout_sec=timeout_sec)
+    return out_path, False
+
+
+def check_audio_has_signal(
+    samples: np.ndarray,
+    sample_rate: int = SAMPLE_RATE_HZ,
+    min_peak: float = 1e-4,
+    min_window_rms_db: float = -68.0,
+) -> tuple[bool, float, float]:
+    """Detect digital silence / muted audio tracks before running Whisper.
+
+    Evaluates peak amplitude and the loudest 1-second RMS window so a 60-min video
+    with sparse speech still passes, while a muted/all-zero WAV fails fast instead
+    of causing Whisper to hallucinate 'Thank you.' every 30 seconds.
+
+    Returns:
+        (has_signal, peak_abs, max_window_rms_db)
+    """
+    if samples.size == 0:
+        return False, 0.0, -120.0
+
+    peak_abs = float(np.max(np.abs(samples)))
+    if peak_abs < min_peak:
+        return False, peak_abs, -120.0
+
+    win = max(1, int(sample_rate))
+    n_full = samples.size // win
+    if n_full >= 1:
+        framed = samples[: n_full * win].reshape(n_full, win)
+        win_rms = np.sqrt(np.mean(framed * framed, axis=1) + 1e-18)
+        max_rms = float(np.max(win_rms))
+        rem = samples[n_full * win :]
+        if rem.size > 0:
+            rem_rms = float(np.sqrt(np.mean(rem * rem) + 1e-18))
+            max_rms = max(max_rms, rem_rms)
+    else:
+        max_rms = float(np.sqrt(np.mean(samples * samples) + 1e-18))
+
+    max_win_rms_db = round(20.0 * math.log10(max_rms + 1e-9), 2)
+    return (max_win_rms_db >= min_window_rms_db), peak_abs, max_win_rms_db
 
 
 def read_wav_float32(wav_path: str | Path) -> tuple[np.ndarray, int]:
@@ -169,11 +301,22 @@ def assemble_timeline_asr_wav(
     for clip in clips:
         if not getattr(clip, "file_path", None):
             continue
-        clip_fps = clip.clip_fps if clip.clip_fps > 0 else (timeline_fps or 24.0)
-        used_frames = max(0, int(clip.src_end_frame) - int(clip.src_start_frame))
-        if used_frames <= 0:
+        clip_fps = float(getattr(clip, "clip_fps", 0.0) or 0.0)
+        if clip_fps <= 0.0:
+            clip_fps = timeline_fps or 24.0
+        src_start_frame = int(getattr(clip, "src_start_frame", 0) or 0)
+        src_end_frame = int(getattr(clip, "src_end_frame", 0) or 0)
+        used_frames = max(0, src_end_frame - src_start_frame)
+        tl_start = max(0.0, float(getattr(clip, "tl_start", 0.0) or 0.0))
+        tl_end = float(getattr(clip, "tl_end", tl_start) or tl_start)
+        tl_span_sec = max(0.0, tl_end - tl_start)
+        if used_frames > 0:
+            clip_duration_sec = used_frames / clip_fps
+        elif tl_span_sec > 0.0:
+            clip_duration_sec = tl_span_sec
+        else:
             continue
-        valid_clips.append((clip, clip_fps, used_frames))
+        valid_clips.append((clip, clip_fps, src_start_frame, clip_duration_sec))
 
     if not valid_clips:
         empty = np.zeros(0, dtype=np.float32)
@@ -181,18 +324,27 @@ def assemble_timeline_asr_wav(
         return out, empty, SAMPLE_RATE_HZ, 0.0, 0
 
     valid_clips.sort(key=lambda item: float(item[0].tl_start))
-    total_duration_sec = max(float(c.tl_end) for c, _, _ in valid_clips)
+    total_duration_sec = max(
+        max(float(c.tl_end) for c, _, _, _ in valid_clips),
+        max(float(c.tl_start) + dur for c, _, _, dur in valid_clips),
+    )
     total_samples = max(1, int(round(total_duration_sec * SAMPLE_RATE_HZ)))
     stitched = np.zeros(total_samples, dtype=np.float32)
     job_path = Path(job_dir)
+    stitched_count = 0
 
-    for clip, clip_fps, used_frames in valid_clips:
-        src_start_sec = max(0.0, float(clip.src_start_frame) / clip_fps)
-        clip_duration_sec = used_frames / clip_fps
-        clip_wav = job_path / f"asr_clip_{clip.clip_index}.wav"
+    for idx, (clip, clip_fps, src_start_frame, clip_duration_sec) in enumerate(valid_clips):
+        src_start_sec = max(0.0, float(src_start_frame) / clip_fps)
+        clip_idx = getattr(clip, "clip_index", idx)
+        clip_wav = job_path / f"asr_clip_{clip_idx}_{idx}.wav"
         try:
             extract_fn(clip.file_path, clip_wav, src_start_sec, clip_duration_sec)
             clip_samples, _ = read_fn(clip_wav)
+        except RuntimeError:
+            # Skip clips without a decodable audio stream (e.g., silent video clips) if others succeed
+            if len(valid_clips) > 1:
+                continue
+            raise
         finally:
             clip_wav.unlink(missing_ok=True)
 
@@ -207,9 +359,10 @@ def assemble_timeline_asr_wav(
             stitched = np.pad(stitched, (0, end_idx - stitched.size))
             total_duration_sec = max(total_duration_sec, end_idx / float(SAMPLE_RATE_HZ))
         stitched[start_idx:end_idx] = seg
+        stitched_count += 1
 
     out = write_wav_16k_mono(out_wav_path, stitched, SAMPLE_RATE_HZ)
-    return out, stitched, SAMPLE_RATE_HZ, round(total_duration_sec, 4), len(valid_clips)
+    return out, stitched, SAMPLE_RATE_HZ, round(total_duration_sec, 4), stitched_count
 
 
 def compute_waveform_peaks(samples: np.ndarray, num_bins: int = 400) -> list[float]:
