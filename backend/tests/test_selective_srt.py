@@ -191,3 +191,22 @@ def test_api_apply_captions_on_v7_with_pop_sfx(monkeypatch: pytest.MonkeyPatch, 
     assert sfx_clip["trackIndex"] == 4
     assert abs(sfx_clip["offsetSec"] - 8.2) < 1e-6
     assert Path(sfx_clip["filePath"]).exists()
+
+
+def test_word_pop_alignment_has_no_vertical_shift() -> None:
+    """Regression guard: individual words must stay locked on one horizontal baseline."""
+    repo_root = Path(__file__).resolve().parents[2]
+    ograf_js = (repo_root / "resolve" / "ograf" / "SilenceCutPopUp" / "SilenceCutPopUp.js").read_text(
+        encoding="utf-8"
+    )
+    preview_tsx = (repo_root / "frontend" / "src" / "components" / "CaptionPreview.tsx").read_text(
+        encoding="utf-8"
+    )
+
+    assert "transform-origin: 50% 82%" in ograf_js
+    assert 'transformOrigin: "50% 82%"' in preview_tsx
+    # Per-word transforms must never apply translateY vertical shifts
+    assert "el.style.transform = `translateY(" not in ograf_js
+    assert 'el.style.transform = "translateY(' not in ograf_js
+    assert "transform: `translateY(${liftY" not in preview_tsx
+
