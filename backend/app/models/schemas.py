@@ -168,8 +168,18 @@ class ChunkingParams(BaseModel):
     sync_offset_ms: int = Field(default=0, ge=-250, le=250)
 
 
+CaptionPresetName = Literal[
+    "hormozi_pop",
+    "clean_box",
+    "minimal_glow",
+    "word_reveal",
+    "center_punch",
+]
+CaptionSfxStyle = Literal["soft_pop", "bubble_pop", "crisp_tick", "whoosh_pop"]
+
+
 class CaptionStyle(BaseModel):
-    preset: Literal["hormozi_pop", "clean_box", "minimal_glow"] = "hormozi_pop"
+    preset: CaptionPresetName = "hormozi_pop"
     font_size: int = Field(default=76, ge=24, le=160)
     base_color: str = Field(default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
     highlight_color: str = Field(default="#ffe600", pattern=r"^#[0-9a-fA-F]{6}$")
@@ -283,12 +293,32 @@ class CaptionRechunkResponse(BaseModel):
     sync_stats: CaptionSyncStats = Field(default_factory=CaptionSyncStats)
 
 
+class SelectiveSrtParseRequest(BaseModel):
+    srt_text: str
+    sync_offset_ms: int = Field(default=0, ge=-500, le=500)
+    min_cue_ms: int = Field(default=150, ge=80, le=1000)
+
+
+class SelectiveSrtParseResponse(BaseModel):
+    cues: list[CaptionCue]
+    words: list[WordTiming]
+    total_cues: int = 0
+    total_words: int = 0
+    span_start_ms: int = 0
+    span_end_ms: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
 class CaptionApplyRequest(BaseModel):
     cues: list[CaptionCue]
     style: CaptionStyle = Field(default_factory=CaptionStyle)
-    track_index: int = Field(default=2, ge=1, le=8)
+    track_index: int = Field(default=2, ge=1, le=16)
     timeline_fps: float = Field(default=24.0, gt=0.0)
     ograf_path: str | None = None
+    enable_pop_sfx: bool = False
+    sfx_track_index: int = Field(default=3, ge=2, le=12)
+    sfx_style: CaptionSfxStyle = "soft_pop"
+    sfx_volume_db: float = Field(default=-12.0, ge=-30.0, le=0.0)
 
 
 # ---------------------------------------------------------------------------
