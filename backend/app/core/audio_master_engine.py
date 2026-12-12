@@ -78,65 +78,69 @@ AUDIO_MASTER_PRESETS: dict[AudioMasterPresetId, AudioMasterPresetInfo] = {
     "youtube_punchy": AudioMasterPresetInfo(
         id="youtube_punchy",
         name="YouTube Punchy",
-        description="A1 Voiceover anchor with punchy Script SFX, crisp Icon pops, tucked B-Roll SFX, and smooth BGM ducking.",
+        description="Voiceover-first mix with always-audible BGM (-18 dB under VO, -13 dB in pauses) + 1.8 kHz vocal pocket carve.",
         voiceover_target_lufs=-14.0,
         script_sfx_rel_db=-6.0,
         icon_sfx_rel_db=-8.5,
         broll_sfx_rel_db=-12.0,
         ambience_rel_db=-18.0,
-        bgm_rel_db=-20.0,
+        bgm_rel_db=-13.0,
         broll_sfx_duck_under_vo_db=6.0,
         ambience_duck_under_vo_db=5.0,
-        bgm_duck_under_vo_db=8.0,
-        bgm_duck_under_sfx_db=4.0,
+        bgm_duck_under_vo_db=5.0,
+        bgm_duck_under_sfx_db=2.5,
+        bgm_vocal_pocket_db=3.5,
         ceiling_dbfs=-1.0,
     ),
     "shorts_energetic": AudioMasterPresetInfo(
         id="shorts_energetic",
         name="Shorts / Reels Energetic",
-        description="Upfront Script & Icon SFX hits with tight, fast BGM ducking around high-energy voiceover.",
+        description="Upfront Script & Icon SFX with energetic, clearly hearable BGM (-16 dB under VO, -11.5 dB in pauses).",
         voiceover_target_lufs=-13.0,
         script_sfx_rel_db=-4.5,
         icon_sfx_rel_db=-6.5,
         broll_sfx_rel_db=-11.0,
         ambience_rel_db=-17.0,
-        bgm_rel_db=-18.0,
+        bgm_rel_db=-11.5,
         broll_sfx_duck_under_vo_db=7.0,
         ambience_duck_under_vo_db=6.0,
-        bgm_duck_under_vo_db=9.0,
-        bgm_duck_under_sfx_db=4.5,
+        bgm_duck_under_vo_db=4.5,
+        bgm_duck_under_sfx_db=2.5,
+        bgm_vocal_pocket_db=3.5,
         ceiling_dbfs=-1.0,
     ),
     "cinematic_story": AudioMasterPresetInfo(
         id="cinematic_story",
         name="Cinematic Story",
-        description="Richer B-Roll atmosphere and fuller BGM swell during pauses, smoothly ducked under narration.",
+        description="Richer B-Roll atmosphere and warm, present BGM (-17 dB under VO, -12 dB swell in pauses).",
         voiceover_target_lufs=-15.0,
         script_sfx_rel_db=-7.5,
         icon_sfx_rel_db=-10.0,
         broll_sfx_rel_db=-10.0,
         ambience_rel_db=-16.0,
-        bgm_rel_db=-17.0,
+        bgm_rel_db=-12.0,
         broll_sfx_duck_under_vo_db=5.0,
         ambience_duck_under_vo_db=4.0,
-        bgm_duck_under_vo_db=7.0,
-        bgm_duck_under_sfx_db=3.5,
+        bgm_duck_under_vo_db=5.0,
+        bgm_duck_under_sfx_db=2.0,
+        bgm_vocal_pocket_db=3.0,
         ceiling_dbfs=-1.0,
     ),
     "podcast_clean": AudioMasterPresetInfo(
         id="podcast_clean",
         name="Podcast / Tutorial Clean",
-        description="Speech-first clarity with subtle Icon/Script accents and deeply tucked background music.",
+        description="Speech-first clarity with gentle, still-hearable BGM (-21 dB under VO, -16 dB in pauses).",
         voiceover_target_lufs=-16.0,
         script_sfx_rel_db=-9.0,
         icon_sfx_rel_db=-11.0,
         broll_sfx_rel_db=-14.0,
         ambience_rel_db=-22.0,
-        bgm_rel_db=-23.0,
+        bgm_rel_db=-16.0,
         broll_sfx_duck_under_vo_db=8.0,
         ambience_duck_under_vo_db=6.0,
-        bgm_duck_under_vo_db=10.0,
-        bgm_duck_under_sfx_db=3.0,
+        bgm_duck_under_vo_db=5.0,
+        bgm_duck_under_sfx_db=2.0,
+        bgm_vocal_pocket_db=4.0,
         ceiling_dbfs=-1.0,
     ),
 }
@@ -387,6 +391,7 @@ def decode_clip_span_to_stereo_float32(
     src_start_sec: float = 0.0,
     duration_sec: float | None = None,
     sample_rate: int = MASTER_SAMPLE_RATE,
+    audio_filter: str | None = None,
 ) -> np.ndarray:
     """Decode only the trimmed source span of a clip to 48 kHz stereo float32 via FFmpeg.
 
@@ -407,6 +412,8 @@ def decode_clip_span_to_stereo_float32(
             cmd.extend(["-i", str(src), "-vn"])
             if duration_sec is not None and duration_sec > 0.005:
                 cmd.extend(["-t", f"{duration_sec:.6f}"])
+            if audio_filter:
+                cmd.extend(["-af", audio_filter])
             cmd.extend(
                 [
                     "-ac",
@@ -1085,11 +1092,17 @@ def render_audio_master(
                     continue
 
                 src_start_sec = max(0.0, clip.src_start_frame / max(1.0, clip.clip_fps))
+                bgm_eq_filter = (
+                    f"equalizer=f=1800:t=q:w=0.9:g=-{settings.bgm_vocal_pocket_db:.2f}"
+                    if role == "bgm" and settings.bgm_vocal_pocket_db > 0.1
+                    else None
+                )
                 stereo = decode_clip_span_to_stereo_float32(
                     clip.file_path,
                     src_start_sec=src_start_sec,
                     duration_sec=clip.duration_sec,
                     sample_rate=MASTER_SAMPLE_RATE,
+                    audio_filter=bgm_eq_filter,
                 )
                 if stereo.shape[0] == 0:
                     continue
