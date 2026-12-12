@@ -366,7 +366,10 @@ def test_wysiwyg_9x16_exact_params_and_lua_edit_transform_neutralization() -> No
         'TOOLS_Name = "SilenceCut_FM_Shadow"'
     )
     # Verify DaVinci Resolve AddFusionComp() unprimed-comp workaround is wired
-    assert "local function _ensure_active_fusion_comp(" in lua_src
+    assert (
+        "local function _ensure_active_fusion_comp(" in lua_src
+        or "_ensure_active_fusion_comp = function(" in lua_src
+    )
     assert "item:ExportFusionComp(export_comp_path, 1)" in lua_src
     assert "item:ImportFusionComp(import_src)" in lua_src
     assert "item:LoadFusionCompByName(new_name)" in lua_src
