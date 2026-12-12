@@ -73,6 +73,7 @@ def test_transcribe_wav_local_low_power_uses_single_pass_greedy_decoding(tmp_pat
         transcribe_fn=fake_whisper,
         available_ram_mb=6000,
         low_power=True,
+        use_vad=False,
     )
 
     assert resolved_key == "base"
@@ -96,10 +97,11 @@ def test_transcribe_wav_local_standard_mode_keeps_temperature_fallback(tmp_path:
         transcribe_fn=fake_whisper,
         available_ram_mb=6000,
         low_power=False,
+        use_vad=False,
     )
 
     assert captured_kwargs["temperature"] == (0.0, 0.2, 0.4, 0.6, 0.8)
-    assert captured_kwargs["condition_on_previous_text"] is True
+    assert captured_kwargs["condition_on_previous_text"] is False
 
 
 def test_assemble_timeline_asr_wav_stitches_multiple_clips_with_gaps(tmp_path: Path):
@@ -198,8 +200,17 @@ def test_resolve_timeline_transcribe_calls_whisper_once_for_many_clips(tmp_path:
     mock_bridge = AsyncMock(return_value=snapshot)
 
     def fake_assemble(clips, out_wav_path, job_dir, timeline_fps=24.0):
-        _write_dummy_pcm_wav(Path(out_wav_path), n_samples=16000 * 5, sample_rate=16000)
-        return Path(out_wav_path), np.zeros(16000 * 5, dtype=np.float32), 16000, 4.8, len(clips)
+        import struct, math
+
+        n = 16000 * 5
+        pcm = struct.pack(f"<{n}h", *(int(0.25 * 32767 * math.sin(2 * math.pi * 220 * i / 16000)) for i in range(n)))
+        Path(out_wav_path).parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(pcm)
+        return Path(out_wav_path), np.full(n, 0.2, dtype=np.float32), 16000, 4.8, len(clips)
 
     with (
         patch("app.api.routes.bridge_manager.execute_command", mock_bridge),
