@@ -60,6 +60,7 @@ class AudioMasterPresetInfo(BaseModel):
     ambience_duck_under_vo_db: float
     bgm_duck_under_vo_db: float
     bgm_duck_under_sfx_db: float
+    bgm_vocal_pocket_db: float = 3.5
     ceiling_dbfs: float = -1.0
 
 
@@ -74,12 +75,15 @@ class AudioMasterMixSettings(BaseModel):
     icon_sfx_rel_db: float = Field(default=-8.5, ge=-24.0, le=3.0)
     broll_sfx_rel_db: float = Field(default=-12.0, ge=-30.0, le=0.0)
     ambience_rel_db: float = Field(default=-18.0, ge=-36.0, le=-4.0)
-    bgm_rel_db: float = Field(default=-20.0, ge=-36.0, le=-4.0)
+    # BGM swell target when VO pauses (-13 dB); ducks smoothly by bgm_duck_under_vo_db (-5 dB -> -18 dB under VO)
+    bgm_rel_db: float = Field(default=-13.0, ge=-36.0, le=-4.0)
     # Smooth continuous VO-following ducking depths (positive dB = max duck under loud VO/SFX)
     broll_sfx_duck_under_vo_db: float = Field(default=6.0, ge=0.0, le=20.0)
     ambience_duck_under_vo_db: float = Field(default=5.0, ge=0.0, le=20.0)
-    bgm_duck_under_vo_db: float = Field(default=8.0, ge=0.0, le=24.0)
-    bgm_duck_under_sfx_db: float = Field(default=4.0, ge=0.0, le=18.0)
+    bgm_duck_under_vo_db: float = Field(default=5.0, ge=0.0, le=24.0)
+    bgm_duck_under_sfx_db: float = Field(default=2.5, ge=0.0, le=18.0)
+    # Gentle 1.8 kHz speech-band EQ pocket carved out of BGM so BGM stays audible without masking voice
+    bgm_vocal_pocket_db: float = Field(default=3.5, ge=0.0, le=9.0)
     duck_attack_ms: float = Field(default=45.0, ge=10.0, le=250.0)
     duck_release_ms: float = Field(default=320.0, ge=80.0, le=1200.0)
     # Per-clip leveling safety rails
