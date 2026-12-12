@@ -327,6 +327,42 @@ local function handle_get_timeline_snapshot(payload)
     }
   end
 
+  local audio_track_count = math.max(0, math.floor(safe_num(tl:GetTrackCount("audio"), 0)))
+  local audio_items = json.arr({})
+  for a_idx = 1, audio_track_count do
+    local a_list = tl:GetItemListInTrack("audio", a_idx) or {}
+    for idx, it in ipairs(a_list) do
+      local mpi = it:GetMediaPoolItem()
+      local props = mpi and mpi:GetClipProperty() or {}
+      if type(props) ~= "table" then props = {} end
+      local media_id = ""
+      if mpi then
+        local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+        if ok_id and mid ~= nil then media_id = safe_str(mid, "") end
+      end
+      local clip_fps = safe_num(props["FPS"], tl_fps)
+      if clip_fps <= 0 then clip_fps = tl_fps end
+      local file_path = safe_str(props["File Path"], "")
+      local s_frame = safe_num(it:GetStart(), tl_start_frame)
+      local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+      local src_sf = safe_num(it:GetSourceStartFrame(), 0)
+      local src_ef = safe_num(it:GetSourceEndFrame(), 0)
+
+      audio_items[#audio_items + 1] = {
+        track_index = a_idx,
+        clip_index = idx - 1,
+        media_pool_item_id = media_id,
+        name = safe_str(it:GetName(), "Audio Clip " .. idx),
+        file_path = file_path,
+        tl_start = (s_frame - tl_start_frame) / tl_fps,
+        tl_end = (e_frame - tl_start_frame) / tl_fps,
+        src_start_frame = src_sf,
+        src_end_frame = src_ef,
+        clip_fps = clip_fps,
+      }
+    end
+  end
+
   return {
     project_name = safe_str(proj:GetName(), ""),
     timeline_name = safe_str(tl:GetName(), ""),
@@ -334,7 +370,92 @@ local function handle_get_timeline_snapshot(payload)
     timeline_start_frame = tl_start_frame,
     track_index = track_idx,
     video_track_count = video_track_count,
+    audio_track_count = audio_track_count,
     items = items,
+    audio_items = audio_items,
+  }
+end
+
+local function handle_get_full_timeline_inspect(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local video_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local audio_track_count = math.max(0, math.floor(safe_num(tl:GetTrackCount("audio"), 0)))
+
+  local function collect_track_items(kind, count)
+    local out = json.arr({})
+    for t_idx = 1, count do
+      local list = tl:GetItemListInTrack(kind, t_idx) or {}
+      for idx, it in ipairs(list) do
+        local mpi = it:GetMediaPoolItem()
+        local props = mpi and mpi:GetClipProperty() or {}
+        if type(props) ~= "table" then props = {} end
+        local media_id = ""
+        if mpi then
+          local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+          if ok_id and mid ~= nil then media_id = safe_str(mid, "") end
+        end
+        local clip_fps = safe_num(props["FPS"], tl_fps)
+        if clip_fps <= 0 then clip_fps = tl_fps end
+        local s_frame = safe_num(it:GetStart(), tl_start_frame)
+        local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+        out[#out + 1] = {
+          track_index = t_idx,
+          clip_index = idx - 1,
+          media_pool_item_id = media_id,
+          name = safe_str(it:GetName(), kind .. " Clip " .. idx),
+          file_path = safe_str(props["File Path"], ""),
+          tl_start = (s_frame - tl_start_frame) / tl_fps,
+          tl_end = (e_frame - tl_start_frame) / tl_fps,
+          src_start_frame = safe_num(it:GetSourceStartFrame(), 0),
+          src_end_frame = safe_num(it:GetSourceEndFrame(), 0),
+          clip_fps = clip_fps,
+        }
+      end
+    end
+    return out
+  end
+
+  local markers = json.arr({})
+  local ok_m, raw_m = pcall(function() return tl:GetMarkers() end)
+  if ok_m and type(raw_m) == "table" then
+    for frame_id, m in pairs(raw_m) do
+      local fnum = tonumber(frame_id) or 0
+      markers[#markers + 1] = {
+        frame = fnum,
+        time_sec = fnum / tl_fps,
+        color = safe_str(m.color, ""),
+        name = safe_str(m.name, ""),
+        note = safe_str(m.note, ""),
+        duration_sec = safe_num(m.duration, 1) / tl_fps,
+      }
+    end
+  end
+
+  local timelines = json.arr({})
+  local tl_count = tonumber(proj:GetTimelineCount() or 0) or 0
+  for i = 1, tl_count do
+    local t = proj:GetTimelineByIndex(i)
+    if t then timelines[#timelines + 1] = safe_str(t:GetName(), "") end
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    video_track_count = video_track_count,
+    audio_track_count = audio_track_count,
+    video_items = collect_track_items("video", video_track_count),
+    audio_items = collect_track_items("audio", audio_track_count),
+    markers = markers,
+    timelines = timelines,
   }
 end
 
@@ -416,6 +537,48 @@ local function handle_create_cut_timeline(payload)
     requested_segments = #subclips,
     appended_clips = appended_count,
     missing_media_items = missing,
+  }
+end
+
+local function handle_duplicate_timeline(payload)
+  local _, proj, _, cur_tl = get_context()
+  if not proj or not cur_tl then
+    error("Active project or timeline unavailable for duplication.")
+  end
+
+  local src_name = safe_str(cur_tl:GetName(), "Timeline")
+  local suffix_tag = safe_str(payload and payload.suffix, "VS")
+  local base_name = safe_str(payload and payload.new_timeline_name, src_name .. "_" .. suffix_tag)
+  if #base_name == 0 then
+    base_name = src_name .. "_VS"
+  end
+
+  -- Check existing timeline names to guarantee a unique non-destructive fork
+  local existing = {}
+  local tl_count = tonumber(proj:GetTimelineCount() or 0) or 0
+  for i = 1, tl_count do
+    local t = proj:GetTimelineByIndex(i)
+    if t then
+      existing[safe_str(t:GetName(), "")] = true
+    end
+  end
+
+  local target_name = base_name
+  local idx = 1
+  while existing[target_name] and idx <= 100 do
+    target_name = base_name .. "_" .. idx
+    idx = idx + 1
+  end
+
+  local new_tl = cur_tl:DuplicateTimeline(target_name)
+  if not new_tl then
+    error("Resolve DuplicateTimeline failed for: " .. tostring(target_name))
+  end
+  pcall(function() proj:SetCurrentTimeline(new_tl) end)
+
+  return {
+    source_timeline = src_name,
+    timeline_name = safe_str(new_tl:GetName(), target_name),
   }
 end
 
@@ -1699,6 +1862,9 @@ local function handle_apply_facecam_color_grade(payload)
 
   local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 1)))
   local drx_path = safe_str(payload.drxPath, "")
+  local default_lut_path = safe_str(payload.lutPath, "")
+  local clip_lut_map = type(payload.clipLutMap) == "table" and payload.clipLutMap or {}
+  local lut_node_idx = math.max(1, math.floor(safe_num(payload.lutNodeIndex, 1)))
   local cdl = type(payload.cdl) == "table" and payload.cdl or nil
   local grade_ver = safe_str(payload.gradeVersionName, "SilenceCut_Facecam")
   local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
@@ -1706,6 +1872,11 @@ local function handle_apply_facecam_color_grade(payload)
   local v_items = tl:GetItemListInTrack("video", track_idx) or {}
   if #v_items == 0 then
     error("No video clips found on Track V" .. tostring(track_idx))
+  end
+
+  -- Refresh Resolve's LUT registry once if any .cube LUT will be applied
+  if #default_lut_path > 0 or next(clip_lut_map) ~= nil then
+    pcall(function() proj:RefreshLUTList() end)
   end
 
   -- Build target index lookup (default to all clips on track if empty)
@@ -1720,6 +1891,7 @@ local function handle_apply_facecam_color_grade(payload)
 
   local applied = 0
   local drx_applied = 0
+  local lut_applied = 0
   local cdl_applied = 0
   local versions_created = 0
 
@@ -1737,8 +1909,9 @@ local function handle_apply_facecam_color_grade(payload)
       end
 
       local did_any = false
+      local ok_g, graph = pcall(function() return item:GetNodeGraph() end)
+
       if #drx_path > 0 and bmd and bmd.fileexists and bmd.fileexists(drx_path) then
-        local ok_g, graph = pcall(function() return item:GetNodeGraph() end)
         if ok_g and graph then
           local ok_drx, res_drx = pcall(function() return graph:ApplyGradeFromDRX(drx_path, 0) end)
           if ok_drx and res_drx == true then
@@ -1748,7 +1921,31 @@ local function handle_apply_facecam_color_grade(payload)
         end
       end
 
-      if cdl then
+      -- Primary: apply dynamic 33x33x33 .cube 3D LUT natively on Metal GPU Color Page
+      local clip_lut = safe_str(clip_lut_map[tostring(idx - 1)], "")
+      if #clip_lut == 0 then clip_lut = default_lut_path end
+      local did_lut = false
+      if #clip_lut > 0 then
+        if ok_g and graph and graph.SetLUT then
+          local ok_l, res_l = pcall(function() return graph:SetLUT(lut_node_idx, clip_lut) end)
+          if ok_l and res_l == true then
+            did_lut = true
+          end
+        end
+        if not did_lut and item.SetLUT then
+          local ok_l2, res_l2 = pcall(function() return item:SetLUT(lut_node_idx, clip_lut) end)
+          if ok_l2 and res_l2 == true then
+            did_lut = true
+          end
+        end
+        if did_lut then
+          lut_applied = lut_applied + 1
+          did_any = true
+        end
+      end
+
+      -- Fallback: apply ASC-CDL only if 3D LUT was not requested or could not be set
+      if not did_lut and cdl then
         local ok_cdl, res_cdl = pcall(function() return item:SetCDL(cdl) end)
         if ok_cdl and res_cdl == true then
           cdl_applied = cdl_applied + 1
@@ -1766,6 +1963,7 @@ local function handle_apply_facecam_color_grade(payload)
     track_index = track_idx,
     applied_clips = applied,
     drx_applied = drx_applied,
+    lut_applied = lut_applied,
     cdl_applied = cdl_applied,
     versions_created = versions_created,
     grade_version = grade_ver,
@@ -3588,14 +3786,2120 @@ local function handle_export_frame_mask_stills(payload)
   }
 end
 
+local function handle_get_all_audio_tracks_snapshot(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local audio_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+  local tracks = json.arr({})
+
+  for t_idx = 1, audio_track_count do
+    local ok_tn, tn = pcall(function() return tl:GetTrackName("audio", t_idx) end)
+    local track_name = (ok_tn and tn and #tostring(tn) > 0) and tostring(tn) or ("Audio " .. tostring(t_idx))
+    local ok_en, en = pcall(function() return tl:GetIsTrackEnabled("audio", t_idx) end)
+    local track_enabled = (not ok_en) or (en ~= false)
+
+    local a_items = tl:GetItemListInTrack("audio", t_idx) or {}
+    local items = json.arr({})
+    for idx, it in ipairs(a_items) do
+      local mpi = it:GetMediaPoolItem()
+      local props = mpi and mpi:GetClipProperty() or {}
+      if type(props) ~= "table" then props = {} end
+      local media_id = ""
+      if mpi then
+        local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+        if ok_id and mid ~= nil then media_id = safe_str(mid, "") end
+      end
+      local clip_fps = safe_num(props["FPS"], tl_fps)
+      if clip_fps <= 0 then clip_fps = tl_fps end
+      local file_path = safe_str(props["File Path"], "")
+      local s_frame = safe_num(it:GetStart(), tl_start_frame)
+      local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+      local ok_ce, ce = pcall(function() return it:GetClipEnabled() end)
+      local clip_enabled = (not ok_ce) or (ce ~= false)
+
+      items[#items + 1] = {
+        clip_index = idx - 1,
+        media_pool_item_id = media_id,
+        name = safe_str(it:GetName(), "Audio Clip " .. idx),
+        file_path = file_path,
+        tl_start = (s_frame - tl_start_frame) / tl_fps,
+        tl_end = (e_frame - tl_start_frame) / tl_fps,
+        tl_start_frame = math.floor(s_frame - tl_start_frame + 0.5),
+        tl_end_frame = math.floor(e_frame - tl_start_frame + 0.5),
+        src_start_frame = safe_num(it:GetSourceStartFrame(), 0),
+        src_end_frame = safe_num(it:GetSourceEndFrame(), 0),
+        clip_fps = clip_fps,
+        enabled = clip_enabled,
+      }
+    end
+
+    tracks[#tracks + 1] = {
+      track_index = t_idx,
+      track_name = track_name,
+      enabled = track_enabled,
+      items = items,
+    }
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    audio_track_count = audio_track_count,
+    tracks = tracks,
+  }
+end
+
+local function _append_audio_wav_safe(mp, mpi, track_idx, rec_frame, clip, tl_fps)
+  -- Primary: omit startFrame/endFrame so Resolve appends the exact pre-rendered WAV duration
+  -- without the Frames==0 immediate-after-ImportMedia truncation bug.
+  local primary_info = {
+    mediaPoolItem = mpi,
+    mediaType = 2,
+    trackIndex = track_idx,
+    recordFrame = rec_frame,
+  }
+  local ok_p, items_p = pcall(function() return mp:AppendToTimeline({ primary_info }) end)
+  if ok_p and type(items_p) == "table" and items_p[1] then
+    pcall(function() items_p[1]:SetClipEnabled(true) end)
+    return items_p[1]
+  end
+
+  -- Fallback: explicit startFrame/endFrame using durationMs/durationFrames
+  local end_frame = _get_audio_clip_end_frame(mpi, clip, tl_fps)
+  local fb_info = {
+    mediaPoolItem = mpi,
+    mediaType = 2,
+    trackIndex = track_idx,
+    recordFrame = rec_frame,
+    startFrame = 0,
+    endFrame = end_frame,
+  }
+  local ok_f, items_f = pcall(function() return mp:AppendToTimeline({ fb_info }) end)
+  if ok_f and type(items_f) == "table" and items_f[1] then
+    pcall(function() items_f[1]:SetClipEnabled(true) end)
+    return items_f[1]
+  end
+  return nil
+end
+
+local function handle_apply_audio_master(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local clips = payload.clips or {}
+  if #clips == 0 then error("clips is empty.") end
+
+  local output_mode = safe_str(payload.outputMode, "in_place_duplicated_timeline")
+  local source_timeline_name = safe_str(tl:GetName(), "Timeline")
+  local duplicated_timeline = false
+
+  -- Non-destructive safety: duplicate the active timeline first so the original timeline
+  -- is 100% preserved and all V-tracks, Fusion comps, Color grades, captions, and markers stay ditto.
+  if payload.duplicateTimeline ~= false then
+    local suffix_tag = safe_str(payload.newTimelineSuffix, "AudioMaster")
+    if #suffix_tag == 0 then suffix_tag = "AudioMaster" end
+    local base_name = source_timeline_name .. "_" .. suffix_tag
+
+    local existing_names = {}
+    local tl_count = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+    for i = 1, tl_count do
+      local t = proj:GetTimelineByIndex(i)
+      if t then existing_names[safe_str(t:GetName(), "")] = true end
+    end
+
+    local target_name = base_name
+    local idx = 1
+    while existing_names[target_name] and idx <= 100 do
+      target_name = base_name .. "_" .. tostring(idx)
+      idx = idx + 1
+    end
+
+    local new_tl = tl:DuplicateTimeline(target_name)
+    if not new_tl then
+      error("Resolve DuplicateTimeline failed for: " .. tostring(target_name) .. " (original timeline left untouched).")
+    end
+    pcall(function() proj:SetCurrentTimeline(new_tl) end)
+    tl = new_tl
+    duplicated_timeline = true
+    wait_sec(0.05)
+  end
+
+  local bin_name = safe_str(payload.binName, "SilenceCut_AudioMaster")
+  if #bin_name == 0 then bin_name = "SilenceCut_AudioMaster" end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timelineFps, 24.0))
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+
+  local prev_folder = nil
+  pcall(function() prev_folder = mp:GetCurrentFolder() end)
+  local master_bin = _find_or_create_bin(mp, bin_name)
+  if master_bin then
+    pcall(function() mp:SetCurrentFolder(master_bin) end)
+  end
+
+  -- -------------------------------------------------------------------------
+  -- Mode A (Default): In-place same-track clip replacement on duplicated timeline
+  -- Keeps Track A1 (Voiceover) 100% untouched and replaces each A2+ clip at its
+  -- exact original trackIndex and timestamp with its leveled + ducked WAV.
+  -- -------------------------------------------------------------------------
+  if output_mode == "in_place_duplicated_timeline" then
+    local by_track = {}
+    local track_order = {}
+    for _, clip in ipairs(clips) do
+      local t_idx = math.floor(safe_num(clip.trackIndex, 0))
+      -- Hard safety lock: NEVER touch Track A1 (Voiceover + linked V1)
+      if t_idx >= 2 and #safe_str(clip.filePath, "") > 0 then
+        if not by_track[t_idx] then
+          by_track[t_idx] = {}
+          track_order[#track_order + 1] = t_idx
+        end
+        by_track[t_idx][#by_track[t_idx] + 1] = clip
+      end
+    end
+    table.sort(track_order)
+
+    local cur_a_tracks = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+    local replaced_clips = 0
+    local failed_clips = 0
+    local placed_tracks = json.arr({})
+
+    for _, t_idx in ipairs(track_order) do
+      local track_clips = by_track[t_idx]
+      while cur_a_tracks < t_idx do
+        local ok_add, added = pcall(function() return tl:AddTrack("audio", "stereo") end)
+        if not ok_add or not added then pcall(function() return tl:AddTrack("audio") end) end
+        cur_a_tracks = cur_a_tracks + 1
+      end
+
+      -- Locate the exact existing audio clips on this track and unlink any linked video clips
+      -- BEFORE deleting, so B-Roll video on V2+ is NEVER deleted!
+      local existing_items = tl:GetItemListInTrack("audio", t_idx) or {}
+      local to_delete = {}
+      local seen_del = {}
+
+      for _, clip in ipairs(track_clips) do
+        local c_idx = math.floor(safe_num(clip.clipIndex, -1))
+        local target_item = nil
+        if c_idx >= 0 and existing_items[c_idx + 1] then
+          target_item = existing_items[c_idx + 1]
+        else
+          -- Fallback: match by closest timeline start frame
+          local want_abs = tl_start_frame + math.floor(safe_num(clip.tlStartFrame, 0))
+          local best_diff = 1e9
+          for _, it in ipairs(existing_items) do
+            local diff = math.abs(safe_num(it:GetStart(), 0) - want_abs)
+            if diff < best_diff and diff <= math.max(3, math.floor(tl_fps * 0.25)) then
+              best_diff = diff
+              target_item = it
+            end
+          end
+        end
+
+        if target_item and not seen_del[target_item] then
+          seen_del[target_item] = true
+          local ok_l, linked = pcall(function() return target_item:GetLinkedItems() end)
+          if ok_l and type(linked) == "table" and #linked > 1 then
+            pcall(function() tl:SetClipsLinked(linked, false) end)
+          end
+          to_delete[#to_delete + 1] = target_item
+        end
+      end
+
+      if #to_delete > 0 then
+        pcall(function() tl:DeleteClips(to_delete, false) end)
+        wait_sec(0.02)
+      end
+
+      pcall(function() tl:SetTrackEnable("audio", t_idx, true) end)
+
+      local track_replaced = 0
+      for _, clip in ipairs(track_clips) do
+        local file_path = safe_str(clip.filePath, "")
+        local imported = mp:ImportMedia({ file_path }) or {}
+        local mpi = imported[1]
+        if not mpi then
+          local _, by_path = collect_media_lookup(mp, tl)
+          mpi = by_path[file_path]
+        end
+
+        if mpi then
+          local rec_frame
+          if clip.tlStartFrame ~= nil then
+            rec_frame = tl_start_frame + math.floor(safe_num(clip.tlStartFrame, 0) + 0.5)
+          else
+            rec_frame = tl_start_frame + math.floor(math.max(0.0, safe_num(clip.tlStart, 0.0)) * tl_fps + 0.5)
+          end
+
+          local placed_item = _append_audio_wav_safe(mp, mpi, t_idx, rec_frame, clip, tl_fps)
+          if placed_item then
+            replaced_clips = replaced_clips + 1
+            track_replaced = track_replaced + 1
+          else
+            failed_clips = failed_clips + 1
+            http_request("POST", "/bridge/debug", {
+              event = "apply_audio_master_clip_failed",
+              track_index = t_idx,
+              clip_index = clip.clipIndex,
+              file = file_path,
+              rec_frame = rec_frame,
+            })
+          end
+        else
+          failed_clips = failed_clips + 1
+        end
+        wait_sec(0.005)
+      end
+
+      if track_replaced > 0 then
+        local ok_tn, tn = pcall(function() return tl:GetTrackName("audio", t_idx) end)
+        placed_tracks[#placed_tracks + 1] = {
+          role = safe_str(track_clips[1].role, "audio"),
+          label = (ok_tn and tn and #tostring(tn) > 0) and tostring(tn) or ("Audio " .. tostring(t_idx)),
+          track_index = t_idx,
+          replaced_clips = track_replaced,
+        }
+      end
+    end
+
+    if prev_folder then
+      pcall(function() mp:SetCurrentFolder(prev_folder) end)
+    end
+
+    if replaced_clips == 0 then
+      error("Failed to replace any A2+ audio clips on duplicated timeline '" .. safe_str(tl:GetName(), "") .. "'.")
+    end
+
+    return {
+      source_timeline_name = source_timeline_name,
+      timeline_name = safe_str(tl:GetName(), ""),
+      duplicated_timeline = duplicated_timeline,
+      bin_name = bin_name,
+      output_mode = output_mode,
+      replaced_clips = replaced_clips,
+      failed_clips = failed_clips,
+      untouched_tracks = json.arr({ 1 }),
+      placed_tracks = placed_tracks,
+      muted_source_tracks = json.arr({}),
+      removed_previous = 0,
+    }
+  end
+
+  -- -------------------------------------------------------------------------
+  -- Mode B & C: Per-Role Stems or Single Final Master Mix (on duplicated timeline)
+  -- -------------------------------------------------------------------------
+  local removed_prev = 0
+  local cur_a_tracks = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+  if payload.replaceExisting == true then
+    for t_idx = 1, cur_a_tracks do
+      local existing = tl:GetItemListInTrack("audio", t_idx) or {}
+      local to_delete = {}
+      for _, item in ipairs(existing) do
+        local ok_n, nm = pcall(function() return item:GetName() end)
+        if ok_n and nm and tostring(nm):find("SilenceCut_Master_", 1, true) then
+          to_delete[#to_delete + 1] = item
+        end
+      end
+      if #to_delete > 0 then
+        local ok_del, deleted = pcall(function() return tl:DeleteClips(to_delete, false) end)
+        if ok_del and deleted then
+          removed_prev = removed_prev + #to_delete
+        end
+      end
+    end
+  end
+
+  local max_used_track = 0
+  for t_idx = 1, cur_a_tracks do
+    local existing = tl:GetItemListInTrack("audio", t_idx) or {}
+    if #existing > 0 then
+      max_used_track = t_idx
+    end
+  end
+
+  local placed_tracks = json.arr({})
+  local placed_track_set = {}
+  local next_track_idx = max_used_track + 1
+
+  for _, clip in ipairs(clips) do
+    local file_path = safe_str(clip.filePath, "")
+    local label = safe_str(clip.label, "Master Audio")
+    local role = safe_str(clip.role, "final_mix")
+
+    if #file_path > 0 then
+      while cur_a_tracks < next_track_idx do
+        local ok_add, added = pcall(function() return tl:AddTrack("audio", "stereo") end)
+        if not ok_add or not added then
+          pcall(function() return tl:AddTrack("audio") end)
+        end
+        cur_a_tracks = cur_a_tracks + 1
+      end
+
+      local imported = mp:ImportMedia({ file_path }) or {}
+      local mpi = imported[1]
+      if not mpi then
+        local _, by_path = collect_media_lookup(mp, tl)
+        mpi = by_path[file_path]
+      end
+
+      if mpi then
+        local placed_item = _append_audio_wav_safe(mp, mpi, next_track_idx, tl_start_frame, clip, tl_fps)
+        if placed_item then
+          pcall(function() tl:SetTrackName("audio", next_track_idx, label) end)
+          pcall(function() tl:SetTrackEnable("audio", next_track_idx, true) end)
+          placed_tracks[#placed_tracks + 1] = {
+            role = role,
+            label = label,
+            track_index = next_track_idx,
+            file_path = file_path,
+          }
+          placed_track_set[next_track_idx] = true
+          next_track_idx = next_track_idx + 1
+        end
+      end
+      wait_sec(0.01)
+    end
+  end
+
+  local muted_tracks = json.arr({})
+  if #placed_tracks > 0 and payload.muteSourceTracks == true and type(payload.sourceTrackIndices) == "table" then
+    for _, raw_idx in ipairs(payload.sourceTrackIndices) do
+      local src_idx = math.floor(safe_num(raw_idx, 0))
+      if src_idx >= 1 and not placed_track_set[src_idx] then
+        local ok_m, res_m = pcall(function() return tl:SetTrackEnable("audio", src_idx, false) end)
+        if ok_m and res_m then
+          muted_tracks[#muted_tracks + 1] = src_idx
+        end
+      end
+    end
+  end
+
+  if prev_folder then
+    pcall(function() mp:SetCurrentFolder(prev_folder) end)
+  end
+
+  if #placed_tracks == 0 then
+    error("Failed to place any Audio Master tracks onto Resolve timeline.")
+  end
+
+  return {
+    source_timeline_name = source_timeline_name,
+    timeline_name = safe_str(tl:GetName(), ""),
+    duplicated_timeline = duplicated_timeline,
+    bin_name = bin_name,
+    output_mode = output_mode,
+    replaced_clips = 0,
+    failed_clips = 0,
+    untouched_tracks = json.arr({}),
+    placed_tracks = placed_tracks,
+    muted_source_tracks = muted_tracks,
+    removed_previous = removed_prev,
+  }
+end
+
+local function _collect_media_pool_stats(folder)
+  local clip_count = 0
+  local folder_count = 0
+  if not folder then return 0, 0 end
+  local clips = folder:GetClipList() or {}
+  clip_count = clip_count + #clips
+  local subs = folder:GetSubFolderList() or {}
+  for _, sub in ipairs(subs) do
+    folder_count = folder_count + 1
+    local sc, sf = _collect_media_pool_stats(sub)
+    clip_count = clip_count + sc
+    folder_count = folder_count + sf
+  end
+  return clip_count, folder_count
+end
+
+local function _detect_cache_clip_path(proj)
+  if not proj then return "" end
+  local candidate_keys = {
+    "cacheFilesLocation",
+    "workingFolder",
+    "renderCacheLocation",
+    "proxyMediaLocation",
+  }
+  for _, key in ipairs(candidate_keys) do
+    local ok_k, val = pcall(function() return proj:GetSetting(key) end)
+    if ok_k and type(val) == "string" and val:sub(1, 1) == "/" then
+      return val
+    end
+  end
+  local ok_all, all_settings = pcall(function() return proj:GetSetting() end)
+  if ok_all and type(all_settings) == "table" then
+    for k, v in pairs(all_settings) do
+      if type(k) == "string" and type(v) == "string" and v:sub(1, 1) == "/" then
+        local lk = k:lower()
+        if lk:find("cache", 1, true) and (lk:find("loc", 1, true) or lk:find("path", 1, true) or lk:find("dir", 1, true) or lk:find("folder", 1, true)) then
+          return v
+        end
+      end
+    end
+  end
+  return ""
+end
+
+local function _clear_media_pool_folder_recursive(mp, folder, is_root)
+  if not mp or not folder then return 0, 0 end
+  local deleted_clips = 0
+  local deleted_folders = 0
+
+  local subs = folder:GetSubFolderList() or {}
+  for _, sub in ipairs(subs) do
+    local dc, df = _clear_media_pool_folder_recursive(mp, sub, false)
+    deleted_clips = deleted_clips + dc
+    deleted_folders = deleted_folders + df
+  end
+
+  local clips = folder:GetClipList() or {}
+  if #clips > 0 then
+    pcall(function() mp:SetCurrentFolder(folder) end)
+    local ok_del, del_res = pcall(function() return mp:DeleteClips(clips) end)
+    if ok_del and del_res then
+      deleted_clips = deleted_clips + #clips
+    else
+      for _, c in ipairs(clips) do
+        local ok_one, one_res = pcall(function() return mp:DeleteClips({ c }) end)
+        if ok_one and one_res then
+          deleted_clips = deleted_clips + 1
+        end
+      end
+    end
+  end
+
+  local rem_subs = folder:GetSubFolderList() or {}
+  if #rem_subs > 0 then
+    pcall(function() mp:SetCurrentFolder(folder) end)
+    local ok_df, df_res = pcall(function() return mp:DeleteFolders(rem_subs) end)
+    if ok_df and df_res then
+      deleted_folders = deleted_folders + #rem_subs
+    else
+      for _, sub in ipairs(rem_subs) do
+        local ok_one, one_res = pcall(function() return mp:DeleteFolders({ sub }) end)
+        if ok_one and one_res then
+          deleted_folders = deleted_folders + 1
+        end
+      end
+    end
+  end
+
+  if is_root then
+    pcall(function() mp:SetCurrentFolder(folder) end)
+  end
+  return deleted_clips, deleted_folders
+end
+
+local function handle_inspect_project_cleanup()
+  local _, proj, mp = get_context()
+  if not proj then error("No active Resolve project.") end
+
+  local proj_name = safe_str(proj:GetName(), "")
+  local ok_uid, uid = pcall(function() return proj:GetUniqueId() end)
+  local proj_uid = (ok_uid and uid ~= nil) and safe_str(uid, "") or ""
+
+  local tl_count = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+  local tl_names = json.arr({})
+  for i = 1, tl_count do
+    local tl = proj:GetTimelineByIndex(i)
+    if tl then
+      tl_names[#tl_names + 1] = safe_str(tl:GetName(), "Timeline " .. tostring(i))
+    end
+  end
+
+  local clip_count, folder_count = 0, 0
+  if mp then
+    local ok_root, root = pcall(function() return mp:GetRootFolder() end)
+    if ok_root and root then
+      clip_count, folder_count = _collect_media_pool_stats(root)
+    end
+  end
+
+  local render_job_count = 0
+  local ok_rj, rjobs = pcall(function() return proj:GetRenderJobList() end)
+  if ok_rj and type(rjobs) == "table" then
+    render_job_count = #rjobs
+  end
+
+  local cache_clip_path = _detect_cache_clip_path(proj)
+
+  return {
+    project_name = proj_name,
+    project_unique_id = proj_uid,
+    timeline_count = tl_count,
+    timeline_names = tl_names,
+    media_pool_clip_count = clip_count,
+    media_pool_folder_count = folder_count,
+    render_job_count = render_job_count,
+    cache_clip_path = cache_clip_path,
+  }
+end
+
+local function handle_clean_project(payload)
+  local _, proj, mp = get_context()
+  if not proj or not mp then
+    error("Active Resolve project or MediaPool unavailable.")
+  end
+
+  local proj_name = safe_str(proj:GetName(), "")
+  local ok_uid, uid = pcall(function() return proj:GetUniqueId() end)
+  local proj_uid = (ok_uid and uid ~= nil) and safe_str(uid, "") or ""
+  local cache_clip_path = _detect_cache_clip_path(proj)
+
+  -- 1. Delete ALL timelines (leaves 0 timelines; Resolve creates one on next drag & drop)
+  local initial_tl_count = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+  local timelines = {}
+  for i = 1, initial_tl_count do
+    local tl = proj:GetTimelineByIndex(i)
+    if tl then
+      timelines[#timelines + 1] = tl
+    end
+  end
+  if #timelines > 0 then
+    local ok_dt, dt_res = pcall(function() return mp:DeleteTimelines(timelines) end)
+    if not (ok_dt and dt_res) then
+      for _, tl in ipairs(timelines) do
+        pcall(function() mp:DeleteTimelines({ tl }) end)
+      end
+    end
+    wait_sec(0.05)
+    -- Retry individually if any timeline survived batch deletion
+    local rem_count = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+    local guard = 0
+    while rem_count > 0 and guard < 20 do
+      guard = guard + 1
+      local tl_rem = proj:GetTimelineByIndex(1)
+      if not tl_rem then break end
+      local ok_one, one_res = pcall(function() return mp:DeleteTimelines({ tl_rem }) end)
+      if not (ok_one and one_res) then break end
+      rem_count = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+    end
+  end
+  local remaining_timelines = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+  local deleted_timelines = math.max(0, initial_tl_count - remaining_timelines)
+
+  -- 2. Delete ALL Media Pool clips and bins/subfolders recursively (Project Settings stay untouched)
+  local initial_clips, initial_folders = 0, 0
+  local remaining_clips, remaining_folders = 0, 0
+  local ok_root, root = pcall(function() return mp:GetRootFolder() end)
+  if ok_root and root then
+    initial_clips, initial_folders = _collect_media_pool_stats(root)
+    _clear_media_pool_folder_recursive(mp, root, true)
+    wait_sec(0.05)
+    remaining_clips, remaining_folders = _collect_media_pool_stats(root)
+  end
+  local deleted_clips = math.max(0, initial_clips - remaining_clips)
+  local deleted_folders = math.max(0, initial_folders - remaining_folders)
+
+  -- 3. Clear all Deliver render queue jobs
+  local initial_rjobs = 0
+  local ok_rj1, rjobs1 = pcall(function() return proj:GetRenderJobList() end)
+  if ok_rj1 and type(rjobs1) == "table" then
+    initial_rjobs = #rjobs1
+  end
+  if initial_rjobs > 0 then
+    pcall(function() proj:DeleteAllRenderJobs() end)
+  end
+  local remaining_rjobs = 0
+  local ok_rj2, rjobs2 = pcall(function() return proj:GetRenderJobList() end)
+  if ok_rj2 and type(rjobs2) == "table" then
+    remaining_rjobs = #rjobs2
+  end
+  local deleted_rjobs = math.max(0, initial_rjobs - remaining_rjobs)
+
+  return {
+    project_name = proj_name,
+    project_unique_id = proj_uid,
+    timeline_name = "",
+    cache_clip_path = cache_clip_path,
+    deleted_timelines = deleted_timelines,
+    remaining_timelines = remaining_timelines,
+    deleted_clips = deleted_clips,
+    remaining_clips = remaining_clips,
+    deleted_folders = deleted_folders,
+    remaining_folders = remaining_folders,
+    deleted_render_jobs = deleted_rjobs,
+    remaining_render_jobs = remaining_rjobs,
+    project_settings_preserved = true,
+  }
+end
+
+local function handle_close_timeline_gaps(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local v_items = tl:GetItemListInTrack("video", 1) or {}
+
+  if #v_items == 0 then
+    return {
+      project_name = safe_str(proj:GetName(), ""),
+      timeline_name = safe_str(tl:GetName(), ""),
+      timeline_fps = tl_fps,
+      clips_total = 0,
+      stacked_clips = 0,
+      gaps_found = 0,
+      removed_gap_frames = 0,
+      removed_gap_sec = 0.0,
+      already_clean = true,
+    }
+  end
+
+  -- Sort V1 items chronologically by timeline start frame
+  local ordered = {}
+  for idx, it in ipairs(v_items) do
+    ordered[#ordered + 1] = {
+      item = it,
+      tl_start = safe_num(it:GetStart(), tl_start_frame),
+      tl_end = safe_num(it:GetEnd(), tl_start_frame),
+      orig_idx = idx,
+    }
+  end
+  table.sort(ordered, function(a, b)
+    if a.tl_start == b.tl_start then return a.orig_idx < b.orig_idx end
+    return a.tl_start < b.tl_start
+  end)
+
+  -- Snapshot every clip's MediaPoolItem & exact source frame bounds BEFORE modifying timeline
+  local subclips = {}
+  local gaps_found = 0
+  local total_gap_frames = 0
+  local prev_end = tl_start_frame
+
+  for i, entry in ipairs(ordered) do
+    local it = entry.item
+    local mpi = it:GetMediaPoolItem()
+    if not mpi then
+      error(
+        "Cannot close gaps safely: V1 clip #"
+          .. tostring(i)
+          .. " ("
+          .. safe_str(it:GetName(), "unnamed")
+          .. ") has no MediaPoolItem reference. Timeline was left untouched."
+      )
+    end
+
+    local gap_frames = math.floor(entry.tl_start - prev_end + 0.5)
+    if gap_frames > 1 then
+      gaps_found = gaps_found + 1
+      total_gap_frames = total_gap_frames + gap_frames
+    end
+    prev_end = entry.tl_end
+
+    local src_sf = math.floor(safe_num(it:GetSourceStartFrame(), 0))
+    local src_ef = math.floor(safe_num(it:GetSourceEndFrame(), 0))
+    if src_ef <= src_sf then
+      local dur_f = math.max(1, math.floor(entry.tl_end - entry.tl_start + 0.5))
+      src_ef = src_sf + dur_f
+    end
+
+    subclips[#subclips + 1] = {
+      mediaPoolItem = mpi,
+      startFrame = src_sf,
+      endFrame = src_ef,
+    }
+  end
+
+  -- Fast path: timeline already has zero gaps
+  if gaps_found == 0 then
+    return {
+      project_name = safe_str(proj:GetName(), ""),
+      timeline_name = safe_str(tl:GetName(), ""),
+      timeline_fps = tl_fps,
+      clips_total = #ordered,
+      stacked_clips = #ordered,
+      gaps_found = 0,
+      removed_gap_frames = 0,
+      removed_gap_sec = 0.0,
+      already_clean = true,
+    }
+  end
+
+  -- Clear V1 and any leftover A1 clips on the SAME timeline (non-ripple)
+  local ok_del_v, del_v_res = pcall(function() return tl:DeleteClips(v_items, false) end)
+  if not (ok_del_v and del_v_res) then
+    error("Failed to remove existing V1 clips before in-place restacking.")
+  end
+  wait_sec(0.03)
+
+  local rem_a1 = tl:GetItemListInTrack("audio", 1) or {}
+  if #rem_a1 > 0 then
+    pcall(function() tl:DeleteClips(rem_a1, false) end)
+    wait_sec(0.03)
+  end
+
+  -- Re-append all kept clips tightly back-to-back on the SAME timeline (V1 + linked A1)
+  local stacked_count = 0
+  local chunk_size = 50
+  for i = 1, #subclips, chunk_size do
+    local batch = {}
+    for j = i, math.min(#subclips, i + chunk_size - 1) do
+      batch[#batch + 1] = subclips[j]
+    end
+    local ok_app, res = pcall(function() return mp:AppendToTimeline(batch) end)
+    if ok_app and type(res) == "table" then
+      stacked_count = stacked_count + #res
+    end
+    wait_sec(0.01)
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    clips_total = #ordered,
+    stacked_clips = stacked_count,
+    gaps_found = gaps_found,
+    removed_gap_frames = total_gap_frames,
+    removed_gap_sec = math.floor((total_gap_frames / tl_fps) * 1000 + 0.5) / 1000.0,
+    already_clean = false,
+  }
+end
+
+local function _collect_all_media_pool_folders(folder, out)
+  if not folder then return end
+  out[#out + 1] = folder
+  local subs = folder:GetSubFolderList() or {}
+  for _, sub in ipairs(subs) do
+    _collect_all_media_pool_folders(sub, out)
+  end
+end
+
+local function handle_get_speed_context(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local p = type(payload) == "table" and payload or {}
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local video_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local audio_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+  local v_track_idx = math.max(1, math.floor(safe_num(p.video_track_index, 1)))
+  local a_track_idx = math.max(1, math.floor(safe_num(p.audio_track_index, 1)))
+
+  local has_mark = false
+  local mark_in_sec = nil
+  local mark_out_sec = nil
+  local in_abs = nil
+  local out_abs = nil
+
+  local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+  if ok_io and type(marks) == "table" then
+    local vm = marks["video"] or marks["audio"]
+    if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
+      local vin = safe_num(vm["in"], -1)
+      local vout = safe_num(vm["out"], -1)
+      if vin >= 0 and vout > vin then
+        has_mark = true
+        mark_in_sec = vin / tl_fps
+        mark_out_sec = vout / tl_fps
+        in_abs = tl_start_frame + vin
+        out_abs = tl_start_frame + vout
+      end
+    end
+  end
+
+  local v_items = tl:GetItemListInTrack("video", v_track_idx) or {}
+  local video_items = json.arr({})
+  for idx, it in ipairs(v_items) do
+    local s_frame = safe_num(it:GetStart(), tl_start_frame)
+    local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+    local in_range = true
+    if has_mark and in_abs and out_abs then
+      in_range = (e_frame > in_abs) and (s_frame < out_abs)
+    end
+    video_items[#video_items + 1] = {
+      clip_index = idx - 1,
+      name = safe_str(it:GetName(), "Clip " .. idx),
+      tl_start = (s_frame - tl_start_frame) / tl_fps,
+      tl_end = (e_frame - tl_start_frame) / tl_fps,
+      in_marked_range = in_range,
+    }
+  end
+
+  local a_items = tl:GetItemListInTrack("audio", a_track_idx) or {}
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    video_track_index = v_track_idx,
+    audio_track_index = a_track_idx,
+    video_track_count = video_track_count,
+    audio_track_count = audio_track_count,
+    has_mark_in_out = has_mark,
+    mark_in_sec = mark_in_sec,
+    mark_out_sec = mark_out_sec,
+    video_items = video_items,
+    audio_clip_count = #a_items,
+  }
+end
+
+local function handle_export_timeline_otio(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local export_path = safe_str(payload and payload.exportPath, "")
+  if #export_path == 0 then error("exportPath is required.") end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+
+  local ok_exp, res_exp = pcall(function()
+    if r.EXPORT_NONE ~= nil then
+      return tl:Export(export_path, r.EXPORT_OTIO, r.EXPORT_NONE)
+    end
+    return tl:Export(export_path, r.EXPORT_OTIO)
+  end)
+  if not (ok_exp and res_exp == true) then
+    local ok_exp2, res_exp2 = pcall(function()
+      return tl:Export(export_path, r.EXPORT_OTIO)
+    end)
+    if not (ok_exp2 and res_exp2 == true) then
+      error("DaVinci Resolve failed to export timeline to OTIO at: " .. export_path)
+    end
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    export_path = export_path,
+    exported = true,
+  }
+end
+
+local function handle_import_timeline_otio(payload)
+  local _, proj, mp, cur_tl = get_context()
+  if not proj or not mp then
+    error("Active project or MediaPool unavailable.")
+  end
+
+  local otio_path = safe_str(payload and payload.otioPath, "")
+  if #otio_path == 0 then error("otioPath is required.") end
+
+  local src_name = cur_tl and safe_str(cur_tl:GetName(), "Timeline") or "Timeline"
+  local base_name = safe_str(payload and payload.timelineName, src_name .. "_Fast")
+  if #base_name == 0 then base_name = src_name .. "_Fast" end
+
+  -- Guarantee a unique timeline name so Resolve creates a new non-destructive timeline
+  local existing = {}
+  local tl_count = math.max(0, math.floor(safe_num(proj:GetTimelineCount(), 0)))
+  for i = 1, tl_count do
+    local t = proj:GetTimelineByIndex(i)
+    if t then existing[safe_str(t:GetName(), "")] = true end
+  end
+  local target_name = base_name
+  local suffix = 1
+  while existing[target_name] and suffix <= 100 do
+    target_name = base_name .. "_" .. tostring(suffix)
+    suffix = suffix + 1
+  end
+
+  -- Collect all Media Pool folders so existing clips relink without creating duplicates
+  local all_folders = {}
+  local ok_root, root = pcall(function() return mp:GetRootFolder() end)
+  if ok_root and root then
+    _collect_all_media_pool_folders(root, all_folders)
+  end
+
+  local import_opts = {
+    timelineName = target_name,
+    importSourceClips = false,
+  }
+  if #all_folders > 0 then
+    import_opts.sourceClipsFolders = all_folders
+  end
+
+  local ok_imp, new_tl = pcall(function()
+    return mp:ImportTimelineFromFile(otio_path, import_opts)
+  end)
+
+  -- Safe fallback if MediaPool relink requires importSourceClips = true
+  if not (ok_imp and new_tl) then
+    local fallback_opts = {
+      timelineName = target_name,
+      importSourceClips = true,
+    }
+    ok_imp, new_tl = pcall(function()
+      return mp:ImportTimelineFromFile(otio_path, fallback_opts)
+    end)
+  end
+
+  if not (ok_imp and new_tl) then
+    error("DaVinci Resolve ImportTimelineFromFile failed for: " .. otio_path)
+  end
+
+  -- Rename if Resolve kept the internal OTIO name colliding with base_name
+  local actual_name = safe_str(new_tl:GetName(), target_name)
+  if actual_name ~= target_name then
+    pcall(function() new_tl:SetName(target_name) end)
+    actual_name = safe_str(new_tl:GetName(), target_name)
+  end
+
+  pcall(function() proj:SetCurrentTimeline(new_tl) end)
+
+  local v_track_idx = math.max(1, math.floor(safe_num(payload and payload.videoTrackIndex, 1)))
+  local a_track_idx = math.max(1, math.floor(safe_num(payload and payload.audioTrackIndex, 1)))
+  local new_v = new_tl:GetItemListInTrack("video", v_track_idx) or {}
+  local new_a = new_tl:GetItemListInTrack("audio", a_track_idx) or {}
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    source_timeline = src_name,
+    timeline_name = actual_name,
+    video_clips = #new_v,
+    audio_clips = #new_a,
+    timeline_fps = safe_num(new_tl:GetSetting("timelineFrameRate"), 24.0),
+  }
+end
+
+local function handle_export_timeline_audio(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local p = type(payload) == "table" and payload or {}
+  local output_dir = safe_str(p.outputDir, "")
+  if #output_dir == 0 then error("outputDir is required.") end
+  local custom_name = safe_str(p.customName, "resolve_timeline_audio")
+  if #custom_name == 0 then custom_name = "resolve_timeline_audio" end
+  local target_track = math.floor(safe_num(p.audioTrackIndex, 0))
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = math.floor(safe_num(tl:GetStartFrame(), 0))
+  local tl_end_frame = math.floor(safe_num(tl:GetEndFrame(), tl_start_frame))
+  -- AutoSubs Issue #1061 fix: GetEndFrame() is exclusive; MarkOut must be end_frame - 1
+  local mark_in = tl_start_frame
+  local mark_out = tl_end_frame - 1
+  if mark_out < mark_in then
+    error("Active timeline has no frames to export.")
+  end
+
+  local duration_sec = (tl_end_frame - tl_start_frame) / tl_fps
+  local prev_page = nil
+  pcall(function() prev_page = r:GetCurrentPage() end)
+
+  -- Optionally isolate a single audio track, restoring all track enable states afterward
+  local audio_count = math.max(0, math.floor(safe_num(tl:GetTrackCount("audio"), 0)))
+  local orig_audio_enabled = {}
+  local isolated_tracks = false
+  if target_track >= 1 and target_track <= audio_count then
+    for i = 1, audio_count do
+      local ok_e, en = pcall(function() return tl:GetIsTrackEnabled("audio", i) end)
+      orig_audio_enabled[i] = (not ok_e) or (en ~= false)
+      pcall(function() tl:SetTrackEnable("audio", i, i == target_track) end)
+    end
+    isolated_tracks = true
+  end
+
+  local pid = nil
+  local render_err = nil
+  local ok_run, run_err = pcall(function()
+    local ok_fmt, fmt_res = pcall(function()
+      return proj:SetCurrentRenderFormatAndCodec("wav", "LinearPCM")
+    end)
+    if not (ok_fmt and fmt_res == true) then
+      pcall(function() proj:SetCurrentRenderFormatAndCodec("wav", "lpcm") end)
+    end
+
+    local settings = {
+      SelectAllFrames = false,
+      MarkIn = mark_in,
+      MarkOut = mark_out,
+      TargetDir = output_dir,
+      CustomName = custom_name,
+      ExportVideo = false,
+      ExportAudio = true,
+      AudioCodec = "LinearPCM",
+      AudioBitDepth = 16,
+      AudioSampleRate = 48000,
+    }
+    local ok_set, set_res = pcall(function() return proj:SetRenderSettings(settings) end)
+    if not (ok_set and set_res == true) then
+      error("Resolve SetRenderSettings failed for audio-only WAV export.")
+    end
+
+    local ok_add, job_id = pcall(function() return proj:AddRenderJob() end)
+    if not ok_add or job_id == nil or tostring(job_id) == "" then
+      error("Resolve AddRenderJob returned empty job ID (check timeline bounds or render permissions).")
+    end
+    pid = tostring(job_id)
+
+    local ok_start, start_res = pcall(function() return proj:StartRendering(pid) end)
+    if not (ok_start and start_res == true) then
+      error("Resolve StartRendering failed for audio-only WAV export.")
+    end
+
+    local guard = 0
+    while guard < 1800 do
+      local ok_prog, in_prog = pcall(function() return proj:IsRenderingInProgress() end)
+      if not ok_prog or in_prog ~= true then
+        break
+      end
+      wait_sec(0.25)
+      guard = guard + 1
+    end
+
+    local ok_st, st = pcall(function() return proj:GetRenderJobStatus(pid) end)
+    if ok_st and type(st) == "table" then
+      local job_status = safe_str(st["JobStatus"], "")
+      if job_status == "Failed" or job_status == "Cancelled" then
+        error("Resolve audio export " .. job_status .. ": " .. safe_str(st["Error"], "unknown error"))
+      end
+    end
+  end)
+
+  if pid and #pid > 0 then
+    pcall(function() proj:DeleteRenderJob(pid) end)
+  end
+  if isolated_tracks then
+    for i = 1, audio_count do
+      pcall(function() tl:SetTrackEnable("audio", i, orig_audio_enabled[i]) end)
+    end
+  end
+  if prev_page and #tostring(prev_page) > 0 then
+    pcall(function() r:OpenPage(tostring(prev_page)) end)
+  end
+
+  if not ok_run then
+    render_err = tostring(run_err)
+    error(render_err)
+  end
+
+  local sep = output_dir:sub(-1) == "/" and "" or "/"
+  local wav_path = output_dir .. sep .. custom_name .. ".wav"
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    timeline_end_frame = tl_end_frame,
+    duration_sec = duration_sec,
+    output_dir = output_dir,
+    custom_name = custom_name,
+    wav_path = wav_path,
+  }
+end
+
+local _IMGANIM_NODE_NAMES = {
+  "SilenceCut_ImgAnim_Fade",
+  "SilenceCut_ImgAnim_XF",
+  "SilenceCut_ImgAnim_CropMerge",
+  "SilenceCut_ImgAnim_CropBG",
+  "SilenceCut_ImgAnim_CropMask",
+}
+
+local function _find_imganim_tools(comp)
+  local found = {}
+  local seen = {}
+  if not comp then return found end
+  local ok_all, all_tools = pcall(function() return comp:GetToolList(false) end)
+  if ok_all and type(all_tools) == "table" then
+    for _, t in pairs(all_tools) do
+      local ok_a, attrs = pcall(function() return t:GetAttrs() end)
+      local tname = (ok_a and type(attrs) == "table" and attrs.TOOLS_Name) and tostring(attrs.TOOLS_Name) or ""
+      if tname:sub(1, 19) == "SilenceCut_ImgAnim_" then
+        found[#found + 1] = t
+        seen[tname] = true
+      end
+    end
+  end
+  for _, nm in ipairs(_IMGANIM_NODE_NAMES) do
+    if not seen[nm] then
+      local t = comp:FindTool(nm)
+      if t then
+        found[#found + 1] = t
+        seen[nm] = true
+      end
+    end
+  end
+  return found
+end
+
+local function _find_imganim_upstream(comp)
+  if not comp then return nil end
+  local crop_m = comp:FindTool("SilenceCut_ImgAnim_CropMerge")
+  if crop_m then
+    local fg_in = crop_m:FindMainInput(2)
+    if fg_in then
+      local up = fg_in:GetConnectedOutput()
+      if up then return up end
+    end
+  end
+  local xf = comp:FindTool("SilenceCut_ImgAnim_XF")
+  if xf then
+    local inp = xf:FindMainInput(1)
+    if inp then
+      local up = inp:GetConnectedOutput()
+      if up then return up end
+    end
+  end
+  local fade = comp:FindTool("SilenceCut_ImgAnim_Fade")
+  if fade then
+    local inp = fade:FindMainInput(1)
+    if inp then
+      local up = inp:GetConnectedOutput()
+      if up then return up end
+    end
+  end
+  local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+  if media_in then return media_in:FindMainOutput(1) end
+  return nil
+end
+
+local function _remove_imganim_nodes(comp)
+  if not comp then return 0 end
+  local tools = _find_imganim_tools(comp)
+  if #tools == 0 then return 0 end
+
+  local upstream_out = _find_imganim_upstream(comp)
+  local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+  if upstream_out and media_out then
+    local m_in = media_out:FindMainInput(1)
+    if m_in then m_in:ConnectTo(upstream_out) end
+  end
+
+  local count = 0
+  for _, t in ipairs(tools) do
+    local ok_d = pcall(function() t:Delete() end)
+    if ok_d then count = count + 1 end
+  end
+  return count
+end
+
+local function _get_edit_crop(item)
+  if not item then return { CropLeft = 0.0, CropRight = 0.0, CropTop = 0.0, CropBottom = 0.0 } end
+  local function gp(k)
+    local ok, v = pcall(function() return item:GetProperty(k) end)
+    if ok and type(v) == "number" then return v end
+    return 0.0
+  end
+  return {
+    CropLeft = gp("CropLeft"),
+    CropRight = gp("CropRight"),
+    CropTop = gp("CropTop"),
+    CropBottom = gp("CropBottom"),
+  }
+end
+
+local function _has_edit_crop(crop)
+  if type(crop) ~= "table" then return false end
+  return (crop.CropLeft or 0) > 0.05
+    or (crop.CropRight or 0) > 0.05
+    or (crop.CropTop or 0) > 0.05
+    or (crop.CropBottom or 0) > 0.05
+end
+
+local function _set_edit_crop(item, crop)
+  if not item or type(crop) ~= "table" then return end
+  if crop.CropLeft ~= nil then pcall(function() item:SetProperty("CropLeft", crop.CropLeft) end) end
+  if crop.CropRight ~= nil then pcall(function() item:SetProperty("CropRight", crop.CropRight) end) end
+  if crop.CropTop ~= nil then pcall(function() item:SetProperty("CropTop", crop.CropTop) end) end
+  if crop.CropBottom ~= nil then pcall(function() item:SetProperty("CropBottom", crop.CropBottom) end) end
+end
+
+local function _delete_tagged_sfx_clips(tl, sfx_tag, preferred_track_idx)
+  if not tl or not sfx_tag or #tostring(sfx_tag) == 0 then return 0 end
+  local needle = tostring(sfx_tag)
+  local a_count = math.max(0, math.floor(safe_num(tl:GetTrackCount("audio"), 0)))
+  local removed = 0
+
+  local tracks_to_check = {}
+  if preferred_track_idx and preferred_track_idx >= 1 and preferred_track_idx <= a_count then
+    tracks_to_check[#tracks_to_check + 1] = preferred_track_idx
+  end
+  for t_idx = 1, a_count do
+    if t_idx ~= preferred_track_idx then
+      tracks_to_check[#tracks_to_check + 1] = t_idx
+    end
+  end
+
+  for _, t_idx in ipairs(tracks_to_check) do
+    local a_items = tl:GetItemListInTrack("audio", t_idx) or {}
+    local to_delete = {}
+    for _, ait in ipairs(a_items) do
+      local ok_n, nm = pcall(function() return ait:GetName() end)
+      if ok_n and nm and tostring(nm):find(needle, 1, true) then
+        to_delete[#to_delete + 1] = ait
+      end
+    end
+    if #to_delete > 0 then
+      local ok_del, del_res = pcall(function() return tl:DeleteClips(to_delete, false) end)
+      if ok_del and del_res then
+        removed = removed + #to_delete
+      end
+    end
+  end
+  return removed
+end
+
+local function _build_smooth_kf_table(pairs_list, render_start)
+  local kf = {}
+  local n = #pairs_list
+  for i = 1, n do
+    local f_off = math.floor(safe_num(pairs_list[i][1], 0) + 0.5)
+    local val = safe_num(pairs_list[i][2], 0.0)
+    local f = render_start + f_off
+    local entry = { val }
+    if i > 1 then
+      local prev_f = render_start + math.floor(safe_num(pairs_list[i - 1][1], 0) + 0.5)
+      local span_l = math.max(0, f - prev_f)
+      entry.LH = { -span_l * 0.35, 0.0 }
+    end
+    if i < n then
+      local next_f = render_start + math.floor(safe_num(pairs_list[i + 1][1], 0) + 0.5)
+      local span_r = math.max(0, next_f - f)
+      entry.RH = { span_r * 0.35, 0.0 }
+    end
+    kf[f] = entry
+  end
+  return kf
+end
+
+local function _apply_bezier_keyframes(comp, tool, input_name, pairs_list, render_start)
+  if not pairs_list or #pairs_list == 0 then return true end
+  local kf_table = _build_smooth_kf_table(pairs_list, render_start)
+  local ok_sp = pcall(function()
+    local sp = comp:BezierSpline()
+    if not sp then error("BezierSpline nil") end
+    tool[input_name] = sp
+    sp:SetKeyFrames(kf_table)
+  end)
+  if ok_sp then return true end
+  -- Fallback: per-frame SetInput
+  local ok_fb = pcall(function()
+    for _, pair in ipairs(pairs_list) do
+      local f = render_start + math.floor(safe_num(pair[1], 0) + 0.5)
+      local v = safe_num(pair[2], 0.0)
+      tool:SetInput(input_name, v, f)
+    end
+  end)
+  return ok_fb
+end
+
+local function _apply_center_keyframes(comp, xf, cx_pairs, cy_pairs, render_start)
+  local has_x = type(cx_pairs) == "table" and #cx_pairs > 0
+  local has_y = type(cy_pairs) == "table" and #cy_pairs > 0
+  if not has_x and not has_y then
+    pcall(function() xf:SetInput("Center", { 0.5, 0.5 }) end)
+    return true
+  end
+
+  local ok_xy = pcall(function()
+    local xy = comp:XYPath()
+    if not xy then error("XYPath nil") end
+    xf.Center = xy
+    if has_x then
+      local spx = comp:BezierSpline()
+      if spx then
+        xy.X = spx
+        spx:SetKeyFrames(_build_smooth_kf_table(cx_pairs, render_start))
+      end
+    else
+      xy:SetInput("X", 0.5)
+    end
+    if has_y then
+      local spy = comp:BezierSpline()
+      if spy then
+        xy.Y = spy
+        spy:SetKeyFrames(_build_smooth_kf_table(cy_pairs, render_start))
+      end
+    else
+      xy:SetInput("Y", 0.5)
+    end
+  end)
+  if ok_xy then return true end
+
+  -- Fallback: sample combined frames via SetInput("Center", {x, y}, frame)
+  local frame_set = {}
+  local x_map, y_map = {}, {}
+  if has_x then
+    for _, p in ipairs(cx_pairs) do
+      local f = math.floor(safe_num(p[1], 0) + 0.5)
+      frame_set[f] = true
+      x_map[f] = safe_num(p[2], 0.5)
+    end
+  end
+  if has_y then
+    for _, p in ipairs(cy_pairs) do
+      local f = math.floor(safe_num(p[1], 0) + 0.5)
+      frame_set[f] = true
+      y_map[f] = safe_num(p[2], 0.5)
+    end
+  end
+  local sorted_f = {}
+  for f, _ in pairs(frame_set) do sorted_f[#sorted_f + 1] = f end
+  table.sort(sorted_f)
+  local last_x, last_y = 0.5, 0.5
+  for _, f in ipairs(sorted_f) do
+    if x_map[f] ~= nil then last_x = x_map[f] end
+    if y_map[f] ~= nil then last_y = y_map[f] end
+    pcall(function() xf:SetInput("Center", { last_x, last_y }, render_start + f) end)
+  end
+  return true
+end
+
+local function handle_get_image_anim_context(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local a_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+
+  local tc = safe_str(tl:GetCurrentTimecode(), "")
+  local cur_frame = _timecode_to_frames(tc, tl_fps) or tl_start_frame
+  local playhead_sec = math.max(0.0, (cur_frame - tl_start_frame) / tl_fps)
+
+  local cur_vid_item = nil
+  local ok_cv, cv = pcall(function() return tl:GetCurrentVideoItem() end)
+  if ok_cv and cv then cur_vid_item = cv end
+  local cur_vid_start = cur_vid_item and safe_num(cur_vid_item:GetStart(), -999999) or -999999
+  local cur_vid_name = cur_vid_item and safe_str(cur_vid_item:GetName(), "") or ""
+
+  local clips = json.arr({})
+  local active_clip = nil
+
+  for t_idx = 1, v_count do
+    local v_items = tl:GetItemListInTrack("video", t_idx) or {}
+    for idx, it in ipairs(v_items) do
+      local mpi = it:GetMediaPoolItem()
+      local props = mpi and mpi:GetClipProperty() or {}
+      if type(props) ~= "table" then props = {} end
+      local file_path = safe_str(props["File Path"], "")
+      local s_frame = math.floor(safe_num(it:GetStart(), tl_start_frame) + 0.5)
+      local e_frame = math.floor(safe_num(it:GetEnd(), tl_start_frame) + 0.5)
+      local dur_frames = math.max(1, e_frame - s_frame)
+      local under_ph = (cur_frame >= s_frame and cur_frame < e_frame)
+
+      local comp_count = 0
+      local has_dk = false
+      local has_ia = false
+      local applied_preset = nil
+      local applied_sfx_tag = nil
+      local applied_sfx_track = nil
+
+      local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+      if ok_cc and type(cc) == "number" then comp_count = cc end
+      if comp_count > 0 then
+        local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
+        if ok_c and comp then
+          if _find_fusion_tool_by_id(comp, "DeltaKeyer") ~= nil then has_dk = true end
+          local ok_xf, xf_tool = pcall(function() return comp:FindTool("SilenceCut_ImgAnim_XF") end)
+          if ok_xf and xf_tool then has_ia = true end
+          local ok_m, meta = pcall(function() return comp:GetData("SilenceCut.ImgAnim.Meta") end)
+          if ok_m and type(meta) == "table" then
+            applied_preset = meta.preset_id
+            applied_sfx_tag = meta.sfx_tag
+            applied_sfx_track = meta.sfx_track
+          end
+        end
+      end
+
+      local tf = _get_edit_transform(it) or {}
+      local cr = _get_edit_crop(it)
+      local clip_name = safe_str(it:GetName(), "Clip " .. idx)
+
+      local entry = {
+        track_index = t_idx,
+        clip_index = idx - 1,
+        name = clip_name,
+        file_path = file_path,
+        tl_start = (s_frame - tl_start_frame) / tl_fps,
+        tl_end = (e_frame - tl_start_frame) / tl_fps,
+        tl_start_frame = s_frame - tl_start_frame,
+        tl_end_frame = e_frame - tl_start_frame,
+        duration_frames = dur_frames,
+        is_under_playhead = under_ph,
+        has_fusion_comp = comp_count > 0,
+        has_delta_keyer = has_dk,
+        has_image_anim = has_ia,
+        applied_preset_id = applied_preset,
+        applied_sfx_tag = applied_sfx_tag,
+        applied_sfx_track = applied_sfx_track,
+        edit_transform = {
+          zoom_x = tf.ZoomX or 1.0,
+          zoom_y = tf.ZoomY or 1.0,
+          pan = tf.Pan or 0.0,
+          tilt = tf.Tilt or 0.0,
+          crop_left = cr.CropLeft or 0.0,
+          crop_right = cr.CropRight or 0.0,
+          crop_top = cr.CropTop or 0.0,
+          crop_bottom = cr.CropBottom or 0.0,
+        },
+      }
+      clips[#clips + 1] = entry
+
+      if cur_vid_item and s_frame == math.floor(cur_vid_start + 0.5) and clip_name == cur_vid_name then
+        active_clip = entry
+      elseif under_ph and (active_clip == nil or t_idx >= active_clip.track_index) then
+        active_clip = entry
+      end
+    end
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    timeline_width = tl_width,
+    timeline_height = tl_height,
+    video_track_count = v_count,
+    audio_track_count = a_count,
+    playhead_sec = playhead_sec,
+    playhead_frame = math.max(0, cur_frame - tl_start_frame),
+    active_clip = active_clip,
+    clips = clips,
+  }
+end
+
+local function handle_export_image_anim_still(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local clip_idx = math.max(0, math.floor(safe_num(payload.clipIndex, 0)))
+  local sample_sec = math.max(0.0, safe_num(payload.sampleTimeSec, 0.0))
+  local out_path = safe_str(payload.outPath, "")
+  if #out_path == 0 then error("outPath is required.") end
+
+  local orig_tc = safe_str(tl:GetCurrentTimecode(), "")
+  local orig_enabled = {}
+  for i = 1, v_count do
+    local ok_e, en = pcall(function() return tl:GetIsTrackEnabled("video", i) end)
+    orig_enabled[i] = (not ok_e) or (en ~= false)
+  end
+
+  local target_frame = tl_start_frame + math.floor(sample_sec * tl_fps + 0.5)
+  local target_tc = _frames_to_timecode(target_frame, tl_fps)
+  local exported = false
+
+  pcall(function()
+    pcall(function() tl:SetCurrentTimecode(target_tc) end)
+    for i = 1, v_count do
+      pcall(function() tl:SetTrackEnable("video", i, i == track_idx) end)
+    end
+    wait_sec(0.12)
+    local ok_ex, res_ex = pcall(function() return proj:ExportCurrentFrameAsStill(out_path) end)
+    exported = (ok_ex and res_ex == true)
+  end)
+
+  for i = 1, v_count do
+    pcall(function() tl:SetTrackEnable("video", i, orig_enabled[i]) end)
+  end
+  if #orig_tc > 0 then
+    pcall(function() tl:SetCurrentTimecode(orig_tc) end)
+  end
+
+  return {
+    exported = exported,
+    sample_timecode = target_tc,
+    track_index = track_idx,
+    clip_index = clip_idx,
+  }
+end
+
+local function handle_apply_image_anim(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local clip_idx = math.max(0, math.floor(safe_num(payload.clipIndex, 0)))
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local item = v_items[clip_idx + 1]
+  if not item then
+    error("Clip index " .. tostring(clip_idx) .. " not found on Track V" .. tostring(track_idx))
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.fps, 24.0))
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+
+  local base_comp_path = safe_str(payload.baseCompPath, "")
+  local export_comp_path = safe_str(payload.exportCompPath, "")
+  local preset_id = safe_str(payload.presetId, "pop_up")
+  local anim = type(payload.animation) == "table" and payload.animation or {}
+  local kfs = type(anim.keyframes) == "table" and anim.keyframes or {}
+  local sfx = type(payload.sfx) == "table" and payload.sfx or {}
+
+  -- Remove any previously linked SFX clip before re-applying
+  local removed_old_sfx = 0
+  local ok_cc0, cc0 = pcall(function() return item:GetFusionCompCount() end)
+  if ok_cc0 and type(cc0) == "number" and cc0 > 0 then
+    local ok_c0, c0 = pcall(function() return item:GetFusionCompByIndex(1) end)
+    if ok_c0 and c0 then
+      local ok_m0, old_meta = pcall(function() return c0:GetData("SilenceCut.ImgAnim.Meta") end)
+      if ok_m0 and type(old_meta) == "table" and old_meta.sfx_tag then
+        removed_old_sfx = _delete_tagged_sfx_clips(tl, old_meta.sfx_tag, old_meta.sfx_track)
+      end
+    end
+  end
+
+  -- Prime/reuse Fusion comp WITHOUT touching DeltaKeyer or Frame & Mask nodes
+  local comp, primed_method = _ensure_active_fusion_comp(item, base_comp_path, export_comp_path, true)
+  if not comp then
+    error("Could not access or create Fusion comp for clip: " .. safe_str(item:GetName(), ""))
+  end
+
+  local render_start = 0
+  local ok_ca, cattrs = pcall(function() return comp:GetAttrs() end)
+  if ok_ca and type(cattrs) == "table" then
+    local rs = cattrs.COMPN_RenderStart or cattrs.COMPN_GlobalStart
+    if type(rs) == "number" then render_start = math.floor(rs + 0.5) end
+  end
+
+  -- Preserve Edit-page Crop by converting it into an upstream Fusion RectangleMask
+  -- so animated motion never clips against static Edit-page crop walls!
+  local saved_crop = nil
+  local ok_sc, prev_crop = pcall(function() return comp:GetData("SilenceCut.ImgAnim.OrigEditCrop") end)
+  if ok_sc and type(prev_crop) == "table" and _has_edit_crop(prev_crop) then
+    saved_crop = prev_crop
+  else
+    local cur_crop = _get_edit_crop(item)
+    if _has_edit_crop(cur_crop) then
+      saved_crop = cur_crop
+      pcall(function() comp:SetData("SilenceCut.ImgAnim.OrigEditCrop", cur_crop) end)
+      _set_edit_crop(item, { CropLeft = 0.0, CropRight = 0.0, CropTop = 0.0, CropBottom = 0.0 })
+    end
+  end
+
+  pcall(function() comp:Lock() end)
+  local ok_build, build_err = pcall(function()
+    -- Idempotently remove only previous SilenceCut_ImgAnim_* nodes (preserves DeltaKeyer!)
+    _remove_imganim_nodes(comp)
+
+    local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+    if not media_out then error("MediaOut1 not found in Fusion comp") end
+
+    local m_in = media_out:FindMainInput(1)
+    local upstream_out = m_in and m_in:GetConnectedOutput() or nil
+    if not upstream_out then
+      local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+      if media_in then upstream_out = media_in:FindMainOutput(1) end
+    end
+    if not upstream_out then error("No upstream node found for Image Animation") end
+
+    local current_out = upstream_out
+
+    -- Optional upstream Crop Mask (from saved Edit-page Crop)
+    if saved_crop and _has_edit_crop(saved_crop) then
+      local src_w, src_h = tl_width, tl_height
+      local mpi = item:GetMediaPoolItem()
+      local props = mpi and mpi:GetClipProperty() or nil
+      if type(props) == "table" and props["Resolution"] then
+        local rw, rh = tostring(props["Resolution"]):match("(%d+)%s*[xX×]%s*(%d+)")
+        if tonumber(rw) and tonumber(rh) and tonumber(rw) > 0 and tonumber(rh) > 0 then
+          src_w, src_h = tonumber(rw), tonumber(rh)
+        end
+      end
+
+      local l_frac = math.max(0.0, math.min(0.49, (saved_crop.CropLeft or 0.0) / math.max(1, src_w)))
+      local r_frac = math.max(0.0, math.min(0.49, (saved_crop.CropRight or 0.0) / math.max(1, src_w)))
+      local t_frac = math.max(0.0, math.min(0.49, (saved_crop.CropTop or 0.0) / math.max(1, src_h)))
+      local b_frac = math.max(0.0, math.min(0.49, (saved_crop.CropBottom or 0.0) / math.max(1, src_h)))
+      local cw = math.max(0.02, 1.0 - l_frac - r_frac)
+      local ch = math.max(0.02, 1.0 - t_frac - b_frac)
+      local cx = l_frac + cw * 0.5
+      local cy = b_frac + ch * 0.5
+
+      local cmask = comp:AddTool("RectangleMask", -32768, -32768)
+      local cbg = comp:AddTool("Background", -32768, -32768)
+      local cmerge = comp:AddTool("Merge", -32768, -32768)
+      if cmask and cbg and cmerge then
+        pcall(function() cmask:SetAttrs({ TOOLS_Name = "SilenceCut_ImgAnim_CropMask" }) end)
+        pcall(function() cbg:SetAttrs({ TOOLS_Name = "SilenceCut_ImgAnim_CropBG" }) end)
+        pcall(function() cmerge:SetAttrs({ TOOLS_Name = "SilenceCut_ImgAnim_CropMerge" }) end)
+
+        pcall(function() cmask:SetInput("Center", { cx, cy }) end)
+        pcall(function() cmask:SetInput("Width", cw) end)
+        pcall(function() cmask:SetInput("Height", ch) end)
+        pcall(function() cmask:SetInput("SoftEdge", 0.0005) end)
+
+        pcall(function() cbg:SetInput("UseFrameFormatSettings", 0) end)
+        pcall(function() cbg:SetInput("Width", src_w) end)
+        pcall(function() cbg:SetInput("Height", src_h) end)
+        pcall(function() cbg:SetInput("TopLeftRed", 0.0) end)
+        pcall(function() cbg:SetInput("TopLeftGreen", 0.0) end)
+        pcall(function() cbg:SetInput("TopLeftBlue", 0.0) end)
+        pcall(function() cbg:SetInput("TopLeftAlpha", 0.0) end)
+
+        cmerge:FindMainInput(1):ConnectTo(cbg:FindMainOutput(1))
+        cmerge:FindMainInput(2):ConnectTo(current_out)
+        local cm_in = _find_tool_input(cmerge, "EffectMask")
+        if cm_in then cm_in:ConnectTo(cmask:FindMainOutput(1)) end
+        current_out = cmerge:FindMainOutput(1)
+      end
+    end
+
+    -- Core GPU-accelerated Transform node
+    local xf = comp:AddTool("Transform", -32768, -32768)
+    if not xf then error("Failed to add SilenceCut_ImgAnim_XF") end
+    pcall(function() xf:SetAttrs({ TOOLS_Name = "SilenceCut_ImgAnim_XF" }) end)
+    xf:FindMainInput(1):ConnectTo(current_out)
+
+    pcall(function() xf:SetInput("Edges", 0) end)
+    pcall(function() xf:SetInput("Pivot", { 0.5, 0.5 }) end)
+
+    local use_aspect = (anim.use_size_and_aspect ~= false)
+    pcall(function() xf:SetInput("UseSizeAndAspect", use_aspect and 1 or 0) end)
+
+    if anim.motion_blur == true then
+      pcall(function() xf:SetInput("MotionBlur", 1) end)
+      pcall(function() xf:SetInput("Quality", 4) end)
+      pcall(function() xf:SetInput("ShutterAngle", 180) end)
+    else
+      pcall(function() xf:SetInput("MotionBlur", 0) end)
+    end
+
+    if use_aspect then
+      if type(kfs.size) == "table" and #kfs.size > 0 then
+        _apply_bezier_keyframes(comp, xf, "Size", kfs.size, render_start)
+      else
+        pcall(function() xf:SetInput("Size", 1.0) end)
+      end
+    else
+      if type(kfs.x_size) == "table" and #kfs.x_size > 0 then
+        _apply_bezier_keyframes(comp, xf, "XSize", kfs.x_size, render_start)
+      else
+        pcall(function() xf:SetInput("XSize", 1.0) end)
+      end
+      if type(kfs.y_size) == "table" and #kfs.y_size > 0 then
+        _apply_bezier_keyframes(comp, xf, "YSize", kfs.y_size, render_start)
+      else
+        pcall(function() xf:SetInput("YSize", 1.0) end)
+      end
+    end
+
+    _apply_center_keyframes(comp, xf, kfs.center_x, kfs.center_y, render_start)
+
+    if type(kfs.angle) == "table" and #kfs.angle > 0 then
+      _apply_bezier_keyframes(comp, xf, "Angle", kfs.angle, render_start)
+    else
+      pcall(function() xf:SetInput("Angle", 0.0) end)
+    end
+
+    current_out = xf:FindMainOutput(1)
+
+    -- Optional Opacity / Glitch Flicker via BrightnessContrast (Gain on RGBA)
+    if type(kfs.opacity) == "table" and #kfs.opacity > 0 then
+      local fade = comp:AddTool("BrightnessContrast", -32768, -32768)
+      if fade then
+        pcall(function() fade:SetAttrs({ TOOLS_Name = "SilenceCut_ImgAnim_Fade" }) end)
+        fade:FindMainInput(1):ConnectTo(current_out)
+        pcall(function() fade:SetInput("Alpha", 1) end)
+        pcall(function() fade:SetInput("Red", 1) end)
+        pcall(function() fade:SetInput("Green", 1) end)
+        pcall(function() fade:SetInput("Blue", 1) end)
+        _apply_bezier_keyframes(comp, fade, "Gain", kfs.opacity, render_start)
+        current_out = fade:FindMainOutput(1)
+      end
+    end
+
+    m_in:ConnectTo(current_out)
+  end)
+  pcall(function() comp:Unlock() end)
+
+  if not ok_build then
+    error("Failed to build Image Animation nodes: " .. tostring(build_err))
+  end
+
+  -- Place synced, zero-silence SFX clip on target audio track
+  local sfx_placed = false
+  local sfx_tag = safe_str(sfx.tag, "")
+  local sfx_track = math.max(1, math.floor(safe_num(sfx.audioTrackIndex, 3)))
+  if sfx.enabled == true and #safe_str(sfx.wavPath, "") > 0 then
+    local wav_path = safe_str(sfx.wavPath, "")
+    local prev_folder = nil
+    pcall(function() prev_folder = mp:GetCurrentFolder() end)
+    local sfx_bin = _find_or_create_bin(mp, "SilenceCut_ImgAnim_SFX")
+    if sfx_bin then pcall(function() mp:SetCurrentFolder(sfx_bin) end) end
+
+    local cur_a = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+    while cur_a < sfx_track do
+      local ok_add, added = pcall(function() return tl:AddTrack("audio", "stereo") end)
+      if not ok_add or not added then pcall(function() tl:AddTrack("audio") end) end
+      cur_a = cur_a + 1
+    end
+
+    -- Ensure target audio track is enabled so SFX is never silently placed on a disabled track
+    pcall(function() tl:SetTrackEnable("audio", sfx_track, true) end)
+
+    local imported = mp:ImportMedia({ wav_path }) or {}
+    local mpi = imported[1]
+    if not mpi then
+      local _, by_path = collect_media_lookup(mp, tl)
+      mpi = by_path[wav_path]
+    end
+    if mpi then
+      local start_sec = math.max(0.0, safe_num(sfx.startSec, 0.0))
+      local rec_frame = tl_start_frame + math.floor(start_sec * tl_fps + 0.5)
+      -- Primary: omit startFrame/endFrame so Resolve appends the full pre-trimmed 48 kHz WAV
+      -- without frame-rounding truncation on short 120ms pops
+      local clip_info_full = {
+        mediaPoolItem = mpi,
+        mediaType = 2,
+        trackIndex = sfx_track,
+        recordFrame = rec_frame,
+      }
+      local ok_app, app_items = pcall(function() return mp:AppendToTimeline({ clip_info_full }) end)
+      local placed_item = (ok_app and type(app_items) == "table" and app_items[1]) and app_items[1] or nil
+      local used_fallback = false
+      local end_frame = 0
+      if not placed_item then
+        used_fallback = true
+        local dur_ms = safe_num(sfx.durationMs, 300)
+        end_frame = math.max(2, math.ceil((dur_ms / 1000.0) * tl_fps))
+        local clip_info_fb = {
+          mediaPoolItem = mpi,
+          mediaType = 2,
+          trackIndex = sfx_track,
+          recordFrame = rec_frame,
+          startFrame = 0,
+          endFrame = end_frame,
+        }
+        ok_app, app_items = pcall(function() return mp:AppendToTimeline({ clip_info_fb }) end)
+        placed_item = (ok_app and type(app_items) == "table" and app_items[1]) and app_items[1] or nil
+      end
+      if placed_item then
+        sfx_placed = true
+        pcall(function() placed_item:SetClipEnabled(true) end)
+      end
+      http_request("POST", "/bridge/debug", {
+        event = "apply_image_anim_sfx",
+        wav_path = wav_path,
+        sfx_track = sfx_track,
+        rec_frame = rec_frame,
+        used_fallback = used_fallback,
+        end_frame = end_frame,
+        sfx_placed = sfx_placed,
+      })
+    end
+
+    if prev_folder then pcall(function() mp:SetCurrentFolder(prev_folder) end) end
+  end
+
+  pcall(function()
+    comp:SetData("SilenceCut.ImgAnim.Meta", {
+      preset_id = preset_id,
+      sfx_tag = sfx_placed and sfx_tag or "",
+      sfx_track = sfx_placed and sfx_track or 0,
+    })
+  end)
+
+  return {
+    applied = true,
+    primed_method = primed_method,
+    preset_id = preset_id,
+    sfx_placed = sfx_placed,
+    sfx_tag = sfx_placed and sfx_tag or "",
+    sfx_track = sfx_placed and sfx_track or 0,
+    removed_old_sfx = removed_old_sfx,
+    crop_preserved = (saved_crop ~= nil),
+  }
+end
+
+local function handle_remove_image_anim(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local clip_idx = math.max(0, math.floor(safe_num(payload.clipIndex, 0)))
+  local pref_audio = math.floor(safe_num(payload.audioTrackIndex, 0))
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local item = v_items[clip_idx + 1]
+  if not item then
+    error("Clip index " .. tostring(clip_idx) .. " not found on Track V" .. tostring(track_idx))
+  end
+
+  local removed_nodes = 0
+  local removed_sfx = 0
+  local restored_crop = false
+
+  local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
+  if ok_cc and type(cc) == "number" and cc > 0 then
+    for ci = 1, cc do
+      local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(ci) end)
+      if ok_g and comp then
+        local ok_m, meta = pcall(function() return comp:GetData("SilenceCut.ImgAnim.Meta") end)
+        if ok_m and type(meta) == "table" and meta.sfx_tag and #tostring(meta.sfx_tag) > 0 then
+          local trk = (meta.sfx_track and meta.sfx_track >= 1) and meta.sfx_track or pref_audio
+          removed_sfx = removed_sfx + _delete_tagged_sfx_clips(tl, meta.sfx_tag, trk)
+        end
+
+        pcall(function() comp:Lock() end)
+        local ok_r, cnt = pcall(_remove_imganim_nodes, comp)
+        pcall(function() comp:Unlock() end)
+        if ok_r and type(cnt) == "number" then
+          removed_nodes = removed_nodes + cnt
+        end
+
+        local ok_cr, orig_crop = pcall(function() return comp:GetData("SilenceCut.ImgAnim.OrigEditCrop") end)
+        if ok_cr and type(orig_crop) == "table" then
+          _set_edit_crop(item, orig_crop)
+          pcall(function() comp:SetData("SilenceCut.ImgAnim.OrigEditCrop", nil) end)
+          restored_crop = true
+        end
+
+        pcall(function() comp:SetData("SilenceCut.ImgAnim.Meta", nil) end)
+      end
+    end
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    clip_index = clip_idx,
+    removed_nodes = removed_nodes,
+    removed_sfx_clips = removed_sfx,
+    restored_crop = restored_crop,
+  }
+end
+
+local function handle_apply_auto_images(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("Active project, MediaPool, or timeline unavailable.")
+  end
+
+  local clips = payload.clips or {}
+  if #clips == 0 then error("clips is empty.") end
+
+  local bin_name = safe_str(payload.binName, "SilenceCut_Images")
+  if #bin_name == 0 then bin_name = "SilenceCut_Images" end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timelineFps, 24.0))
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local v_track_idx = math.max(2, math.floor(safe_num(payload.videoTrackIndex, 3)))
+  local add_markers = (payload.addMarkers == true)
+  local apply_dk = (payload.applyDeltaKeyer == true)
+  local base_comp_path = safe_str(payload.baseCompPath, "")
+  local export_comp_path = safe_str(payload.exportCompPath, "")
+  local key_rgb = type(payload.chromaKeyRgb) == "table" and payload.chromaKeyRgb or { 0.0, 0.6941, 0.251 }
+  local key_r = safe_num(key_rgb[1], 0.0)
+  local key_g = safe_num(key_rgb[2], 0.6941)
+  local key_b = safe_num(key_rgb[3], 0.251)
+
+  local prev_folder = nil
+  pcall(function() prev_folder = mp:GetCurrentFolder() end)
+  local img_bin = _find_or_create_bin(mp, bin_name)
+  if img_bin then
+    pcall(function() mp:SetCurrentFolder(img_bin) end)
+  end
+
+  -- Ensure target video track exists and is enabled
+  local cur_v_tracks = safe_num(tl:GetTrackCount("video"), 1)
+  while cur_v_tracks < v_track_idx do
+    pcall(function() tl:AddTrack("video") end)
+    cur_v_tracks = cur_v_tracks + 1
+  end
+  pcall(function() tl:SetTrackEnable("video", v_track_idx, true) end)
+
+  -- Optionally clear existing clips on the target video track
+  local removed_prev = 0
+  if payload.replaceExisting == true then
+    local existing_v = tl:GetItemListInTrack("video", v_track_idx) or {}
+    if #existing_v > 0 then
+      local ok_del, deleted = pcall(function() return tl:DeleteClips(existing_v, false) end)
+      if ok_del and deleted then
+        removed_prev = #existing_v
+      end
+    end
+  end
+
+  local _, by_path = collect_media_lookup(mp, tl)
+  local placed_images = 0
+  local deltakeyer_applied = 0
+  local markers_added = 0
+  local missing = 0
+  local failed = 0
+
+  for _, clip in ipairs(clips) do
+    local file_path = safe_str(clip.filePath, "")
+    local mpi = (#file_path > 0) and by_path[file_path] or nil
+    if not mpi and #file_path > 0 then
+      local imported = mp:ImportMedia({ file_path }) or {}
+      if imported[1] then
+        mpi = imported[1]
+        by_path[file_path] = mpi
+      end
+    end
+
+    if mpi then
+      -- Hard cap at 5.0 seconds per user preference
+      local dur_sec = math.min(5.0, math.max(0.05, safe_num(clip.durationSec, 2.0)))
+      local desired_frames = math.max(2, math.floor(dur_sec * tl_fps + 0.5))
+      local end_frame = math.max(1, desired_frames - 1)
+
+      -- Respect still's imported MediaPool frame ceiling if present
+      local ok_props, props = pcall(function() return mpi:GetClipProperty() end)
+      if ok_props and type(props) == "table" then
+        local max_frames = safe_num(props["Frames"], 0)
+        if max_frames > 1 and end_frame > (math.floor(max_frames) - 1) then
+          end_frame = math.max(1, math.floor(max_frames) - 1)
+        end
+      end
+
+      local offset_sec = math.max(0.0, safe_num(clip.offsetSec, 0.0))
+      local rec_frame = tl_start_frame + math.floor(offset_sec * tl_fps + 0.5)
+
+      local v_info = {
+        mediaPoolItem = mpi,
+        mediaType = 1,
+        trackIndex = v_track_idx,
+        recordFrame = rec_frame,
+        startFrame = 0,
+        endFrame = end_frame,
+      }
+      local ok_v, items_v = pcall(function() return mp:AppendToTimeline({ v_info }) end)
+      local placed_item = (ok_v and type(items_v) == "table" and items_v[1]) and items_v[1] or nil
+      if placed_item then
+        placed_images = placed_images + 1
+        pcall(function() placed_item:SetClipEnabled(true) end)
+
+        -- Optional native Fusion DeltaKeyer wiring (Mode B)
+        if apply_dk then
+          local comp = _ensure_active_fusion_comp(placed_item, base_comp_path, export_comp_path, true)
+          if comp then
+            pcall(function() comp:Lock() end)
+            local ok_dk = pcall(function()
+              local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+              if not media_out then error("MediaOut1 not found") end
+              local m_in = media_out:FindMainInput(1)
+              local upstream_out = m_in and m_in:GetConnectedOutput() or nil
+              if not upstream_out then
+                local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+                if media_in then upstream_out = media_in:FindMainOutput(1) end
+              end
+              if not upstream_out then error("MediaIn1 not found") end
+
+              local dk = comp:FindTool("SilenceCut_AutoImg_DeltaKeyer") or _find_fusion_tool_by_id(comp, "DeltaKeyer")
+              if not dk then
+                dk = comp:AddTool("DeltaKeyer", -32768, -32768)
+                if not dk then error("Failed to add DeltaKeyer") end
+                pcall(function() dk:SetAttrs({ TOOLS_Name = "SilenceCut_AutoImg_DeltaKeyer" }) end)
+                local dk_in = dk:FindMainInput(1)
+                if dk_in then dk_in:ConnectTo(upstream_out) end
+                if m_in then m_in:ConnectTo(dk:FindMainOutput(1)) end
+              end
+              pcall(function() dk:SetInput("BackgroundRed", key_r) end)
+              pcall(function() dk:SetInput("BackgroundGreen", key_g) end)
+              pcall(function() dk:SetInput("BackgroundBlue", key_b) end)
+            end)
+            pcall(function() comp:Unlock() end)
+            if ok_dk then
+              deltakeyer_applied = deltakeyer_applied + 1
+            end
+          end
+        end
+
+        if add_markers then
+          local frame_off = math.max(0, rec_frame - tl_start_frame)
+          local m_name = "Img: " .. safe_str(clip.title, "Image")
+          local note_parts = {}
+          local c_mode = safe_str(clip.mode, "")
+          local c_anim = safe_str(clip.animPreset, "")
+          local c_cue = safe_str(clip.spokenCue, "")
+          if #c_mode > 0 then note_parts[#note_parts + 1] = c_mode end
+          if #c_anim > 0 then note_parts[#note_parts + 1] = "anim:" .. c_anim end
+          if #c_cue > 0 then note_parts[#note_parts + 1] = c_cue end
+          local m_note = table.concat(note_parts, " | ")
+          local ok_m, added_m = pcall(function() return tl:AddMarker(frame_off, "Green", m_name, m_note, 1) end)
+          if ok_m and added_m then
+            markers_added = markers_added + 1
+          end
+        end
+      else
+        failed = failed + 1
+        http_request("POST", "/bridge/debug", {
+          event = "apply_auto_images_append_failed",
+          file = file_path,
+          track_idx = v_track_idx,
+          rec_frame = rec_frame,
+          end_frame = end_frame,
+        })
+      end
+    else
+      missing = missing + 1
+    end
+    wait_sec(0.01)
+  end
+
+  if prev_folder then
+    pcall(function() mp:SetCurrentFolder(prev_folder) end)
+  end
+
+  if placed_images == 0 then
+    error("AppendToTimeline failed for all Auto Images on Track V" .. tostring(v_track_idx))
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    bin_name = bin_name,
+    video_track_index = v_track_idx,
+    requested_clips = #clips,
+    placed_clips = placed_images,
+    deltakeyer_applied = deltakeyer_applied,
+    markers_added = markers_added,
+    removed_previous = removed_prev,
+    missing_files = missing,
+    failed_clips = failed,
+    timeline_start_frame = tl_start_frame,
+    timeline_fps = tl_fps,
+  }
+end
+
 local _MUTATING_ACTIONS = {
   create_cut_timeline = true,
+  duplicate_timeline = true,
+  close_timeline_gaps = true,
+  import_timeline_otio = true,
   insert_captions = true,
   apply_sfx = true,
   apply_bgm = true,
   apply_voice = true,
   apply_markings = true,
   apply_broll = true,
+  apply_auto_images = true,
   apply_audio_fx = true,
   apply_native_transitions = true,
   apply_overlay_transitions = true,
@@ -3605,6 +5909,10 @@ local _MUTATING_ACTIONS = {
   remove_dynamic_zoom = true,
   apply_frame_mask = true,
   remove_frame_mask = true,
+  apply_image_anim = true,
+  remove_image_anim = true,
+  apply_audio_master = true,
+  clean_project = true,
 }
 
 local function _save_current_project()
@@ -3621,12 +5929,28 @@ end
 local function _run_action(action, payload)
   if action == "get_timeline_snapshot" then
     return handle_get_timeline_snapshot(payload)
+  elseif action == "get_full_timeline_inspect" then
+    return handle_get_full_timeline_inspect(payload)
   elseif action == "get_audio_track_snapshot" then
     return handle_get_audio_track_snapshot(payload)
+  elseif action == "get_all_audio_tracks_snapshot" then
+    return handle_get_all_audio_tracks_snapshot(payload)
   elseif action == "get_playhead_info" then
     return handle_get_playhead_info()
+  elseif action == "get_speed_context" then
+    return handle_get_speed_context(payload)
+  elseif action == "export_timeline_audio" then
+    return handle_export_timeline_audio(payload)
+  elseif action == "export_timeline_otio" then
+    return handle_export_timeline_otio(payload)
+  elseif action == "import_timeline_otio" then
+    return handle_import_timeline_otio(payload)
   elseif action == "create_cut_timeline" then
     return handle_create_cut_timeline(payload)
+  elseif action == "duplicate_timeline" then
+    return handle_duplicate_timeline(payload)
+  elseif action == "close_timeline_gaps" then
+    return handle_close_timeline_gaps(payload)
   elseif action == "insert_captions" then
     return handle_insert_captions(payload)
   elseif action == "apply_sfx" then
@@ -3639,6 +5963,8 @@ local function _run_action(action, payload)
     return handle_apply_markings(payload)
   elseif action == "apply_broll" then
     return handle_apply_broll(payload)
+  elseif action == "apply_auto_images" then
+    return handle_apply_auto_images(payload)
   elseif action == "apply_audio_fx" then
     return handle_apply_audio_fx(payload)
   elseif action == "apply_native_transitions" then
@@ -3665,6 +5991,20 @@ local function _run_action(action, payload)
     return handle_remove_frame_mask(payload)
   elseif action == "export_frame_mask_stills" then
     return handle_export_frame_mask_stills(payload)
+  elseif action == "get_image_anim_context" then
+    return handle_get_image_anim_context(payload)
+  elseif action == "export_image_anim_still" then
+    return handle_export_image_anim_still(payload)
+  elseif action == "apply_image_anim" then
+    return handle_apply_image_anim(payload)
+  elseif action == "remove_image_anim" then
+    return handle_remove_image_anim(payload)
+  elseif action == "apply_audio_master" then
+    return handle_apply_audio_master(payload)
+  elseif action == "inspect_project_cleanup" then
+    return handle_inspect_project_cleanup()
+  elseif action == "clean_project" then
+    return handle_clean_project(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end
