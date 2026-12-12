@@ -10,6 +10,7 @@ import {
   Shuffle,
   Sparkles,
   Square,
+  Sun,
   Volume2,
   Zap,
 } from "lucide-react";
@@ -19,13 +20,15 @@ import {
   fetchTimelineCuts,
   fetchTransitionPresets,
   previewTransitionSfx,
+  type CutDetectionMode,
+  type FlashDirection,
   type TimelineCutPoint,
+  type TransitionApplyResponse,
   type TransitionAutoMode,
   type TransitionPresetId,
   type TransitionPresetInfo,
   type TransitionResolution,
   type TransitionSfxId,
-  type TransitionApplyResponse,
 } from "../transitionsApi";
 
 interface TransitionsPanelProps {
@@ -38,10 +41,39 @@ interface TransitionsPanelProps {
   onRefreshHealth: () => void;
 }
 
+const FLASH_COLOR_PRESETS: Array<{ label: string; hex: string }> = [
+  { label: "Blue Flashlight", hex: "#38BDF8" },
+  { label: "Ice Cyan", hex: "#00E5FF" },
+  { label: "Pure White", hex: "#FFFFFF" },
+  { label: "Warm Gold", hex: "#F59E0B" },
+  { label: "Electric Violet", hex: "#A855F7" },
+];
+
+const FLASH_DIRECTIONS: Array<{ id: FlashDirection; label: string }> = [
+  { id: "bottom_to_top", label: "↑ Bottom → Top" },
+  { id: "top_to_bottom", label: "↓ Top → Bottom" },
+  { id: "full_bloom", label: "✦ Full Bloom" },
+  { id: "left_to_right", label: "→ Left → Right" },
+  { id: "right_to_left", label: "← Right → Left" },
+];
+
 function fmtSec(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = (sec % 60).toFixed(2).padStart(5, "0");
   return `${m}:${s}`;
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return [r, g, b];
+    }
+  }
+  return [56, 189, 248];
 }
 
 export function TransitionsPanel({
@@ -55,11 +87,12 @@ export function TransitionsPanel({
 }: TransitionsPanelProps) {
   const [presets, setPresets] = useState<TransitionPresetInfo[]>([]);
   const [tierFilter, setTierFilter] = useState<"all" | "overlay" | "native">("all");
-  const [selectedPresetId, setSelectedPresetId] = useState<TransitionPresetId>("whip_pan_left");
+  const [selectedPresetId, setSelectedPresetId] = useState<TransitionPresetId>("bright_flash");
 
-  // Timeline cuts state
-  const [sourceVideoTrack, setSourceVideoTrack] = useState(1);
-  const [videoTrackCount, setVideoTrackCount] = useState(1);
+  // Timeline cuts / cross-track triggers state
+  const [sourceVideoTrack, setSourceVideoTrack] = useState(2);
+  const [detectionMode, setDetectionMode] = useState<CutDetectionMode>("clip_starts");
+  const [videoTrackCount, setVideoTrackCount] = useState(2);
   const [cuts, setCuts] = useState<TimelineCutPoint[]>([]);
   const [selectedCutIndices, setSelectedCutIndices] = useState<number[]>([]);
 
@@ -80,6 +113,17 @@ export function TransitionsPanel({
   const [overlayVideoTrack, setOverlayVideoTrack] = useState(4);
   const [overlayAudioTrack, setOverlayAudioTrack] = useState(3);
 
+  // Bright Flash Light customizer state
+  const [accentHex, setAccentHex] = useState("#38BDF8");
+  const [flashDirection, setFlashDirection] = useState<FlashDirection>("bottom_to_top");
+  const [flashIntensity, setFlashIntensity] = useState(1.0);
+  const [flashSoftness, setFlashSoftness] = useState(0.55);
+
+  // Live Flash preview animation state
+  const [previewProgress, setPreviewProgress] = useState<number | null>(null);
+  const [previewFlipped, setPreviewFlipped] = useState(false);
+  const rafRef = useRef<number | null>(null);
+
   const [lastResult, setLastResult] = useState<TransitionApplyResponse | null>(null);
   const sfxAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -88,6 +132,14 @@ export function TransitionsPanel({
       .then((list) => setPresets(list))
       .catch((err) => onError(err instanceof Error ? err.message : String(err)));
   }, [onError]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
 
   const activePreset = useMemo(
     () => presets.find((p) => p.id === selectedPresetId) ?? presets[0] ?? null,
@@ -103,14 +155,18 @@ export function TransitionsPanel({
     if (!bridgeConnected) return;
     onError(null);
     try {
-      const data = await fetchTimelineCuts(sourceVideoTrack);
+      const data = await fetchTimelineCuts(sourceVideoTrack, detectionMode);
       setCuts(data.cuts);
-      setVideoTrackCount(data.video_track_count);
-      setSelectedCutIndices(data.cuts.length > 0 ? [data.cuts[0].cut_index] : []);
+      setVideoTrackCount(Math.max(2, data.video_track_count));
+      if (detectionMode === "adjacent_cuts") {
+        setSelectedCutIndices(data.cuts.length > 0 ? [data.cuts[0].cut_index] : []);
+      } else {
+        setSelectedCutIndices(data.cuts.map((c) => c.cut_index));
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     }
-  }, [bridgeConnected, sourceVideoTrack, onError]);
+  }, [bridgeConnected, sourceVideoTrack, detectionMode, onError]);
 
   useEffect(() => {
     if (bridgeConnected) {
@@ -122,6 +178,10 @@ export function TransitionsPanel({
     setSelectedPresetId(p.id);
     setDurationFrames(p.default_duration_frames);
     setOverlayDurationSec(p.default_duration_sec);
+    setAccentHex(p.accent_hex);
+    if (p.tier === "native" && detectionMode !== "adjacent_cuts") {
+      setDetectionMode("adjacent_cuts");
+    }
   };
 
   const handleAutoPick = async () => {
@@ -136,7 +196,7 @@ export function TransitionsPanel({
       });
       setSelectedCutIndices(res.selected_cut_indices);
       onSuccess(
-        `Auto-picked ${res.selected_count} of ${res.total_cuts} cuts (min ${res.min_spacing_sec}s spacing).`
+        `Auto-picked ${res.selected_count} of ${res.total_cuts} trigger points (min ${res.min_spacing_sec}s spacing).`
       );
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -156,11 +216,44 @@ export function TransitionsPanel({
       });
       if (sfxAudioRef.current) {
         sfxAudioRef.current.src = res.audio_url;
+        sfxAudioRef.current.currentTime = 0;
         await sfxAudioRef.current.play();
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handlePreviewFlashVisualAndSfx = async () => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    if (sfxStyle !== "none") {
+      void handlePreviewSfx();
+    }
+
+    const durMs = Math.max(220, overlayDurationSec * 1000);
+    const startTs = performance.now();
+    const startFlipped = previewFlipped;
+    let swapped = false;
+
+    const step = (now: number) => {
+      const u = Math.min(1, (now - startTs) / durMs);
+      setPreviewProgress(u);
+      if (u >= 0.5 && !swapped) {
+        swapped = true;
+        setPreviewFlipped(!startFlipped);
+      }
+      if (u < 1) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        setPreviewProgress(null);
+        rafRef.current = null;
+      }
+    };
+    rafRef.current = requestAnimationFrame(step);
   };
 
   const toggleCut = (cutIndex: number) => {
@@ -194,8 +287,11 @@ export function TransitionsPanel({
           resolution: overlayRes,
           sfx_style: sfxStyle,
           sfx_volume_db: sfxVolumeDb,
-          accent_hex: activePreset.accent_hex,
+          accent_hex: accentHex,
           seed: 42,
+          flash_direction: flashDirection,
+          flash_intensity: flashIntensity,
+          flash_softness: flashSoftness,
         },
         overlay_video_track: overlayVideoTrack,
         overlay_audio_track: overlayAudioTrack,
@@ -217,7 +313,7 @@ export function TransitionsPanel({
       } else {
         onSuccess(
           dispatchToResolve
-            ? `Placed "${activePreset.label}" (${res.file_size_mb} MB${res.cached ? ", cached" : ""}) on Track V${overlayVideoTrack}.`
+            ? `Placed "${activePreset.label}" (${res.file_size_mb} MB${res.cached ? ", cached" : ""}) at ${res.requested_cuts} point(s) on Track V${overlayVideoTrack} + A${overlayAudioTrack}.`
             : `Rendered "${activePreset.label}" (${res.file_size_mb} MB${res.cached ? ", cached" : ""}) ready for Resolve or download.`
         );
       }
@@ -229,11 +325,50 @@ export function TransitionsPanel({
     }
   };
 
+  // Compute live CSS gradient style for the Bright Flash preview overlay
+  const flashOverlayStyle = useMemo(() => {
+    if (previewProgress === null) return { opacity: 0 };
+    const u = previewProgress;
+    const [r, g, b] = hexToRgb(accentHex);
+    const flashEnv = u <= 0.48 ? Math.pow(u / 0.48, 1.15) : Math.pow(Math.max(0, 1 - (u - 0.48) / 0.52), 1.35);
+    const seamBloom = Math.exp(-Math.pow((u - 0.5) / (0.14 + 0.08 * flashSoftness), 2));
+    const opacity = Math.min(1, (0.55 * flashEnv + 0.72 * seamBloom) * flashIntensity);
+    const spreadPct = Math.round(18 + 38 * flashSoftness + 26 * seamBloom);
+    const posPct =
+      flashDirection === "bottom_to_top" || flashDirection === "right_to_left"
+        ? Math.round((1.15 - 1.3 * u) * 100)
+        : Math.round((-0.15 + 1.3 * u) * 100);
+
+    if (flashDirection === "full_bloom") {
+      return {
+        opacity,
+        background: `radial-gradient(circle at 50% 50%, rgba(255,255,255,0.98) 0%, rgba(255,255,255,0.85) ${Math.round(
+          30 + 35 * seamBloom
+        )}%, rgba(${r},${g},${b},0.85) 75%, rgba(${r},${g},${b},0.35) 100%)`,
+      };
+    }
+
+    const angle =
+      flashDirection === "bottom_to_top" || flashDirection === "top_to_bottom" ? "180deg" : "90deg";
+    const c1 = Math.max(-30, posPct - spreadPct);
+    const c2 = Math.max(-15, posPct - Math.round(spreadPct * 0.38));
+    const c3 = Math.min(115, posPct + Math.round(spreadPct * 0.38));
+    const c4 = Math.min(130, posPct + spreadPct);
+
+    return {
+      opacity,
+      background: `linear-gradient(${angle}, rgba(${r},${g},${b},0) ${c1}%, rgba(${r},${g},${b},0.78) ${c2}%, rgba(255,255,255,0.98) ${posPct}%, rgba(${r},${g},${b},0.78) ${c3}%, rgba(${r},${g},${b},0) ${c4}%)`,
+      boxShadow: seamBloom > 0.35 ? `inset 0 0 40px rgba(${r},${g},${b},0.65)` : undefined,
+    };
+  }, [previewProgress, accentHex, flashDirection, flashIntensity, flashSoftness]);
+
+  const isBrightFlash = activePreset?.id === "bright_flash";
+
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       <audio ref={sfxAudioRef} className="hidden" />
 
-      {/* Left: Hybrid Transition Catalog + Settings */}
+      {/* Left: Hybrid Transition Catalog + Control Panel */}
       <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-5">
         <div className="flex items-center justify-between">
           <div>
@@ -242,7 +377,7 @@ export function TransitionsPanel({
               Tech &amp; Doc Video Transitions
             </h2>
             <p className="text-[11px] text-zinc-400">
-              Ishan Sharma · Ali Abdaal · Johnny Harris · Fireship · MagnatesMedia
+              Bright Flash Light · Ishan Sharma · Ali Abdaal · Johnny Harris · Fireship
             </p>
           </div>
           <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-300">
@@ -254,7 +389,7 @@ export function TransitionsPanel({
         <div className="grid grid-cols-3 gap-1.5 text-[11px]">
           {(
             [
-              ["all", "All (14)"],
+              ["all", `All (${presets.length || 15})`],
               ["overlay", "Overlay FX (0-Handle)"],
               ["native", "Native GPU (0-Disk)"],
             ] as const
@@ -275,7 +410,7 @@ export function TransitionsPanel({
         </div>
 
         {/* Preset Cards */}
-        <div className="max-h-72 grid grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+        <div className="grid max-h-64 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
           {filteredPresets.map((p) => (
             <button
               key={p.id}
@@ -284,7 +419,9 @@ export function TransitionsPanel({
               title={p.description}
               className={`rounded-lg border p-2.5 text-left transition ${
                 selectedPresetId === p.id
-                  ? "border-amber-400 bg-amber-500/15 text-white"
+                  ? p.id === "bright_flash"
+                    ? "border-sky-400 bg-sky-500/15 text-white"
+                    : "border-amber-400 bg-amber-500/15 text-white"
                   : "border-zinc-800 bg-zinc-950/70 text-zinc-300 hover:border-zinc-700"
               }`}
             >
@@ -294,10 +431,12 @@ export function TransitionsPanel({
                   className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
                     p.tier === "native"
                       ? "bg-emerald-500/15 text-emerald-300"
-                      : "bg-purple-500/15 text-purple-300"
+                      : p.id === "bright_flash"
+                        ? "bg-sky-500/20 text-sky-300"
+                        : "bg-purple-500/15 text-purple-300"
                   }`}
                 >
-                  {p.tier === "native" ? "GPU" : "Alpha"}
+                  {p.tier === "native" ? "GPU" : p.id === "bright_flash" ? "Flash" : "Alpha"}
                 </span>
               </div>
               <div className="mt-0.5 truncate text-[10px] text-zinc-400">{p.creator_style}</div>
@@ -341,17 +480,165 @@ export function TransitionsPanel({
                 </label>
               </div>
             ) : (
-              <div className="space-y-2.5">
+              <div className="space-y-3">
+                {/* Dedicated Bright Flash Light Control Panel */}
+                {isBrightFlash && (
+                  <div className="space-y-2.5 rounded-lg border border-sky-500/30 bg-sky-950/20 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-200">
+                        <Sun className="h-3.5 w-3.5 text-sky-400" />
+                        Bright Flash Control Panel
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handlePreviewFlashVisualAndSfx}
+                        className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/20 px-2 py-1 text-[11px] font-medium text-sky-100 hover:bg-sky-500/30"
+                      >
+                        <Play className="h-3 w-3" /> Preview Flash + SFX
+                      </button>
+                    </div>
+
+                    {/* Live 16:9 Mini Preview Stage */}
+                    <div className="relative h-24 w-full overflow-hidden rounded-md border border-zinc-800 bg-zinc-950">
+                      {!previewFlipped ? (
+                        <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-zinc-900 via-slate-900 to-zinc-950">
+                          <div className="text-center">
+                            <div className="text-[11px] font-semibold text-zinc-200">
+                              Full-Screen Facecam
+                            </div>
+                            <div className="text-[10px] text-zinc-500">Track V1</div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="relative flex h-full w-full items-center justify-center bg-gradient-to-br from-slate-900 via-sky-950/60 to-zinc-950">
+                          <div className="text-center">
+                            <div className="text-[11px] font-semibold text-sky-200">
+                              macOS Screen Recording
+                            </div>
+                            <div className="text-[10px] text-zinc-400">Track V2 Active</div>
+                          </div>
+                          <div className="absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full border border-sky-400/60 bg-zinc-900 text-[8px] font-semibold text-zinc-200 shadow">
+                            CAM
+                          </div>
+                        </div>
+                      )}
+                      <div
+                        className="pointer-events-none absolute inset-0"
+                        style={flashOverlayStyle}
+                      />
+                    </div>
+
+                    {/* Sweep Direction */}
+                    <div className="space-y-1">
+                      <span className="text-[11px] text-zinc-300">Flash Sweep Direction</span>
+                      <div className="grid grid-cols-3 gap-1 text-[10px]">
+                        {FLASH_DIRECTIONS.map((d) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            onClick={() => setFlashDirection(d.id)}
+                            className={`rounded border px-1.5 py-1 font-medium transition ${
+                              flashDirection === d.id
+                                ? "border-sky-400 bg-sky-500/25 text-sky-100"
+                                : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            {d.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Flashlight Glow Tint */}
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-zinc-300">
+                        <span>Flashlight Glow Color</span>
+                        <span className="font-mono text-[10px] text-sky-300">
+                          {accentHex.toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {FLASH_COLOR_PRESETS.map((c) => (
+                          <button
+                            key={c.hex}
+                            type="button"
+                            title={c.label}
+                            onClick={() => setAccentHex(c.hex)}
+                            className={`flex items-center gap-1 rounded border px-1.5 py-1 text-[10px] ${
+                              accentHex.toUpperCase() === c.hex.toUpperCase()
+                                ? "border-sky-400 bg-sky-500/20 text-white"
+                                : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700"
+                            }`}
+                          >
+                            <span
+                              className="h-2.5 w-2.5 rounded-full border border-white/30"
+                              style={{ backgroundColor: c.hex }}
+                            />
+                            {c.label.split(" ")[0]}
+                          </button>
+                        ))}
+                        <input
+                          type="color"
+                          value={accentHex}
+                          onChange={(e) => setAccentHex(e.target.value)}
+                          title="Pick custom flashlight color"
+                          className="h-6 w-7 cursor-pointer rounded border border-zinc-700 bg-zinc-950 p-0.5"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Intensity & Bloom Softness */}
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <label className="space-y-1">
+                        <div className="flex justify-between text-[11px] text-zinc-300">
+                          <span>Brightness</span>
+                          <span className="font-mono text-sky-300">
+                            {Math.round(flashIntensity * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={1.5}
+                          step={0.05}
+                          value={flashIntensity}
+                          onChange={(e) => setFlashIntensity(Number(e.target.value))}
+                          className="w-full"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <div className="flex justify-between text-[11px] text-zinc-300">
+                          <span>Glow Spread</span>
+                          <span className="font-mono text-sky-300">
+                            {Math.round(flashSoftness * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.2}
+                          max={1.0}
+                          step={0.05}
+                          value={flashSoftness}
+                          onChange={(e) => setFlashSoftness(Number(e.target.value))}
+                          className="w-full"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="space-y-1">
                     <div className="flex justify-between text-zinc-300">
                       <span>Duration</span>
-                      <span className="font-mono text-amber-300">{overlayDurationSec.toFixed(2)}s</span>
+                      <span className="font-mono text-amber-300">
+                        {overlayDurationSec.toFixed(2)}s
+                      </span>
                     </div>
                     <input
                       type="range"
                       min={0.25}
-                      max={0.9}
+                      max={1.0}
                       step={0.03}
                       value={overlayDurationSec}
                       onChange={(e) => setOverlayDurationSec(Number(e.target.value))}
@@ -388,6 +675,10 @@ export function TransitionsPanel({
                     className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-zinc-200"
                   >
                     <option value="auto">Paired SFX: Auto ({activePreset.paired_sfx})</option>
+                    <option value="flash_lens_flare">Lens Flare Flash (Real SFX)</option>
+                    <option value="flash_swoosh">Clean Fast Swoosh (Real SFX)</option>
+                    <option value="flash_wind">Cinematic Wind Swoosh (Real SFX)</option>
+                    <option value="flash_synth">Flash Shimmer + Impact (Synth)</option>
                     <option value="whoosh">Whoosh Sweep</option>
                     <option value="paper_rip">Paper Rip</option>
                     <option value="glitch">Digital Glitch</option>
@@ -458,17 +749,28 @@ export function TransitionsPanel({
         )}
       </section>
 
-      {/* Right: Smart Cut Picker & Resolve Dispatch */}
+      {/* Right: Smart Cut / Cross-Track Clip Trigger Picker & Resolve Dispatch */}
       <section className="space-y-4 lg:col-span-7">
         <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
               <Film className="h-4 w-4 text-amber-400" />
-              Timeline Cut Points ({selectedCutIndices.length}/{cuts.length} selected)
+              Trigger Points ({selectedCutIndices.length}/{cuts.length} selected)
             </h3>
 
-            <div className="flex items-center gap-2 text-xs">
-              <span className="text-zinc-400">Scan Track:</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={detectionMode}
+                onChange={(e) => setDetectionMode(e.target.value as CutDetectionMode)}
+                className="rounded border border-sky-500/40 bg-zinc-950 px-2 py-1 text-sky-200"
+                title="Choose how transitions are triggered on the scanned track"
+              >
+                <option value="clip_starts">Clip Starts (Track In)</option>
+                <option value="clip_both">Clip Starts &amp; Ends (In + Out)</option>
+                <option value="clip_ends">Clip Ends (Track Out)</option>
+                <option value="adjacent_cuts">Adjacent Cuts (Same Track)</option>
+              </select>
+              <span className="text-zinc-400">Track:</span>
               <select
                 value={sourceVideoTrack}
                 onChange={(e) => setSourceVideoTrack(Number(e.target.value))}
@@ -485,12 +787,26 @@ export function TransitionsPanel({
                 onClick={loadCuts}
                 disabled={!bridgeConnected}
                 className="rounded border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
-                title="Refresh cuts from Resolve"
+                title="Refresh trigger points from Resolve"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
+
+          {detectionMode !== "adjacent_cuts" && (
+            <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-3 py-2 text-[11px] text-sky-200/90">
+              Cross-track mode: triggers a flash overlay on{" "}
+              <span className="font-semibold text-white">V{overlayVideoTrack}</span> + SFX on{" "}
+              <span className="font-semibold text-white">A{overlayAudioTrack}</span> whenever a clip
+              on <span className="font-semibold text-white">V{sourceVideoTrack}</span>{" "}
+              {detectionMode === "clip_starts"
+                ? "enters the timeline."
+                : detectionMode === "clip_ends"
+                  ? "exits the timeline."
+                  : "enters or exits the timeline."}
+            </div>
+          )}
 
           {/* Smart Auto-Pick Bar */}
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 text-xs">
@@ -500,16 +816,16 @@ export function TransitionsPanel({
               onChange={(e) => setAutoMode(e.target.value as TransitionAutoMode)}
               className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-200"
             >
-              <option value="all_spaced">Smart Spaced Cuts</option>
+              <option value="all_spaced">Smart Spaced</option>
               <option value="broll_edges">B-Roll / Clip Changes</option>
-              <option value="every_2nd">Every 2nd Cut</option>
-              <option value="every_3rd">Every 3rd Cut</option>
+              <option value="every_2nd">Every 2nd Point</option>
+              <option value="every_3rd">Every 3rd Point</option>
             </select>
             <label className="flex items-center gap-1.5 text-zinc-400">
               Min Gap:
               <input
                 type="number"
-                min={1}
+                min={0.5}
                 max={30}
                 step={0.5}
                 value={minSpacingSec}
@@ -518,27 +834,55 @@ export function TransitionsPanel({
               />
               s
             </label>
-            <button
-              type="button"
-              disabled={cuts.length === 0}
-              onClick={handleAutoPick}
-              className="ml-auto inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
-            >
-              <Zap className="h-3 w-3" /> Auto-Pick
-            </button>
+            <div className="ml-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={cuts.length === 0}
+                onClick={() => setSelectedCutIndices(cuts.map((c) => c.cut_index))}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                All
+              </button>
+              <button
+                type="button"
+                disabled={selectedCutIndices.length === 0}
+                onClick={() => setSelectedCutIndices([])}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                disabled={cuts.length === 0}
+                onClick={handleAutoPick}
+                className="inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
+              >
+                <Zap className="h-3 w-3" /> Auto-Pick
+              </button>
+            </div>
           </div>
 
-          {/* Cut List */}
-          <div className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+          {/* Cut / Trigger List */}
+          <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
             {cuts.length === 0 ? (
               <p className="py-6 text-center text-xs text-zinc-500">
                 {bridgeConnected
-                  ? `No adjacent cut seams found on Track V${sourceVideoTrack}. For Overlay transitions, you can still place directly at the Playhead.`
-                  : "Connect DaVinci Resolve bridge (Workspace → Scripts → SilenceCut) to scan cuts, or render a standalone Overlay .mov below."}
+                  ? detectionMode === "adjacent_cuts"
+                    ? `No adjacent cut seams found on Track V${sourceVideoTrack}. Switch to "Clip Starts (Track In)" if clips have gaps between them, or place directly at the Playhead.`
+                    : `No clips found on Track V${sourceVideoTrack}. Pick the track holding your macOS screen recordings (e.g. V1 or V2), or place directly at the Playhead.`
+                  : "Connect DaVinci Resolve bridge (Workspace → Scripts → SilenceCut) to scan tracks, or render a standalone Overlay .mov below."}
               </p>
             ) : (
               cuts.map((c) => {
                 const checked = selectedCutIndices.includes(c.cut_index);
+                const badge =
+                  c.edge_kind === "clip_start"
+                    ? { text: "IN", cls: "bg-sky-500/20 text-sky-300" }
+                    : c.edge_kind === "clip_end"
+                      ? { text: "OUT", cls: "bg-purple-500/20 text-purple-300" }
+                      : c.has_handles
+                        ? { text: "Handles OK", cls: "bg-emerald-500/15 text-emerald-300" }
+                        : { text: "0 Handles (Alpha)", cls: "bg-amber-500/15 text-amber-300" };
                 return (
                   <button
                     key={c.cut_index}
@@ -563,14 +907,8 @@ export function TransitionsPanel({
                         {c.left_clip_name} → {c.right_clip_name}
                       </span>
                     </span>
-                    <span
-                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
-                        c.has_handles
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : "bg-amber-500/15 text-amber-300"
-                      }`}
-                    >
-                      {c.has_handles ? "Handles OK" : "0 Handles (Use Alpha)"}
+                    <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${badge.cls}`}>
+                      {badge.text}
                     </span>
                   </button>
                 );
@@ -613,7 +951,7 @@ export function TransitionsPanel({
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
             >
               <Send className="h-3.5 w-3.5" />
-              Apply to {selectedCutIndices.length} Selected Cut
+              Apply to {selectedCutIndices.length} Selected Point
               {selectedCutIndices.length === 1 ? "" : "s"}
             </button>
           </div>
