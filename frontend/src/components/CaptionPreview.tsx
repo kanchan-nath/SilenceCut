@@ -116,12 +116,26 @@ export function CaptionPreview({
 
   const useBox = style.box_enabled || style.preset === "clean_box";
   const isGlow = style.preset === "minimal_glow";
+  const isWordReveal = style.preset === "word_reveal";
+  const isCenterPunch = style.preset === "center_punch";
   const previewFontPx = Math.round((style.font_size ?? 76) * 0.42);
   const previewStrokePx = Math.max(0, Math.round((style.stroke_width ?? 5) * 0.45));
 
-  const introProgress = clamp(ms / 90, 0, 1);
-  const introScale = ms < 90 ? popScale(introProgress, style.pop_intensity ?? 1.12) : 1;
-  const introSlideY = ms < 90 ? (1 - Math.pow(introProgress, 0.6)) * 10 : 0;
+  const introDur = isCenterPunch ? 125 : 90;
+  const introProgress = clamp(ms / introDur, 0, 1);
+  const introPeak = isCenterPunch
+    ? clamp((style.pop_intensity ?? 1.12) * 1.1, 1.12, 1.42)
+    : (style.pop_intensity ?? 1.12);
+  const introScale = isWordReveal
+    ? 1
+    : ms < introDur
+      ? popScale(introProgress, introPeak)
+      : 1;
+  const introSlideY = isWordReveal
+    ? 0
+    : ms < introDur
+      ? (1 - Math.pow(introProgress, 0.6)) * (isCenterPunch ? 16 : 10)
+      : 0;
   const playheadPct = clamp((ms / durationMs) * 100, 0, 100);
 
   return (
@@ -177,7 +191,7 @@ export function CaptionPreview({
           <div
             className="inline-flex flex-wrap items-baseline justify-center gap-2 rounded-xl text-center"
             style={{
-              background: useBox ? hexToRgba(style.box_color, 0.84) : "transparent",
+              background: useBox ? hexToRgba(style.box_color, 0.86) : "transparent",
               padding: useBox ? "6px 14px" : "0",
               transform: `translateY(${introSlideY.toFixed(2)}px) scale(${introScale.toFixed(3)})`,
             }}
@@ -187,11 +201,32 @@ export function CaptionPreview({
               const spoken = ms > w.handoffEnd;
               const adaptivePopMs = clamp(w.wordDur * 0.36, 65, 130);
               const popProgress = clamp((ms - w.relStart) / adaptivePopMs, 0, 1);
-              const scale = active
-                ? popScale(popProgress, style.pop_intensity ?? 1.12) * 1.04
-                : 1.0;
-              const liftY = active ? -3.5 * Math.sin(popProgress * Math.PI) - 1.0 : 0;
-              const opacity = active ? 1 : spoken ? 0.96 : 0.84;
+
+              let scale = 1.0;
+              let liftY = 0;
+              let opacity = active ? 1 : spoken ? 0.96 : isCenterPunch ? 0.92 : 0.84;
+
+              if (isWordReveal) {
+                if (ms < w.relStart) {
+                  opacity = 0;
+                  scale = 0.55;
+                  liftY = 14;
+                } else {
+                  const revealDur = clamp(w.wordDur * 0.45, 80, 145);
+                  const rProg = clamp((ms - w.relStart) / revealDur, 0, 1);
+                  opacity = clamp(rProg * 2.2, 0, 1);
+                  scale = active
+                    ? popScale(rProg, clamp((style.pop_intensity ?? 1.12) * 1.05, 1.05, 1.38)) * 1.03
+                    : 1.0;
+                  liftY = (1 - rProg) * 14 - (active ? 2.5 : 0);
+                }
+              } else if (active) {
+                scale =
+                  popScale(popProgress, style.pop_intensity ?? 1.12) *
+                  (isCenterPunch ? 1.06 : 1.04);
+                liftY =
+                  (isCenterPunch ? -4.5 : -3.5) * Math.sin(popProgress * Math.PI) - 1.0;
+              }
 
               return (
                 <span
@@ -207,8 +242,8 @@ export function CaptionPreview({
                         : undefined,
                     paintOrder: "stroke fill",
                     textShadow:
-                      isGlow || active
-                        ? `0 0 ${active ? 18 : 10}px ${hexToRgba(style.highlight_color, active ? 0.55 : 0.25)}, 0 3px 8px rgba(0,0,0,0.85)`
+                      isGlow || isCenterPunch || active
+                        ? `0 0 ${active ? 18 : 12}px ${hexToRgba(style.highlight_color, active ? 0.55 : 0.30)}, 0 4px 12px rgba(0,0,0,0.88)`
                         : "0 4px 10px rgba(0,0,0,0.8)",
                     transform: `translateY(${liftY.toFixed(2)}px) scale(${scale.toFixed(3)})`,
                   }}
