@@ -1,0 +1,23 @@
+bust + bust_body	File:Bust of Germanicus, front - Getty Museum (2021.66).jpg	CC0	https://commons.wikimedia.org/wiki/File:Bust_of_Germanicus,_front_-_Getty_Museum_(2021.66).jpg
+tv	File:TV22a portable television receiver, designed and manufactured by Bush, 1950 - Design Museum, Kensington - London - DSC01605.jpg	CC0	https://commons.wikimedia.org/wiki/File:TV22a_portable_television_receiver,_designed_and_manufactured_by_Bush,_1950_-_Design_Museum,_Kensington_-_London_-_DSC01605.jpg
+watch_face	File:Clock, pocket watch (3).jpg	CC0	https://commons.wikimedia.org/wiki/File:Clock,_pocket_watch_(3).jpg
+helmet	File:Diving helmet, Siebe Gorman & Co. Submarine Engineers London - Marinmuseum, Karlskrona, Sweden - DSC08864.JPG	CC0	https://commons.wikimedia.org/wiki/File:Diving_helmet,_Siebe_Gorman_%26_Co._Submarine_Engineers_London_-_Marinmuseum,_Karlskrona,_Sweden_-_DSC08864.JPG
+diver	File:Diving at the military world games, 2003.jpg	Public domain	https://commons.wikimedia.org/wiki/File:Diving_at_the_military_world_games,_2003.jpg
+bulb	File:General Electric National Mazda Drawn Tungsten Filament Incandescent Light Bulb - DPLA - e7482d5a269c6645ef8d76b7b55ffac7.jpg	Public domain	https://commons.wikimedia.org/wiki/File:General_Electric_National_Mazda_Drawn_Tungsten_Filament_Incandescent_Light_Bulb_-_DPLA_-_e7482d5a269c6645ef8d76b7b55ffac7.jpg
+gramo	File:Phonograph - Bayernhof Museum - DSC06274.JPG	CC0	https://commons.wikimedia.org/wiki/File:Phonograph_-_Bayernhof_Museum_-_DSC06274.JPG
+eye0	File:Eye Contact (Unsplash).jpg	CC0	https://commons.wikimedia.org/wiki/File:Eye_Contact_(Unsplash).jpg
+eye1	File:Light brown.amber eye.JPG	Public domain	https://commons.wikimedia.org/wiki/File:Light_brown.amber_eye.JPG
+stone	made in code
+panel	File:Telephone switchboard, c. 1949, Western Electric - Museum of Science and Industry (Chicago) - DSC06823.JPG	CC0	https://commons.wikimedia.org/wiki/File:Telephone_switchboard,_c._1949,_Western_Electric_-_Museum_of_Science_and_Industry_(Chicago)_-_DSC06823.JPG
+buzz	File:Aldrin Apollo 11-Swiss army knife closed 20050612.jpg	Public domain	https://commons.wikimedia.org/wiki/File:Aldrin_Apollo_11-Swiss_army_knife_closed_20050612.jpg
+chimp	File:Chimpanzee seated at typewriter.jpg	Public domain	https://commons.wikimedia.org/wiki/File:Chimpanzee_seated_at_typewriter.jpg
+typew	File:R81cc53d2f0844af20b67cd185d743c6f.jpg	CC0	https://commons.wikimedia.org/wiki/File:R81cc53d2f0844af20b67cd185d743c6f.jpg
+saturn	File:Hubble Optical Image of Saturn (2005-saturn rngs-more-3).tiff	Public domain	https://commons.wikimedia.org/wiki/File:Hubble_Optical_Image_of_Saturn_(2005-saturn_rngs-more-3).tiff
+hourglass	File:Hour Glass.jpg	CC0	https://commons.wikimedia.org/wiki/File:Hour_Glass.jpg
+bino	File:Opera Glasses (France), ca. 1910 (CH 18676055).jpg	Public domain	https://commons.wikimedia.org/wiki/File:Opera_Glasses_(France),_ca._1910_(CH_18676055).jpg
+chair	File:Side Chair MET 178348.jpg	CC0	https://commons.wikimedia.org/wiki/File:Side_Chair_MET_178348.jpg
+cine	File:Cine-Kodak Model B Movie Camera with f-1.9 Lens Owned by the Pohlman Family - DPLA - cbf7fdc91ea1dd5f4cef3fe84d2dfa3b (page 1).jpg	Public domain	https://commons.wikimedia.org/wiki/File:Cine-Kodak_Model_B_Movie_Camera_with_f-1.9_Lens_Owned_by_the_Pohlman_Family_-_DPLA_-_cbf7fdc91ea1dd5f4cef3fe84d2dfa3b_(page_1).jpg
+hand	File:Ancient Greece Bronze Votive Statue Hand (28382754872).jpg	CC0	https://commons.wikimedia.org/wiki/File:Ancient_Greece_Bronze_Votive_Statue_Hand_(28382754872).jpg
+magnet	File:Horseshoe magnet by Zureks.jpg	CC0	https://commons.wikimedia.org/wiki/File:Horseshoe_magnet_by_Zureks.jpg
+sr71	NASA EC98-44440-4 (SR-71, Linear Aerospike experiment)	Public domain (NASA)	https://images.nasa.gov/details/EC98-44440-4
+reel	File:16 mm Film Reel (With Film).jpg	CC0	https://commons.wikimedia.org/wiki/File:16_mm_Film_Reel_(With_Film).jpg
