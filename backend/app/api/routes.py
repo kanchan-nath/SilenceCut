@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 import psutil
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 
 from app.bridge.manager import (
     BridgeExecutionError,
@@ -46,8 +47,12 @@ from app.core.ffmpeg_io import (
     prepare_asr_audio_16k_mono,
     read_wav_float32,
 )
-from app.core.media_storage import get_persistent_media_root
+from app.core.media_storage import get_persistent_media_root, get_project_media_dir
 from app.core.proofread import run_accuracy_stage3
+from app.core.selective_srt import (
+    parse_selective_srt,
+    write_caption_pop_sfx_wav,
+)
 from app.core.silence import (
     SilenceDetectionResult,
     detect_shorts_ai_intervals,
@@ -67,11 +72,14 @@ from app.models.schemas import (
     CaptionProofreadResponse,
     CaptionRechunkRequest,
     CaptionRechunkResponse,
+    CaptionSfxStyle,
     CaptionSyncStats,
     CaptionTranscribeRequest,
     CaptionTranscribeResponse,
     KeptSegment,
     PauseDecision,
+    SelectiveSrtParseRequest,
+    SelectiveSrtParseResponse,
     SilenceAnalyzeRequest,
     SilenceAnalyzeResponse,
     SilenceApplyRequest,
@@ -968,9 +976,51 @@ async def rechunk_captions(req: CaptionRechunkRequest) -> CaptionRechunkResponse
     )
 
 
+@router.post("/captions/parse-selective-srt", response_model=SelectiveSrtParseResponse)
+async def parse_selective_srt_endpoint(
+    req: SelectiveSrtParseRequest,
+) -> SelectiveSrtParseResponse:
+    """Parse sparse/selective SRT cues (from Claude or custom .srt) with character-weighted word timing."""
+    try:
+        parsed = parse_selective_srt(
+            req.srt_text,
+            sync_offset_ms=req.sync_offset_ms,
+            min_cue_ms=req.min_cue_ms,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return SelectiveSrtParseResponse(
+        cues=parsed.cues,
+        words=parsed.words,
+        total_cues=len(parsed.cues),
+        total_words=len(parsed.words),
+        span_start_ms=parsed.span_start_ms,
+        span_end_ms=parsed.span_end_ms,
+        warnings=parsed.warnings,
+    )
+
+
+@router.get("/captions/sfx-preview/{sfx_style}")
+async def preview_caption_pop_sfx(
+    sfx_style: CaptionSfxStyle, volume_db: float = -12.0
+) -> FileResponse:
+    """Synthesize and stream a short 48 kHz Pop SFX preview WAV for browser auditioning."""
+    clamped_vol = max(-30.0, min(0.0, float(volume_db)))
+    preview_dir = TEMP_ROOT / "_caption_sfx_preview"
+    wav_path = preview_dir / f"caption_{sfx_style}_{int(round(abs(clamped_vol)))}db.wav"
+    await asyncio.to_thread(
+        write_caption_pop_sfx_wav,
+        wav_path,
+        sfx_style,
+        volume_db=clamped_vol,
+    )
+    return FileResponse(str(wav_path), media_type="audio/wav")
+
+
 @router.post("/captions/apply")
 async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
-    """Place deterministic SilenceCutPopUp OGraf title clips onto Track V2 in DaVinci Resolve."""
+    """Place deterministic SilenceCutPopUp OGraf title clips onto Track V1-V16 (+ optional Pop SFX)."""
     if not req.cues:
         raise HTTPException(status_code=400, detail="cues cannot be empty.")
 
@@ -1022,4 +1072,49 @@ async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
     except BridgeExecutionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    return {"status": "ok", **result}
+    sfx_summary: dict[str, Any] = {}
+    if req.enable_pop_sfx:
+        sfx_dir = get_project_media_dir("caption_sfx", "pop")
+        wav_name = f"SilenceCut_CaptionPop_{req.sfx_style}_{int(round(abs(req.sfx_volume_db)))}db.wav"
+        wav_path, dur_ms = await asyncio.to_thread(
+            write_caption_pop_sfx_wav,
+            sfx_dir / wav_name,
+            req.sfx_style,
+            volume_db=req.sfx_volume_db,
+        )
+        dur_frames = max(2, int(round((dur_ms / 1000.0) * req.timeline_fps)))
+        sfx_clips = [
+            {
+                "filePath": str(wav_path.resolve()),
+                "trackIndex": req.sfx_track_index,
+                "offsetSec": round(max(0.0, cue.start_ms / 1000.0), 4),
+                "durationFrames": dur_frames,
+                "durationMs": dur_ms,
+                "category": "pop",
+                "label": f"Caption Pop #{cue.index + 1}",
+            }
+            for cue in req.cues
+        ]
+        try:
+            sfx_res = await bridge_manager.execute_command(
+                "apply_sfx",
+                payload={
+                    "binName": "SilenceCut_CaptionSFX",
+                    "timelineFps": req.timeline_fps,
+                    "clips": sfx_clips,
+                },
+                timeout_sec=180.0,
+            )
+            sfx_summary = {
+                "placed_sfx_clips": sfx_res.get("placed_clips", len(sfx_clips)),
+                "sfx_track_index": req.sfx_track_index,
+                "sfx_style": req.sfx_style,
+            }
+        except (BridgeUnavailableError, BridgeExecutionError) as exc:
+            sfx_summary = {
+                "placed_sfx_clips": 0,
+                "sfx_track_index": req.sfx_track_index,
+                "sfx_warning": f"Captions placed, but Pop SFX failed: {exc}",
+            }
+
+    return {"status": "ok", **result, **sfx_summary}
