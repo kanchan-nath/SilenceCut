@@ -170,7 +170,24 @@ export interface CaptionSyncStats {
   sync_score: number;
 }
 
-export type CaptionPreset = "hormozi_pop" | "clean_box" | "minimal_glow";
+export type CaptionPreset =
+  | "hormozi_pop"
+  | "clean_box"
+  | "minimal_glow"
+  | "word_reveal"
+  | "center_punch";
+
+export type CaptionSfxStyle = "soft_pop" | "bubble_pop" | "crisp_tick" | "whoosh_pop";
+
+export interface SelectiveSrtParseResponse {
+  cues: CaptionCue[];
+  words: WordTiming[];
+  total_cues: number;
+  total_words: number;
+  span_start_ms: number;
+  span_end_ms: number;
+  warnings: string[];
+}
 
 export interface CaptionStyle {
   preset: CaptionPreset;
