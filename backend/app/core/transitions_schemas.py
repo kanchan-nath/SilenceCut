@@ -18,6 +18,7 @@ TransitionPresetId = Literal[
     "slide_left",
     "edge_wipe",
     # Tier B: Lightweight Cached ProRes 4444 Alpha + Synced SFX Overlays (0 handles needed)
+    "bright_flash",
     "whip_pan_left",
     "whip_pan_right",
     "film_burn",
@@ -27,9 +28,29 @@ TransitionPresetId = Literal[
     "ink_wipe",
 ]
 
-TransitionSfxId = Literal["auto", "whoosh", "paper_rip", "glitch", "shutter", "none"]
+TransitionSfxId = Literal[
+    "auto",
+    "flash_lens_flare",
+    "flash_swoosh",
+    "flash_wind",
+    "flash_synth",
+    "whoosh",
+    "paper_rip",
+    "glitch",
+    "shutter",
+    "none",
+]
 TransitionAutoMode = Literal["all_spaced", "every_2nd", "every_3rd", "broll_edges"]
 TransitionResolution = Literal["720p", "1080p"]
+FlashDirection = Literal[
+    "bottom_to_top",
+    "top_to_bottom",
+    "full_bloom",
+    "left_to_right",
+    "right_to_left",
+]
+CutDetectionMode = Literal["adjacent_cuts", "clip_starts", "clip_ends", "clip_both"]
+CutEdgeKind = Literal["cut", "clip_start", "clip_end"]
 
 
 class TransitionPresetInfo(BaseModel):
@@ -50,7 +71,7 @@ class TransitionPresetInfo(BaseModel):
 
 
 class TimelineCutPoint(BaseModel):
-    """A cut point (edit seam) between two adjacent clips on a Resolve video track."""
+    """A cut point (edit seam or track clip entry/exit) on a Resolve video track."""
 
     cut_index: int
     time_sec: float
@@ -61,16 +82,19 @@ class TimelineCutPoint(BaseModel):
     right_clip_name: str
     has_handles: bool = True
     track_index: int = 1
+    edge_kind: CutEdgeKind = "cut"
 
 
 class TransitionsCutsResponse(BaseModel):
-    """Detected cut points on a Resolve video track."""
+    """Detected cut or clip-trigger points on a Resolve video track."""
 
     connected: bool
     timeline_name: str = ""
     timeline_fps: float = 24.0
     track_index: int = 1
     video_track_count: int = 1
+    detection_mode: CutDetectionMode = "adjacent_cuts"
+    clip_count: int = 0
     cuts: list[TimelineCutPoint] = Field(default_factory=list)
 
 
@@ -103,6 +127,10 @@ class OverlayTransitionSettings(BaseModel):
     sfx_volume_db: float = Field(default=-9.0, ge=-24.0, le=0.0)
     accent_hex: str = "#F59E0B"
     seed: int = 42
+    # Bright Flash Light customization controls
+    flash_direction: FlashDirection = "bottom_to_top"
+    flash_intensity: float = Field(default=1.0, ge=0.4, le=1.6)
+    flash_softness: float = Field(default=0.55, ge=0.15, le=1.0)
 
 
 class TransitionApplyRequest(BaseModel):
