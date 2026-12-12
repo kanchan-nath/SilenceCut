@@ -36,8 +36,18 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function fetchHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>("/api/health");
+export async function fetchHealth(timeoutMs = 4000): Promise<HealthResponse> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => {
+    controller.abort(new DOMException("Health check timed out", "TimeoutError"));
+  }, timeoutMs);
+  try {
+    return await requestJson<HealthResponse>("/api/health", {
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export function analyzeSilence(body: {
@@ -61,6 +71,27 @@ export function applySilenceCuts(body: {
   return requestJson<Record<string, unknown>>("/api/silence/apply", {
     method: "POST",
     body: JSON.stringify(body),
+  });
+}
+
+export interface CloseGapsResponse {
+  status: string;
+  project_name: string;
+  timeline_name: string;
+  timeline_fps: number;
+  clips_total: number;
+  stacked_clips: number;
+  gaps_found: number;
+  removed_gap_frames: number;
+  removed_gap_sec: number;
+  already_clean: boolean;
+  project_saved?: boolean;
+}
+
+export function closeTimelineGaps(): Promise<CloseGapsResponse> {
+  return requestJson<CloseGapsResponse>("/api/silence/close-gaps", {
+    method: "POST",
+    body: JSON.stringify({}),
   });
 }
 
