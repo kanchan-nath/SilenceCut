@@ -1,4 +1,4 @@
-"""Pydantic schemas for Tab 10: Facecam Pro Enhancer (Hybrid Color Page + Low-Light Polish)."""
+"""Pydantic schemas for Tab 10: Facecam Pro Enhancer (3D LUT Color Suite + Low-Light Polish)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ FacecamPresetId = Literal[
 ]
 
 FacecamMode = Literal[
-    "resolve_color_page",  # Mode A: Native Resolve Color Page (.drx PowerGrade + Auto-CDL)
-    "ffmpeg_lowlight",     # Mode B: Hardware VideoToolbox FFmpeg (hqdn3d + adaptive color + CAS)
+    "resolve_color_page",  # Mode A: Native Resolve Color Page (Dynamic 33x33x33 .cube 3D LUT + optional .drx)
+    "ffmpeg_lowlight",     # Mode B: Hardware VideoToolbox FFmpeg (hqdn3d + 3D LUT + CAS + vignette)
 ]
 
 LightingClass = Literal[
@@ -25,6 +25,66 @@ LightingClass = Literal[
     "low_light_noisy",
     "overexposed_flat",
 ]
+
+
+class ColorWheelValues(BaseModel):
+    """DaVinci Resolve-style 3-way color wheel offsets (RGB tint + master luma)."""
+
+    r: float = Field(default=0.0, ge=-0.5, le=0.5)
+    g: float = Field(default=0.0, ge=-0.5, le=0.5)
+    b: float = Field(default=0.0, ge=-0.5, le=0.5)
+    master: float = Field(default=0.0, ge=-0.5, le=0.5)
+
+
+class HslBandAdjustment(BaseModel):
+    """Single color-band Hue / Saturation / Luminance adjustment."""
+
+    hue: float = Field(default=0.0, ge=-30.0, le=30.0)   # degrees shift
+    sat: float = Field(default=0.0, ge=-0.5, le=0.5)     # relative saturation delta
+    lum: float = Field(default=0.0, ge=-0.3, le=0.3)     # luminance delta
+
+
+class HslAdjustments(BaseModel):
+    """6-band HSL qualifier (Hue-vs-Hue, Hue-vs-Sat, Hue-vs-Lum)."""
+
+    red: HslBandAdjustment = Field(default_factory=HslBandAdjustment)
+    orange: HslBandAdjustment = Field(default_factory=HslBandAdjustment)  # primary skin-tone zone
+    yellow: HslBandAdjustment = Field(default_factory=HslBandAdjustment)
+    green: HslBandAdjustment = Field(default_factory=HslBandAdjustment)
+    cyan: HslBandAdjustment = Field(default_factory=HslBandAdjustment)
+    blue: HslBandAdjustment = Field(default_factory=HslBandAdjustment)
+
+
+class ProColorGrade(BaseModel):
+    """Full Color Page parameter set compiled into a 33x33x33 .cube 3D LUT."""
+
+    # Exposure & White Balance
+    exposure_ev: float = Field(default=0.0, ge=-2.0, le=2.0)
+    temperature: float = Field(default=0.0, ge=-1.0, le=1.0)  # -1 cool/blue, +1 warm/amber
+    tint: float = Field(default=0.0, ge=-1.0, le=1.0)         # -1 green, +1 magenta
+
+    # 3-Way Primary Color Wheels (Lift / Gamma / Gain / Offset)
+    lift: ColorWheelValues = Field(default_factory=ColorWheelValues)
+    gamma: ColorWheelValues = Field(default_factory=ColorWheelValues)
+    gain: ColorWheelValues = Field(default_factory=ColorWheelValues)
+    offset: ColorWheelValues = Field(default_factory=ColorWheelValues)
+
+    # Tone & Filmic Contrast
+    contrast: float = Field(default=1.0, ge=0.5, le=1.6)
+    pivot: float = Field(default=0.435, ge=0.15, le=0.85)
+    highlights: float = Field(default=0.0, ge=-1.0, le=1.0)
+    shadows: float = Field(default=0.0, ge=-1.0, le=1.0)
+    whites: float = Field(default=0.0, ge=-0.5, le=0.5)
+    blacks: float = Field(default=0.0, ge=-0.5, le=0.5)
+    highlight_rolloff: float = Field(default=0.25, ge=0.0, le=1.0)
+
+    # Color & Skin Protection
+    saturation: float = Field(default=1.0, ge=0.0, le=2.0)
+    vibrance: float = Field(default=0.0, ge=-0.6, le=0.8)
+    skin_protect: float = Field(default=0.75, ge=0.0, le=1.0)
+
+    # 6-Band HSL
+    hsl: HslAdjustments = Field(default_factory=HslAdjustments)
 
 
 class FacecamPresetInfo(BaseModel):
@@ -42,7 +102,7 @@ class FacecamPresetInfo(BaseModel):
 
 
 class FacecamOverrides(BaseModel):
-    """User-adjustable fine-tuning sliders layered on top of auto-lighting analysis."""
+    """User-adjustable fine-tuning sliders + optional Pro Color Page suite overrides."""
 
     preset_id: FacecamPresetId = "crisp_studio"
     mode: FacecamMode | Literal["auto"] = "auto"
@@ -55,9 +115,15 @@ class FacecamOverrides(BaseModel):
     denoise: float = Field(default=0.35, ge=0.0, le=1.0)
     vignette: float = Field(default=0.22, ge=0.0, le=1.0)
 
+    # Pro 3D LUT Color Suite controls
+    use_3d_lut: bool = True
+    per_clip_auto: bool = False
+    lut_size: int = Field(default=33, ge=17, le=33)
+    pro_color: ProColorGrade | None = None
+
 
 class LightingTelemetry(BaseModel):
-    """Measured optical telemetry from 5 sampled frames across the facecam range."""
+    """Measured optical & skin-tone telemetry from sampled frames across the facecam range."""
 
     sample_count: int = Field(ge=1)
     luma_mean: float = Field(ge=0.0, le=1.0)
@@ -68,13 +134,17 @@ class LightingTelemetry(BaseModel):
     wb_shift_bg: float  # >0 means cool/blue-heavy, <0 means warm/yellow-heavy
     sharpness_score: float = Field(ge=0.0)
     noise_floor_est: float = Field(ge=0.0)
+    skin_pixel_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    skin_luma_mean: float = Field(default=0.5, ge=0.0, le=1.0)
+    skin_sat_mean: float = Field(default=0.3, ge=0.0, le=1.0)
+    skin_hue_deg: float = Field(default=24.0, ge=0.0, le=360.0)
     lighting_class: LightingClass
     recommended_mode: FacecamMode
     summary: str
 
 
 class ComputedCdl(BaseModel):
-    """ASC-CDL parameters applied to Resolve Color Page Node 1 via TimelineItem:SetCDL()."""
+    """ASC-CDL parameters applied as fallback or companion to Resolve Color Page Node 1."""
 
     node_index: int = 1
     slope: tuple[float, float, float] = (1.0, 1.0, 1.0)
@@ -140,6 +210,8 @@ class FacecamAnalyzeResponse(BaseModel):
     telemetry: LightingTelemetry
     effective_mode: FacecamMode
     cdl: ComputedCdl
+    pro_grade: ProColorGrade | None = None
+    lut_path: str | None = None
     raw_preview_url: str
     enhanced_preview_url: str
     filter_chain_summary: str
@@ -169,6 +241,9 @@ class FacecamApplyResponse(BaseModel):
     effective_mode: FacecamMode
     telemetry: LightingTelemetry
     cdl: ComputedCdl
+    pro_grade: ProColorGrade | None = None
+    lut_path: str | None = None
+    lut_applied_clips: int = 0
     applied_clips: int = 0
     output_video_path: str | None = None
     drx_path_used: str | None = None
