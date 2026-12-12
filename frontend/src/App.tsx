@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Snowflake,
   Sparkles,
+  Trash2,
   Upload,
   Wand2,
   Zap,
@@ -27,6 +28,7 @@ import {
   analyzeSilence,
   applyCaptions,
   applySilenceCuts,
+  closeTimelineGaps,
   fetchHealth,
   proofreadCaptions,
   rechunkCaptions,
@@ -34,15 +36,21 @@ import {
 } from "./api";
 import { AccuracyCorrectionsBanner } from "./components/AccuracyCorrectionsBanner";
 import { AudioFxPanel } from "./components/AudioFxPanel";
+import { AudioMasterPanel } from "./components/AudioMasterPanel";
 import { AutoBgmPanel } from "./components/AutoBgmPanel";
 import { AutoBrollPanel } from "./components/AutoBrollPanel";
+import { AutoImagesPanel } from "./components/AutoImagesPanel";
 import { AutoSfxPanel } from "./components/AutoSfxPanel";
 import { CaptionPreview } from "./components/CaptionPreview";
+import { CleanProjectModal } from "./components/CleanProjectModal";
 import { DynamicZoomPanel } from "./components/DynamicZoomPanel";
 import { FacecamPanel } from "./components/FacecamPanel";
 import { FrameMaskPanel } from "./components/FrameMaskPanel";
+import { ImageAnimPanel } from "./components/ImageAnimPanel";
 import { MarkingsPanel } from "./components/MarkingsPanel";
+import { MotionGraphicsPanel } from "./components/MotionGraphicsPanel";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
+import { SpeedPacingPanel } from "./components/SpeedPacingPanel";
 import { TransitionsPanel } from "./components/TransitionsPanel";
 import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
 import { WaveformViewer } from "./components/WaveformViewer";
@@ -203,22 +211,31 @@ export default function App() {
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [showCleanModal, setShowCleanModal] = useState(false);
+
+  const healthPollInFlightRef = useRef(false);
 
   const pollHealth = useCallback(async () => {
+    if (healthPollInFlightRef.current) return;
+    healthPollInFlightRef.current = true;
     try {
-      const h = await fetchHealth();
+      const h = await fetchHealth(4000);
       setHealth(h);
       if (h.bridge.timeline_fps && h.bridge.timeline_fps > 0) {
         setFps(h.bridge.timeline_fps);
       }
     } catch {
-      // Backend temporarily unreachable
+      // Backend temporarily unreachable or busy; skip silently without piling up requests
+    } finally {
+      healthPollInFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    pollHealth();
-    const timer = window.setInterval(pollHealth, 3500);
+    void pollHealth();
+    const timer = window.setInterval(() => {
+      void pollHealth();
+    }, 3500);
     return () => window.clearInterval(timer);
   }, [pollHealth]);
 
@@ -458,6 +475,29 @@ export default function App() {
       setSuccessMsg(
         `Created timeline "${String(res.timeline_name ?? newTimelineName)}" with ${String(res.appended_clips ?? analysis.kept_segments.length)} stacked clips.`
       );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+      pollHealth();
+    }
+  };
+
+  const handleCloseGaps = async () => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusyLabel("Closing empty gaps on V1 + A1 in-place on the active timeline...");
+    try {
+      const res = await closeTimelineGaps();
+      if (res.already_clean) {
+        setSuccessMsg(
+          `Timeline "${res.timeline_name}" already has 0 gaps across ${res.clips_total} clip(s).`
+        );
+      } else {
+        setSuccessMsg(
+          `Closed ${res.gaps_found} gap(s) (${res.removed_gap_sec.toFixed(2)}s removed) and stacked ${res.stacked_clips} clip(s) in-place on "${res.timeline_name}".`
+        );
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -802,6 +842,15 @@ export default function App() {
                 ? `Resolve ${health?.bridge.version || "21.2"} · ${health?.bridge.timeline_name || "Connected"}`
                 : "Waiting for Workspace → Scripts → SilenceCut"}
             </div>
+            <button
+              type="button"
+              onClick={() => setShowCleanModal(true)}
+              title="Clean Resolve timelines, Media Pool, cache, and SilenceCut project files"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 hover:text-red-200"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clean Project
+            </button>
             <button
               type="button"
               onClick={pollHealth}
@@ -1233,11 +1282,41 @@ export default function App() {
                   Apply Cut &amp; Stack to Resolve
                 </button>
               </div>
+
+              {/* In-Place Gap Closer after manual take deletions (V1 + linked A1) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
+                <div className="min-w-52 flex-1">
+                  <div className="text-xs font-semibold text-sky-200">
+                    Close Gaps &amp; Stack Clips (Same Timeline · V1 + A1)
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    Deleted repeated or bad takes manually? Click to close all empty spaces and
+                    stack remaining V1 + A1 clips tightly back-to-back in-place.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!bridgeConnected || Boolean(busyLabel)}
+                  onClick={handleCloseGaps}
+                  className="inline-flex items-center gap-2 rounded-lg border border-sky-400/50 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  Close Gaps &amp; Stack Now
+                </button>
+              </div>
             </section>
           </div>
         )}
 
-        {/* TAB 2: POP-UP CAPTIONS */}
+        {/* TAB 2: SPEED & PACING (NATIVE OTIO 1.0x / 1.25x / 1.5x) */}
+        {tab === "speed" && (
+          <SpeedPacingPanel
+            resolveConnected={bridgeConnected}
+            onApplied={() => markStepDone("speed")}
+          />
+        )}
+
+        {/* TAB 3: POP-UP CAPTIONS */}
         {tab === "captions" && (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             {/* ASR, 3-Stage Accuracy Pipeline & Style Controls */}
@@ -2021,6 +2100,62 @@ export default function App() {
 
         {/* TAB 12: FRAME & MASK STUDIO */}
         {tab === "frame_mask" && <FrameMaskPanel resolveConnected={bridgeConnected} />}
+
+        {/* TAB 13: FINAL AUDIO MASTER */}
+        {tab === "audio_master" && (
+          <AudioMasterPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+            onApplied={() => markStepDone("audio_master")}
+          />
+        )}
+
+        {/* TABS 14-16: MOTION GRAPHICS & ECLIPSE PIPELINE */}
+        {(tab === "kinetic" || tab === "motion_graphics" || tab === "eclipse") && (
+          <MotionGraphicsPanel
+            key={tab}
+            style={tab}
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            words={words}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+            onApplied={() => markStepDone(tab)}
+          />
+        )}
+
+        {/* TAB 18: IMAGE ANIMATION + AUTO-SYNCED SFX */}
+        {tab === "image_anim" && (
+          <ImageAnimPanel
+            bridgeConnected={bridgeConnected}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onApplied={() => markStepDone("image_anim")}
+          />
+        )}
+
+        {/* TAB 19: AUTO IMAGES + GREEN SCREEN REMOVAL */}
+        {tab === "auto_images" && (
+          <AutoImagesPanel
+            fps={fps}
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+            onApplied={() => markStepDone("auto_images")}
+          />
+        )}
       </main>
 
       {/* MacBook M2 Health Footer */}
@@ -2046,6 +2181,31 @@ export default function App() {
           <span className="text-zinc-500">100% Local · Zero Cloud Cost · Resolve 21.2+ Free</span>
         </div>
       </footer>
+
+      <CleanProjectModal
+        isOpen={showCleanModal}
+        onClose={() => setShowCleanModal(false)}
+        onCleaned={(res) => {
+          setAnalysis(null);
+          setNewTimelineName("");
+          setFocusedPauseIndex(null);
+          setWords([]);
+          setCues([]);
+          setSyncStats(null);
+          setAccuracyReport(null);
+          setSelectedCueIdx(0);
+          setErrorMsg(null);
+          handleResetWorkflow();
+          const freedMb = (res.disk.total_bytes_freed / (1024 * 1024)).toFixed(1);
+          const projLabel = res.project_name || "Project";
+          setSuccessMsg(
+            res.resolve
+              ? `Cleaned ${projLabel}: removed ${res.resolve.deleted_timelines} timeline(s), ${res.resolve.deleted_clips} clip(s), ${res.resolve.deleted_folders} bin(s) & freed ${freedMb} MB (Project Settings preserved).`
+              : `Cleaned SilenceCut disk cache & freed ${freedMb} MB.`
+          );
+          pollHealth();
+        }}
+      />
     </div>
   );
 }
