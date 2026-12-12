@@ -1,4 +1,4 @@
-/** Typed API client for Tab 10: Facecam Pro Enhancer (Hybrid Color Page + Low-Light Polish). */
+/** Typed API client for Tab 10: Facecam Pro Enhancer (3D LUT Color Suite + Low-Light Polish). */
 
 export type FacecamPresetId =
   | "crisp_studio"
@@ -14,6 +14,84 @@ export type LightingClass =
   | "cool_dim"
   | "low_light_noisy"
   | "overexposed_flat";
+
+export interface ColorWheelValues {
+  r: number;
+  g: number;
+  b: number;
+  master: number;
+}
+
+export interface HslBandAdjustment {
+  hue: number;
+  sat: number;
+  lum: number;
+}
+
+export type HslBandKey = "red" | "orange" | "yellow" | "green" | "cyan" | "blue";
+
+export interface HslAdjustments {
+  red: HslBandAdjustment;
+  orange: HslBandAdjustment;
+  yellow: HslBandAdjustment;
+  green: HslBandAdjustment;
+  cyan: HslBandAdjustment;
+  blue: HslBandAdjustment;
+}
+
+export interface ProColorGrade {
+  exposure_ev: number;
+  temperature: number;
+  tint: number;
+  lift: ColorWheelValues;
+  gamma: ColorWheelValues;
+  gain: ColorWheelValues;
+  offset: ColorWheelValues;
+  contrast: number;
+  pivot: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  highlight_rolloff: number;
+  saturation: number;
+  vibrance: number;
+  skin_protect: number;
+  hsl: HslAdjustments;
+}
+
+export const NEUTRAL_WHEEL: ColorWheelValues = { r: 0, g: 0, b: 0, master: 0 };
+export const NEUTRAL_HSL_BAND: HslBandAdjustment = { hue: 0, sat: 0, lum: 0 };
+
+export function createNeutralProColorGrade(): ProColorGrade {
+  return {
+    exposure_ev: 0,
+    temperature: 0,
+    tint: 0,
+    lift: { ...NEUTRAL_WHEEL },
+    gamma: { ...NEUTRAL_WHEEL },
+    gain: { ...NEUTRAL_WHEEL },
+    offset: { ...NEUTRAL_WHEEL },
+    contrast: 1.0,
+    pivot: 0.435,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    highlight_rolloff: 0.3,
+    saturation: 1.0,
+    vibrance: 0,
+    skin_protect: 0.78,
+    hsl: {
+      red: { ...NEUTRAL_HSL_BAND },
+      orange: { ...NEUTRAL_HSL_BAND },
+      yellow: { ...NEUTRAL_HSL_BAND },
+      green: { ...NEUTRAL_HSL_BAND },
+      cyan: { ...NEUTRAL_HSL_BAND },
+      blue: { ...NEUTRAL_HSL_BAND },
+    },
+  };
+}
 
 export interface FacecamPresetInfo {
   preset_id: FacecamPresetId;
@@ -40,6 +118,10 @@ export interface FacecamOverrides {
   sharpness: number;
   denoise: number;
   vignette: number;
+  use_3d_lut: boolean;
+  per_clip_auto: boolean;
+  lut_size: number;
+  pro_color: ProColorGrade | null;
 }
 
 export interface LightingTelemetry {
@@ -52,6 +134,10 @@ export interface LightingTelemetry {
   wb_shift_bg: number;
   sharpness_score: number;
   noise_floor_est: number;
+  skin_pixel_ratio?: number;
+  skin_luma_mean?: number;
+  skin_sat_mean?: number;
+  skin_hue_deg?: number;
   lighting_class: LightingClass;
   recommended_mode: FacecamMode;
   summary: string;
@@ -113,6 +199,8 @@ export interface FacecamAnalyzeResponse {
   telemetry: LightingTelemetry;
   effective_mode: FacecamMode;
   cdl: ComputedCdl;
+  pro_grade: ProColorGrade | null;
+  lut_path: string | null;
   raw_preview_url: string;
   enhanced_preview_url: string;
   filter_chain_summary: string;
@@ -142,6 +230,9 @@ export interface FacecamApplyResponse {
   effective_mode: FacecamMode;
   telemetry: LightingTelemetry;
   cdl: ComputedCdl;
+  pro_grade: ProColorGrade | null;
+  lut_path: string | null;
+  lut_applied_clips: number;
   applied_clips: number;
   output_video_path: string | null;
   drx_path_used: string | null;
