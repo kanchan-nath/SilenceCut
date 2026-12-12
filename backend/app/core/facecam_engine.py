@@ -31,16 +31,22 @@ def resolve_drx_path(preset_id: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    s = str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return s
+
+
 def build_ffmpeg_facecam_filter_chain(
     telemetry: LightingTelemetry,
     cdl: ComputedCdl,
     overrides: FacecamOverrides,
     include_denoise: bool = True,
+    lut_path: Path | None = None,
 ) -> str:
-    """Build a lightweight, DSLR-style FFmpeg filter chain from telemetry + CDL + sliders."""
+    """Build a lightweight, DSLR-style FFmpeg filter chain from telemetry + 3D LUT (or CDL) + sliders."""
     filters: list[str] = []
 
-    # 1. 3D spatial+temporal denoise BEFORE sharpening (prevents evening grain amplification)
+    # 1. 3D spatial+temporal denoise BEFORE color/sharpening (prevents evening grain amplification)
     if include_denoise and overrides.denoise > 0.02:
         # Scale gently with measured noise floor
         noise_boost = 1.25 if telemetry.noise_floor_est > 0.018 else 0.90
@@ -51,36 +57,40 @@ def build_ffmpeg_facecam_filter_chain(
         ct = round(2.0 + d * 5.0, 2)
         filters.append(f"hqdn3d=luma_spatial={ls}:chroma_spatial={cs}:luma_tmp={lt}:chroma_tmp={ct}")
 
-    # 2. Exposure, contrast, gamma, saturation mapped from computed CDL
-    avg_slope = sum(cdl.slope) / 3.0
-    avg_offset = sum(cdl.offset) / 3.0
-    avg_power = sum(cdl.power) / 3.0
+    # 2. Color grading: exact 33x33x33 .cube 3D LUT (1:1 parity with DaVinci Resolve Color Page)
+    if lut_path is not None and lut_path.is_file():
+        escaped = _escape_ffmpeg_filter_path(lut_path)
+        filters.append(f"lut3d=file='{escaped}':interp=tetrahedral")
+    else:
+        # Fallback: Exposure, contrast, gamma, saturation mapped from computed CDL
+        avg_slope = sum(cdl.slope) / 3.0
+        avg_offset = sum(cdl.offset) / 3.0
+        avg_power = sum(cdl.power) / 3.0
 
-    # FFmpeg eq: brightness in [-1, 1], contrast in [-2, 2], gamma in [0.1, 10] (gamma > 1 lifts midtones)
-    brightness = round(_clamp(avg_offset + (avg_slope - 1.0) * 0.14, -0.18, 0.18), 4)
-    contrast = round(_clamp(overrides.contrast_boost, 0.80, 1.35), 4)
-    gamma = round(_clamp(1.0 / max(avg_power, 0.5), 0.80, 1.28), 4)
-    saturation = round(_clamp(cdl.saturation, 0.72, 1.40), 4)
-    filters.append(f"eq=brightness={brightness}:contrast={contrast}:gamma={gamma}:saturation={saturation}")
+        brightness = round(_clamp(avg_offset + (avg_slope - 1.0) * 0.14, -0.18, 0.18), 4)
+        contrast = round(_clamp(overrides.contrast_boost, 0.80, 1.35), 4)
+        gamma = round(_clamp(1.0 / max(avg_power, 0.5), 0.80, 1.28), 4)
+        saturation = round(_clamp(cdl.saturation, 0.72, 1.40), 4)
+        filters.append(f"eq=brightness={brightness}:contrast={contrast}:gamma={gamma}:saturation={saturation}")
 
-    # 3. White-balance & warmth colorbalance on midtones/highlights
-    r_delta = _clamp((cdl.slope[0] - avg_slope) * 0.65, -0.18, 0.18)
-    g_delta = _clamp((cdl.slope[1] - avg_slope) * 0.65, -0.14, 0.14)
-    b_delta = _clamp((cdl.slope[2] - avg_slope) * 0.65, -0.18, 0.18)
-    if abs(r_delta) > 0.003 or abs(g_delta) > 0.003 or abs(b_delta) > 0.003:
-        filters.append(
-            f"colorbalance=rm={r_delta:.4f}:gm={g_delta:.4f}:bm={b_delta:.4f}:"
-            f"rh={r_delta * 0.5:.4f}:gh={g_delta * 0.5:.4f}:bh={b_delta * 0.5:.4f}"
-        )
+        # White-balance & warmth colorbalance on midtones/highlights
+        r_delta = _clamp((cdl.slope[0] - avg_slope) * 0.65, -0.18, 0.18)
+        g_delta = _clamp((cdl.slope[1] - avg_slope) * 0.65, -0.14, 0.14)
+        b_delta = _clamp((cdl.slope[2] - avg_slope) * 0.65, -0.18, 0.18)
+        if abs(r_delta) > 0.003 or abs(g_delta) > 0.003 or abs(b_delta) > 0.003:
+            filters.append(
+                f"colorbalance=rm={r_delta:.4f}:gm={g_delta:.4f}:bm={b_delta:.4f}:"
+                f"rh={r_delta * 0.5:.4f}:gh={g_delta * 0.5:.4f}:bh={b_delta * 0.5:.4f}"
+            )
 
-    # 4. Contrast Adaptive Sharpening (sharpens eyes/hair without harsh halos)
+    # 3. Contrast Adaptive Sharpening (sharpens eyes/hair without harsh halos)
     if overrides.sharpness > 0.01:
         # Slightly restrain sharpening on very noisy frames
         sharp_scale = 0.78 if telemetry.noise_floor_est > 0.022 else 1.0
         cas_strength = round(_clamp(overrides.sharpness * 0.85 * sharp_scale, 0.05, 0.85), 3)
         filters.append(f"cas=strength={cas_strength}")
 
-    # 5. Subtle subject-separation vignette (DSLR optical falloff)
+    # 4. Subtle subject-separation vignette (DSLR optical falloff)
     if overrides.vignette > 0.02:
         angle = round(_clamp(0.18 + overrides.vignette * 0.42, 0.15, math.pi / 4.2), 3)
         filters.append(f"vignette=angle={angle}:mode=forward")
@@ -110,6 +120,7 @@ def render_before_after_preview(
     res_raw = subprocess.run(
         [
             ffmpeg_bin,
+            "-nostdin",
             "-y",
             "-v",
             "error",
@@ -125,6 +136,7 @@ def render_before_after_preview(
             "3",
             str(raw_out),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=15,
@@ -138,6 +150,7 @@ def render_before_after_preview(
     res_enh = subprocess.run(
         [
             ffmpeg_bin,
+            "-nostdin",
             "-y",
             "-v",
             "error",
@@ -153,6 +166,7 @@ def render_before_after_preview(
             "3",
             str(enhanced_out),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=15,
@@ -185,6 +199,7 @@ def render_mode_b_videotoolbox_clip(
     # Prefer h264_videotoolbox (.mov) for instant scrubbing in DaVinci Resolve Free on M2
     base_cmd = [
         ffmpeg_bin,
+        "-nostdin",
         "-y",
         "-v",
         "error",
@@ -210,7 +225,7 @@ def render_mode_b_videotoolbox_clip(
         "+faststart",
         str(output_path),
     ]
-    proc = subprocess.run(vt_cmd, capture_output=True, text=True, timeout=300, check=False)
+    proc = subprocess.run(vt_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False)
     if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
         return output_path
 
@@ -228,7 +243,7 @@ def render_mode_b_videotoolbox_clip(
         "+faststart",
         str(output_path),
     ]
-    proc_fb = subprocess.run(fb_cmd, capture_output=True, text=True, timeout=300, check=False)
+    proc_fb = subprocess.run(fb_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False)
     if proc_fb.returncode != 0 or not output_path.is_file():
         raise RuntimeError(f"FFmpeg Mode B render failed: {proc_fb.stderr.strip()}")
     return output_path
