@@ -71,6 +71,7 @@ def test_bridge_roundtrip_snapshot_and_apply() -> None:
                         "project_name": "Demo",
                         "timeline_name": "Timeline 1",
                         "timeline_fps": 24.0,
+                        "audio_items": [],
                         "items": [
                             {
                                 "clip_index": 0,
