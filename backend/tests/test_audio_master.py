@@ -406,19 +406,59 @@ def test_clip_override_skip_and_trim_on_a2(tmp_path: Path) -> None:
 
 
 def test_classify_video_backed_broll_and_short_icon_pops_and_legacy_normalization() -> None:
-    # Video-backed clip on A3 -> broll_sfx
-    mp4_clip = AudioMasterClipInfo(
-        clip_id="A3_0",
-        track_index=3,
-        clip_index=0,
-        name="Scene_01.mp4",
-        file_path="/tmp/Scene_01.mp4",
-        tl_start=0.0,
-        tl_end=4.0,
-        duration_sec=4.0,
-    )
-    role_mp4, _ = classify_track_role(3, "Audio 3", [mp4_clip], enabled=True)
+    # Video-backed clip on A3 -> broll_sfx (even if filename contains 'pop', 'icon', or 'popular')
+    mp4_clips = [
+        AudioMasterClipInfo(
+            clip_id="A3_0",
+            track_index=3,
+            clip_index=0,
+            name="popular_tech_icon_demo.mp4",
+            file_path="/tmp/popular_tech_icon_demo.mp4",
+            tl_start=0.0,
+            tl_end=4.0,
+            duration_sec=4.0,
+        ),
+        AudioMasterClipInfo(
+            clip_id="A3_1",
+            track_index=3,
+            clip_index=1,
+            name="white_sticker_scene.mp4",
+            file_path="/tmp/white_sticker_scene.mp4",
+            tl_start=5.0,
+            tl_end=9.0,
+            duration_sec=4.0,
+        ),
+    ]
+    role_mp4, _ = classify_track_role(3, "Audio 3", mp4_clips, enabled=True)
     assert role_mp4 == "broll_sfx"
+
+    # SilenceCut_Markings .mov should still classify as icon_sfx despite .mov extension
+    marking_clip = AudioMasterClipInfo(
+        clip_id="A4_0",
+        track_index=4,
+        clip_index=0,
+        name="SilenceCut_Markings_Arrow.mov",
+        file_path="/tmp/SilenceCut_Markings_Arrow.mov",
+        tl_start=1.0,
+        tl_end=3.0,
+        duration_sec=2.0,
+    )
+    role_mark, _ = classify_track_role(4, "Audio 4", [marking_clip], enabled=True)
+    assert role_mark == "icon_sfx"
+
+    # Substring false-positives ('silicon', 'white', 'popular') on .wav must not match icon_sfx/script_sfx
+    ambig_wav = AudioMasterClipInfo(
+        clip_id="A5_0",
+        track_index=5,
+        clip_index=0,
+        name="silicon_popular_white_track.wav",
+        file_path="/tmp/silicon_popular_white_track.wav",
+        tl_start=0.0,
+        tl_end=30.0,
+        duration_sec=30.0,
+    )
+    role_ambig, _ = classify_track_role(5, "Audio 5", [ambig_wav], enabled=True)
+    assert role_ambig == "bgm"
 
     # Short <= 0.85s clips on A4 -> icon_sfx
     pop_clip = AudioMasterClipInfo(
