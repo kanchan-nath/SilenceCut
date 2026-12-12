@@ -92,7 +92,7 @@ class SilenceCutPopUp extends HTMLElement {
         line-height: 1.14;
         letter-spacing: -0.01em;
         paint-order: stroke fill;
-        transform-origin: center center;
+        transform-origin: 50% 82%;
         will-change: transform;
       }
     `;
@@ -310,35 +310,33 @@ class SilenceCutPopUp extends HTMLElement {
         if (ms < w.startMs) {
           el.style.color = baseColor;
           el.style.opacity = "0";
-          el.style.transform = "translateY(14px) scale(0.550)";
+          el.style.transform = "scale(0.820)";
           return;
         }
         const elapsed = Math.max(0, ms - w.startMs);
-        const revealDur = clamp(wordDur * 0.45, 80, 145);
+        const revealDur = clamp(wordDur * 0.42, 75, 135);
         const prog = clamp(elapsed / revealDur, 0, 1);
-        const wScale = popScale(prog, clamp(peak * 1.05, 1.05, 1.38));
-        const slideY = (1 - prog) * 14 - (idx === activeIdx ? 2.5 : 0);
+        const wScale = popScale(prog, clamp(peak, 1.0, 1.32));
         el.style.color = idx === activeIdx ? hiColor : baseColor;
-        el.style.opacity = `${clamp(prog * 2.2, 0, 1).toFixed(3)}`;
-        el.style.transform = `translateY(${slideY.toFixed(2)}px) scale(${(idx === activeIdx ? wScale * 1.03 : 1.0).toFixed(3)})`;
+        el.style.opacity = `${clamp(prog * 2.4, 0, 1).toFixed(3)}`;
+        el.style.transform = `scale(${(idx === activeIdx ? wScale : 1.0).toFixed(3)})`;
         return;
       }
 
       if (idx === activeIdx) {
         const elapsed = Math.max(0, ms - w.startMs);
-        const wScale = popScale(elapsed / adaptivePop, peak) * (isCenterPunch ? 1.06 : 1.04);
-        const liftY = (isCenterPunch ? -4.5 : -3.5) * clamp(elapsed / (adaptivePop * 0.6), 0, 1);
+        const wScale = popScale(elapsed / adaptivePop, clamp(peak, 1.0, 1.32));
         el.style.color = hiColor;
         el.style.opacity = "1";
-        el.style.transform = `translateY(${liftY.toFixed(2)}px) scale(${wScale.toFixed(3)})`;
+        el.style.transform = `scale(${wScale.toFixed(3)})`;
       } else if (activeIdx !== -1 && idx < activeIdx) {
         el.style.color = baseColor;
         el.style.opacity = "1";
-        el.style.transform = "translateY(0px) scale(1.000)";
+        el.style.transform = "scale(1.000)";
       } else {
         el.style.color = baseColor;
         el.style.opacity = isCenterPunch ? "0.92" : "0.86";
-        el.style.transform = "translateY(0px) scale(1.000)";
+        el.style.transform = "scale(1.000)";
       }
     });
   }
