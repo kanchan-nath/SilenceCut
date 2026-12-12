@@ -3857,36 +3857,129 @@ local function handle_get_all_audio_tracks_snapshot(payload)
 end
 
 local function _append_audio_wav_safe(mp, mpi, track_idx, rec_frame, clip, tl_fps)
-  -- Primary: omit startFrame/endFrame so Resolve appends the exact pre-rendered WAV duration
-  -- without the Frames==0 immediate-after-ImportMedia truncation bug.
-  local primary_info = {
-    mediaPoolItem = mpi,
-    mediaType = 2,
-    trackIndex = track_idx,
-    recordFrame = rec_frame,
-  }
-  local ok_p, items_p = pcall(function() return mp:AppendToTimeline({ primary_info }) end)
-  if ok_p and type(items_p) == "table" and items_p[1] then
-    pcall(function() items_p[1]:SetClipEnabled(true) end)
-    return items_p[1]
+  local end_frame = _get_audio_clip_end_frame(mpi, clip, tl_fps)
+  local mpi_frames = 0
+  local mpi_ch = ""
+  local ok_pr, props = pcall(function() return mpi:GetClipProperty() end)
+  if ok_pr and type(props) == "table" then
+    mpi_frames = safe_num(props["Frames"], 0)
+    mpi_ch = safe_str(props["Audio Ch"], "")
   end
 
-  -- Fallback: explicit startFrame/endFrame using durationMs/durationFrames
-  local end_frame = _get_audio_clip_end_frame(mpi, clip, tl_fps)
-  local fb_info = {
-    mediaPoolItem = mpi,
-    mediaType = 2,
-    trackIndex = track_idx,
-    recordFrame = rec_frame,
-    startFrame = 0,
-    endFrame = end_frame,
+  local strategies = {
+    {
+      name = "mt2_full",
+      info = {
+        mediaPoolItem = mpi,
+        mediaType = 2,
+        trackIndex = track_idx,
+        recordFrame = rec_frame,
+      },
+    },
+    {
+      name = "mt2_framed",
+      info = {
+        mediaPoolItem = mpi,
+        mediaType = 2,
+        trackIndex = track_idx,
+        recordFrame = rec_frame,
+        startFrame = 0,
+        endFrame = end_frame,
+      },
+    },
+    {
+      name = "nomt_full",
+      info = {
+        mediaPoolItem = mpi,
+        trackIndex = track_idx,
+        recordFrame = rec_frame,
+      },
+    },
+    {
+      name = "nomt_framed",
+      info = {
+        mediaPoolItem = mpi,
+        trackIndex = track_idx,
+        recordFrame = rec_frame,
+        startFrame = 0,
+        endFrame = end_frame,
+      },
+    },
   }
-  local ok_f, items_f = pcall(function() return mp:AppendToTimeline({ fb_info }) end)
-  if ok_f and type(items_f) == "table" and items_f[1] then
-    pcall(function() items_f[1]:SetClipEnabled(true) end)
-    return items_f[1]
+
+  local diag = {
+    end_frame = end_frame,
+    mpi_frames = mpi_frames,
+    mpi_ch = mpi_ch,
+  }
+
+  for _, strat in ipairs(strategies) do
+    local ok_a, items_a = pcall(function() return mp:AppendToTimeline({ strat.info }) end)
+    diag[strat.name .. "_ok"] = ok_a
+    diag[strat.name .. "_n"] = (ok_a and type(items_a) == "table") and #items_a or 0
+    if ok_a and type(items_a) == "table" and items_a[1] then
+      pcall(function() items_a[1]:SetClipEnabled(true) end)
+      return items_a[1], strat.name
+    end
   end
-  return nil
+
+  return nil, diag
+end
+
+local function _delete_timeline_items_robust(tl, track_idx, to_delete)
+  if not tl or not to_delete or #to_delete == 0 then
+    return 0, 0, true
+  end
+
+  local before_list = tl:GetItemListInTrack("audio", track_idx) or {}
+  local items_before = #before_list
+  local expected_after = math.max(0, items_before - #to_delete)
+
+  -- Strategy 1: Batch delete in chunks of 25 with ripple=false
+  local batch_size = 25
+  for i = 1, #to_delete, batch_size do
+    local batch = {}
+    for j = i, math.min(#to_delete, i + batch_size - 1) do
+      batch[#batch + 1] = to_delete[j]
+    end
+    pcall(function() return tl:DeleteClips(batch, false) end)
+  end
+  wait_sec(0.05)
+
+  local after_list = tl:GetItemListInTrack("audio", track_idx) or {}
+  local items_after = #after_list
+  if items_after <= expected_after then
+    return items_before, items_after, true
+  end
+
+  -- Strategy 2: Retry 1-arg DeleteClips(batch) in chunks of 25
+  for i = 1, #to_delete, batch_size do
+    local batch = {}
+    for j = i, math.min(#to_delete, i + batch_size - 1) do
+      batch[#batch + 1] = to_delete[j]
+    end
+    pcall(function() return tl:DeleteClips(batch) end)
+  end
+  wait_sec(0.05)
+
+  after_list = tl:GetItemListInTrack("audio", track_idx) or {}
+  items_after = #after_list
+  if items_after <= expected_after then
+    return items_before, items_after, true
+  end
+
+  -- Strategy 3: Per-item deletion fallback
+  for _, it in ipairs(to_delete) do
+    local ok1, res1 = pcall(function() return tl:DeleteClips({ it }, false) end)
+    if not (ok1 and res1) then
+      pcall(function() return tl:DeleteClips({ it }) end)
+    end
+  end
+  wait_sec(0.05)
+
+  after_list = tl:GetItemListInTrack("audio", track_idx) or {}
+  items_after = #after_list
+  return items_before, items_after, (items_after <= expected_after)
 end
 
 local function handle_apply_audio_master(payload)
@@ -3897,6 +3990,17 @@ local function handle_apply_audio_master(payload)
 
   local clips = payload.clips or {}
   if #clips == 0 then error("clips is empty.") end
+
+  -- Ensure Resolve is on the Edit page so DuplicateTimeline, DeleteClips, and AppendToTimeline work reliably
+  local cur_page = ""
+  local ok_pg, pg = pcall(function() return r:GetCurrentPage() end)
+  if ok_pg and pg then cur_page = tostring(pg) end
+  if cur_page ~= "edit" then
+    pcall(function() r:OpenPage("edit") end)
+    wait_sec(0.15)
+    local ok_pg2, pg2 = pcall(function() return r:GetCurrentPage() end)
+    if ok_pg2 and pg2 then cur_page = tostring(pg2) end
+  end
 
   local output_mode = safe_str(payload.outputMode, "in_place_duplicated_timeline")
   local source_timeline_name = safe_str(tl:GetName(), "Timeline")
@@ -3927,10 +4031,31 @@ local function handle_apply_audio_master(payload)
     if not new_tl then
       error("Resolve DuplicateTimeline failed for: " .. tostring(target_name) .. " (original timeline left untouched).")
     end
+    local expected_name = safe_str(new_tl:GetName(), target_name)
+
+    -- Activate the duplicated timeline and re-fetch fresh MediaPool + Timeline handles so
+    -- AppendToTimeline targets the new timeline instead of the original one.
     pcall(function() proj:SetCurrentTimeline(new_tl) end)
-    tl = new_tl
+    wait_sec(0.25)
+    _, proj, mp, tl = get_context()
+
+    if not tl or safe_str(tl:GetName(), "") ~= expected_name then
+      pcall(function() proj:SetCurrentTimeline(new_tl) end)
+      wait_sec(0.35)
+      _, proj, mp, tl = get_context()
+    end
+
+    if not tl or safe_str(tl:GetName(), "") ~= expected_name then
+      error(
+        "Resolve did not switch active timeline to duplicated '"
+          .. expected_name
+          .. "' (active is '"
+          .. (tl and safe_str(tl:GetName(), "") or "nil")
+          .. "'). Original timeline left untouched."
+      )
+    end
+
     duplicated_timeline = true
-    wait_sec(0.05)
   end
 
   local bin_name = safe_str(payload.binName, "SilenceCut_AudioMaster")
@@ -3972,6 +4097,7 @@ local function handle_apply_audio_master(payload)
     local replaced_clips = 0
     local failed_clips = 0
     local placed_tracks = json.arr({})
+    local first_fail_summary = nil
 
     for _, t_idx in ipairs(track_order) do
       local track_clips = by_track[t_idx]
@@ -3980,6 +4106,19 @@ local function handle_apply_audio_master(payload)
         if not ok_add or not added then pcall(function() return tl:AddTrack("audio") end) end
         cur_a_tracks = cur_a_tracks + 1
       end
+
+      -- Unlock track if locked (restored after track finishes) and ensure enabled
+      local was_locked = false
+      local ok_lk, lk_val = pcall(function() return tl:GetIsTrackLocked("audio", t_idx) end)
+      if ok_lk and lk_val == true then
+        was_locked = true
+        pcall(function() tl:SetTrackLock("audio", t_idx, false) end)
+      end
+      pcall(function() tl:SetTrackEnable("audio", t_idx, true) end)
+
+      local track_subtype = ""
+      local ok_st, st_val = pcall(function() return tl:GetTrackSubType("audio", t_idx) end)
+      if ok_st and st_val then track_subtype = tostring(st_val) end
 
       -- Locate the exact existing audio clips on this track and unlink any linked video clips
       -- BEFORE deleting, so B-Roll video on V2+ is NEVER deleted!
@@ -3993,7 +4132,6 @@ local function handle_apply_audio_master(payload)
         if c_idx >= 0 and existing_items[c_idx + 1] then
           target_item = existing_items[c_idx + 1]
         else
-          -- Fallback: match by closest timeline start frame
           local want_abs = tl_start_frame + math.floor(safe_num(clip.tlStartFrame, 0))
           local best_diff = 1e9
           for _, it in ipairs(existing_items) do
@@ -4015,21 +4153,75 @@ local function handle_apply_audio_master(payload)
         end
       end
 
-      if #to_delete > 0 then
-        pcall(function() tl:DeleteClips(to_delete, false) end)
-        wait_sec(0.02)
+      local items_before_del, items_after_del, del_cleared = _delete_timeline_items_robust(tl, t_idx, to_delete)
+      http_request("POST", "/bridge/debug", {
+        event = "apply_audio_master_track_cleared",
+        track_index = t_idx,
+        track_subtype = track_subtype,
+        was_locked = was_locked,
+        to_delete = #to_delete,
+        items_before_del = items_before_del,
+        items_after_del = items_after_del,
+        del_cleared = del_cleared,
+        cur_page = cur_page,
+        cur_tl_name = safe_str(tl:GetName(), ""),
+      })
+
+      -- Batch-import rendered WAVs for this track in chunks of 25 for speed & stability
+      local mpi_by_path = {}
+      local unique_paths = {}
+      local seen_paths = {}
+      for _, clip in ipairs(track_clips) do
+        local fp = safe_str(clip.filePath, "")
+        if #fp > 0 and not seen_paths[fp] then
+          seen_paths[fp] = true
+          unique_paths[#unique_paths + 1] = fp
+        end
       end
 
-      pcall(function() tl:SetTrackEnable("audio", t_idx, true) end)
+      local import_batch_size = 25
+      for i = 1, #unique_paths, import_batch_size do
+        local chunk = {}
+        for j = i, math.min(#unique_paths, i + import_batch_size - 1) do
+          chunk[#chunk + 1] = unique_paths[j]
+        end
+        local ok_imp, imported = pcall(function() return mp:ImportMedia(chunk) end)
+        if ok_imp and type(imported) == "table" then
+          for _, m in ipairs(imported) do
+            local ok_p, pr = pcall(function() return m:GetClipProperty() end)
+            if ok_p and type(pr) == "table" and pr["File Path"] and #tostring(pr["File Path"]) > 0 then
+              mpi_by_path[tostring(pr["File Path"])] = m
+            end
+          end
+        end
+      end
+
+      -- Fallback MediaPool lookup for any WAV already present in MediaPool
+      local need_lookup = false
+      for _, fp in ipairs(unique_paths) do
+        if not mpi_by_path[fp] then
+          need_lookup = true
+          break
+        end
+      end
+      if need_lookup then
+        local _, by_path = collect_media_lookup(mp, tl)
+        for _, fp in ipairs(unique_paths) do
+          if not mpi_by_path[fp] and by_path[fp] then
+            mpi_by_path[fp] = by_path[fp]
+          end
+        end
+      end
 
       local track_replaced = 0
+      local track_fail_logs = 0
       for _, clip in ipairs(track_clips) do
         local file_path = safe_str(clip.filePath, "")
-        local imported = mp:ImportMedia({ file_path }) or {}
-        local mpi = imported[1]
-        if not mpi then
-          local _, by_path = collect_media_lookup(mp, tl)
-          mpi = by_path[file_path]
+        local mpi = mpi_by_path[file_path]
+        if not mpi and #file_path > 0 then
+          local imported_one = mp:ImportMedia({ file_path }) or {}
+          mpi = imported_one[1]
+          if mpi then mpi_by_path[file_path] = mpi end
         end
 
         if mpi then
@@ -4040,24 +4232,54 @@ local function handle_apply_audio_master(payload)
             rec_frame = tl_start_frame + math.floor(math.max(0.0, safe_num(clip.tlStart, 0.0)) * tl_fps + 0.5)
           end
 
-          local placed_item = _append_audio_wav_safe(mp, mpi, t_idx, rec_frame, clip, tl_fps)
+          local placed_item, strat_or_diag = _append_audio_wav_safe(mp, mpi, t_idx, rec_frame, clip, tl_fps)
           if placed_item then
             replaced_clips = replaced_clips + 1
             track_replaced = track_replaced + 1
           else
             failed_clips = failed_clips + 1
-            http_request("POST", "/bridge/debug", {
-              event = "apply_audio_master_clip_failed",
-              track_index = t_idx,
-              clip_index = clip.clipIndex,
-              file = file_path,
-              rec_frame = rec_frame,
-            })
+            if track_fail_logs < 3 then
+              track_fail_logs = track_fail_logs + 1
+              http_request("POST", "/bridge/debug", {
+                event = "apply_audio_master_clip_failed",
+                track_index = t_idx,
+                track_subtype = track_subtype,
+                clip_index = clip.clipIndex,
+                file = file_path,
+                rec_frame = rec_frame,
+                items_before_del = items_before_del,
+                items_after_del = items_after_del,
+                cur_page = cur_page,
+                cur_tl_name = safe_str(tl:GetName(), ""),
+                diag = strat_or_diag,
+              })
+            end
+            if not first_fail_summary then
+              local d = type(strat_or_diag) == "table" and strat_or_diag or {}
+              first_fail_summary = string.format(
+                "A%d (subtype=%s, page=%s, items=%d->%d, rec=%d, mpi_frames=%s, mpi_ch=%s)",
+                t_idx,
+                track_subtype,
+                cur_page,
+                items_before_del,
+                items_after_del,
+                rec_frame,
+                tostring(d.mpi_frames or "?"),
+                tostring(d.mpi_ch or "?")
+              )
+            end
           end
         else
           failed_clips = failed_clips + 1
+          if not first_fail_summary then
+            first_fail_summary = "ImportMedia returned nil for " .. file_path
+          end
         end
-        wait_sec(0.005)
+        wait_sec(0.002)
+      end
+
+      if was_locked then
+        pcall(function() tl:SetTrackLock("audio", t_idx, true) end)
       end
 
       if track_replaced > 0 then
@@ -4076,7 +4298,8 @@ local function handle_apply_audio_master(payload)
     end
 
     if replaced_clips == 0 then
-      error("Failed to replace any A2+ audio clips on duplicated timeline '" .. safe_str(tl:GetName(), "") .. "'.")
+      local detail = first_fail_summary and (" [" .. first_fail_summary .. "]") or ""
+      error("Failed to replace any A2+ audio clips on duplicated timeline '" .. safe_str(tl:GetName(), "") .. "'." .. detail)
     end
 
     return {
