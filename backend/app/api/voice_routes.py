@@ -1,7 +1,8 @@
-"""FastAPI routes for Tab 5 (Voice Enhancer / Studio Mic Mastering) & Resolve export."""
+"""FastAPI routes for Tab 5 (Voice Enhancer / Audacity Studio Suite) & Resolve export."""
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import uuid
 from dataclasses import asdict
@@ -24,8 +25,12 @@ from app.core.voice_enhancer import (
     enhance_voice_audio,
     extract_voice_source_wav,
 )
+from app.core.voice_profiler import compute_auto_voice_settings, profile_voice_wav
 from app.core.voice_schemas import (
     AudioMetricsModel,
+    VoiceAutoProfileRequest,
+    VoiceAutoProfileResponse,
+    VoiceDiagnosticProfileModel,
     VoiceEnhanceSettingsModel,
     VoiceExtractRequest,
     VoicePresetInfo,
@@ -78,9 +83,13 @@ async def upload_voice_audio(
         shutil.copyfileobj(file.file, handle)
 
     raw_wav = voice_dir / "raw_48k.wav"
-    try:
+
+    def _decode_and_analyze() -> tuple:
         extract_voice_source_wav(src_upload, raw_wav)
-        metrics, peaks = analyze_wav_metrics(raw_wav)
+        return analyze_wav_metrics(raw_wav)
+
+    try:
+        metrics, peaks = await asyncio.to_thread(_decode_and_analyze)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
@@ -107,9 +116,13 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
             raise HTTPException(status_code=400, detail="file_path is required when source_mode='file'.")
         media_path = payload.file_path.strip()
         filename = Path(media_path).name
-        try:
+
+        def _extract_file() -> tuple:
             extract_voice_source_wav(media_path, raw_wav)
-            metrics, peaks = analyze_wav_metrics(raw_wav)
+            return analyze_wav_metrics(raw_wav)
+
+        try:
+            metrics, peaks = await asyncio.to_thread(_extract_file)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:
@@ -147,7 +160,6 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
                         "Run scripts/install.sh and relaunch Workspace > Scripts > SilenceCut in Resolve."
                     ),
                 ) from exc
-            # Fallback for older Lua worker on Track 1: still pull ALL cut clips from timeline
             try:
                 snap = await bridge_manager.execute_command("get_timeline_snapshot", {})
             except (BridgeUnavailableError, BridgeExecutionError) as fb_exc:
@@ -175,7 +187,6 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
         src_start_frame = float(it.get("src_start_frame") or 0.0)
         src_end_frame = float(it.get("src_end_frame") or 0.0)
         src_start_sec = max(0.0, src_start_frame / clip_fps)
-        # Audio-only clips in Resolve sometimes report src_end_frame == 0; fall back to timeline clip span
         if src_end_frame > src_start_frame:
             src_dur_sec = (src_end_frame - src_start_frame) / clip_fps
         else:
@@ -197,9 +208,13 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
             detail=f"No valid audio clips found on Track A{source_track} of timeline '{tl_name}'.",
         )
 
+    def _assemble_and_analyze() -> tuple:
+        _, count = assemble_timeline_voice_wav(clips, raw_wav)
+        m, pks = analyze_wav_metrics(raw_wav)
+        return count, m, pks
+
     try:
-        _, clip_count = assemble_timeline_voice_wav(clips, raw_wav)
-        metrics, peaks = analyze_wav_metrics(raw_wav)
+        clip_count, metrics, peaks = await asyncio.to_thread(_assemble_and_analyze)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -215,18 +230,55 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
     )
 
 
+@router.post("/auto-profile", response_model=VoiceAutoProfileResponse)
+async def auto_profile_voice(payload: VoiceAutoProfileRequest) -> VoiceAutoProfileResponse:
+    """Analyze voiceover acoustics (pitch, hum, clipping, clicks, mud, sibilance, floor) & auto-tune DSP."""
+    def _run_profile() -> tuple:
+        prof = profile_voice_wav(payload.raw_wav_path)
+        rec, fixes = compute_auto_voice_settings(prof, base_preset=payload.base_preset)
+        return prof, rec, fixes
+
+    try:
+        prof, rec, fixes = await asyncio.to_thread(_run_profile)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return VoiceAutoProfileResponse(
+        profile=VoiceDiagnosticProfileModel(**asdict(prof)),
+        recommended_settings=VoiceEnhanceSettingsModel(**asdict(rec)),
+        applied_fixes=fixes,
+    )
+
+
 @router.post("/process", response_model=VoiceProcessResponse)
 async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessResponse:
-    """Apply studio voice mastering (EQ, sharpen, optional denoise, compression, LUFS norm) & optionally send to Resolve."""
+    """Apply Audacity-class studio voice mastering (optionally auto-profiled) & send to Resolve."""
     voice_dir = get_project_media_dir("voice", payload.job_id)
     out_wav = voice_dir / "SilenceCut_Voice_Enhanced.wav"
 
-    try:
-        result = enhance_voice_audio(
+    def _run_process() -> tuple:
+        auto_prof_model: VoiceDiagnosticProfileModel | None = None
+        applied_fixes: list[str] = []
+        if payload.auto_master:
+            prof = profile_voice_wav(payload.raw_wav_path)
+            core_settings, applied_fixes = compute_auto_voice_settings(
+                prof, base_preset=payload.settings.preset
+            )
+            auto_prof_model = VoiceDiagnosticProfileModel(**asdict(prof))
+        else:
+            core_settings = payload.settings.to_core()
+
+        res = enhance_voice_audio(
             input_wav_path=payload.raw_wav_path,
             output_wav_path=out_wav,
-            settings=payload.settings.to_core(),
+            settings=core_settings,
         )
+        return res, auto_prof_model, applied_fixes
+
+    try:
+        result, auto_prof_model, applied_fixes = await asyncio.to_thread(_run_process)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValueError, RuntimeError) as exc:
@@ -300,6 +352,8 @@ async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessRespo
         resolve_payload=resolve_payload,
         dispatched=dispatched,
         bridge_result=bridge_result,
+        auto_profile=auto_prof_model,
+        applied_fixes=applied_fixes,
     )
 
 
