@@ -15,6 +15,7 @@ from app.core.transitions_engine import (
     auto_select_cuts,
     compute_overlay_hash,
     detect_cut_points,
+    detect_track_trigger_points,
     render_overlay_transition_mov,
     write_transition_sfx_wav,
 )
@@ -187,3 +188,105 @@ def test_transitions_api_presets_autopick_and_overlay_render():
     assert n_body["tier"] == "native"
     assert n_body["resolve_payload"]["transitionType"] == "Cross Dissolve"
     assert len(n_body["resolve_payload"]["cuts"]) == 1
+
+
+def test_detect_track_trigger_points_for_cross_track_screen_recording():
+    """Cross-track clip_starts / clip_ends / clip_both detect non-adjacent V2 screen recordings."""
+    v2_items = [
+        {"clip_index": 0, "name": "macOS_Demo_1.mov", "tl_start": 4.0, "tl_end": 12.0},
+        {"clip_index": 1, "name": "macOS_Demo_2.mov", "tl_start": 18.5, "tl_end": 25.0},
+        # Back-to-back clip touching Demo_2 -> should deduplicate seam in clip_both mode
+        {"clip_index": 2, "name": "macOS_Demo_3.mov", "tl_start": 25.0, "tl_end": 30.0},
+        # Short 0.4s clip filtered out when min_clip_duration_sec=1.0
+        {"clip_index": 3, "name": "Tiny_Flash.mov", "tl_start": 35.0, "tl_end": 35.4},
+    ]
+
+    starts = detect_track_trigger_points(
+        v2_items, mode="clip_starts", timeline_fps=24.0, track_index=2, min_clip_duration_sec=1.0
+    )
+    assert [c.time_sec for c in starts] == [4.0, 18.5, 25.0]
+    assert all(c.edge_kind == "clip_start" for c in starts)
+    assert starts[0].right_clip_name == "macOS_Demo_1.mov"
+
+    ends = detect_track_trigger_points(
+        v2_items, mode="clip_ends", timeline_fps=24.0, track_index=2, min_clip_duration_sec=1.0
+    )
+    assert [c.time_sec for c in ends] == [12.0, 25.0, 30.0]
+    assert all(c.edge_kind == "clip_end" for c in ends)
+
+    both = detect_track_trigger_points(
+        v2_items, mode="clip_both", timeline_fps=24.0, track_index=2, min_clip_duration_sec=1.0
+    )
+    # 25.0s seam appears once, not twice
+    assert [c.time_sec for c in both] == [4.0, 12.0, 18.5, 25.0, 30.0]
+
+
+@pytest.mark.parametrize("direction", ["bottom_to_top", "full_bloom", "left_to_right"])
+def test_bright_flash_renders_custom_direction_blue_glow_and_library_sfx(
+    tmp_path: Path, direction: str
+):
+    """Bright Flash Light renders ProRes 4444 Alpha + peak-aligned real library SFX and varies cache key."""
+    s1 = OverlayTransitionSettings(
+        preset_id="bright_flash",
+        duration_sec=0.4,
+        fps=24,
+        resolution="720p",
+        sfx_style="flash_lens_flare",
+        sfx_volume_db=-8.0,
+        accent_hex="#38BDF8",
+        flash_direction=direction,  # type: ignore[arg-type]
+        flash_intensity=1.15,
+        flash_softness=0.6,
+    )
+    res = render_overlay_transition_mov(s1, cache_dir=tmp_path)
+    assert Path(res.mov_path).is_file()
+    assert res.has_alpha is True
+    assert res.has_audio is True
+
+    # Changing flash_direction or flash_intensity must produce a different cache hash
+    s2 = s1.model_copy(update={"flash_intensity": 0.7})
+    assert compute_overlay_hash(s1) != compute_overlay_hash(s2)
+
+
+def test_bright_flash_api_preset_sfx_and_apply():
+    """FastAPI exposes bright_flash preset, real flash_lens_flare SFX preview, and render-only apply."""
+    client = TestClient(app)
+    presets = client.get("/api/transitions/presets").json()
+    flash_preset = next((p for p in presets if p["id"] == "bright_flash"), None)
+    assert flash_preset is not None
+    assert flash_preset["tier"] == "overlay"
+    assert flash_preset["paired_sfx"] == "flash_lens_flare"
+
+    r_sfx = client.post(
+        "/api/transitions/preview-sfx",
+        json={"preset_id": "bright_flash", "sfx_style": "auto", "duration_sec": 0.42},
+    )
+    assert r_sfx.status_code == 200
+    assert r_sfx.json()["sfx_style"] == "flash_lens_flare"
+    assert client.get(r_sfx.json()["audio_url"]).status_code == 200
+
+    r_apply = client.post(
+        "/api/transitions/apply",
+        json={
+            "preset_id": "bright_flash",
+            "overlay_settings": {
+                "preset_id": "bright_flash",
+                "duration_sec": 0.4,
+                "fps": 24,
+                "resolution": "720p",
+                "sfx_style": "auto",
+                "accent_hex": "#38BDF8",
+                "flash_direction": "bottom_to_top",
+                "flash_intensity": 1.1,
+                "flash_softness": 0.55,
+            },
+            "use_playhead": True,
+            "dispatch_to_resolve": False,
+        },
+    )
+    assert r_apply.status_code == 200
+    body = r_apply.json()
+    assert body["has_alpha"] is True
+    assert body["has_audio"] is True
+    assert body["download_url"]
+
