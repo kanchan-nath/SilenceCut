@@ -21,7 +21,9 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Volume2,
   Wand2,
+  X,
   Zap,
 } from "lucide-react";
 import {
@@ -30,6 +32,7 @@ import {
   applySilenceCuts,
   closeTimelineGaps,
   fetchHealth,
+  parseSelectiveSrt,
   proofreadCaptions,
   rechunkCaptions,
   transcribeCaptions,
@@ -65,6 +68,7 @@ import type {
   AccuracyPipelineReport,
   CaptionCue,
   CaptionPreset,
+  CaptionSfxStyle,
   CaptionStyle,
   CaptionSyncStats,
   ChunkingParams,
@@ -206,6 +210,16 @@ export default function App() {
   const [selectedCueIdx, setSelectedCueIdx] = useState(0);
   const [trackIndex, setTrackIndex] = useState(2);
   const srtInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Selective / Sparse SRT Word-Pop Captions state
+  const [captionMode, setCaptionMode] = useState<"full_asr" | "selective_srt">("full_asr");
+  const [selectiveSrtText, setSelectiveSrtText] = useState("");
+  const [selectiveSrtWarnings, setSelectiveSrtWarnings] = useState<string[]>([]);
+  const [enablePopSfx, setEnablePopSfx] = useState(false);
+  const [sfxTrackIndex, setSfxTrackIndex] = useState(3);
+  const [sfxStyle, setSfxStyle] = useState<CaptionSfxStyle>("soft_pop");
+  const [sfxVolumeDb, setSfxVolumeDb] = useState(-12);
+  const selectiveSrtFileRef = useRef<HTMLInputElement | null>(null);
 
   // UX feedback
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -745,21 +759,130 @@ export default function App() {
     }
   };
 
+  const SAMPLE_SELECTIVE_SRT = `1
+00:00:08,200 --> 00:00:09,900
+STOP DOING THIS
+
+2
+00:00:24,500 --> 00:00:26,400
+10X FASTER WORKFLOW
+
+3
+00:01:12,100 --> 00:01:14,000
+ZERO CLOUD COST`;
+
+  const handleSwitchCaptionMode = (nextMode: "full_asr" | "selective_srt") => {
+    setCaptionMode(nextMode);
+    setErrorMsg(null);
+    if (nextMode === "selective_srt") {
+      setTrackIndex((prev) => (prev <= 2 ? 6 : prev));
+      setStyle((s) =>
+        s.preset === "hormozi_pop"
+          ? {
+              ...s,
+              preset: "word_reveal",
+              font_size: 82,
+              y_percent: 72,
+              pop_intensity: 1.18,
+            }
+          : s
+      );
+      setEnablePopSfx(true);
+    }
+  };
+
+  const handleParseSelectiveSrt = async (rawOverride?: string) => {
+    const raw = (rawOverride ?? selectiveSrtText).trim();
+    if (!raw) {
+      setErrorMsg("Paste selected SRT cues or upload an .srt file first.");
+      return;
+    }
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await parseSelectiveSrt({
+        srt_text: raw,
+        sync_offset_ms: chunking.sync_offset_ms,
+      });
+      setCues(res.cues);
+      setWords(res.words);
+      setSyncStats(null);
+      setAccuracyReport(null);
+      setSelectiveSrtWarnings(res.warnings || []);
+      setSelectedCueIdx(0);
+      setOnlyLowConfidenceCues(false);
+      setSuccessMsg(
+        `Parsed ${res.total_cues} selective pop cue(s) (${res.total_words} words · ${fmtSec(
+          res.span_start_ms / 1000
+        )} → ${fmtSec(res.span_end_ms / 1000)}) with character-weighted word-pop timing.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSelectiveSrtFile = async (file: File) => {
+    try {
+      const rawText = await file.text();
+      setSelectiveSrtText(rawText);
+      await handleParseSelectiveSrt(rawText);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePreviewPopSfx = () => {
+    const url = `/api/captions/sfx-preview/${encodeURIComponent(sfxStyle)}?volume_db=${encodeURIComponent(
+      String(sfxVolumeDb)
+    )}&t=${Date.now()}`;
+    const audio = new Audio(url);
+    void audio.play().catch((err) => {
+      setErrorMsg(err instanceof Error ? err.message : "Could not play Pop SFX preview.");
+    });
+  };
+
+  const handleDeleteCue = (cueIdx: number) => {
+    setCues((prev) => {
+      const filtered = prev
+        .filter((_, idx) => idx !== cueIdx)
+        .map((c, idx) => ({ ...c, index: idx }));
+      setWords(filtered.flatMap((c) => c.words));
+      setSelectedCueIdx((cur) => Math.max(0, Math.min(cur, filtered.length - 1)));
+      return filtered;
+    });
+  };
+
   const handleApplyCaptions = async () => {
     if (!cues.length) return;
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusyLabel(`Placing ${cues.length} OGraf pop-up captions onto Track V${trackIndex}...`);
+    const sfxNote = enablePopSfx ? ` + Pop SFX on A${sfxTrackIndex}` : "";
+    setBusyLabel(`Placing ${cues.length} OGraf pop-up captions onto Track V${trackIndex}${sfxNote}...`);
     try {
       const res = await applyCaptions({
         cues,
         style,
         track_index: trackIndex,
         timeline_fps: fps,
+        enable_pop_sfx: enablePopSfx,
+        sfx_track_index: sfxTrackIndex,
+        sfx_style: sfxStyle,
+        sfx_volume_db: sfxVolumeDb,
       });
       markStepDone("captions");
+      const sfxPlaced = Number(res.placed_sfx_clips ?? 0);
+      const sfxSummary =
+        enablePopSfx && sfxPlaced > 0
+          ? ` + ${sfxPlaced} Pop SFX (${String(res.sfx_style ?? sfxStyle)}) on A${String(
+              res.sfx_track_index ?? sfxTrackIndex
+            )}`
+          : res.sfx_warning
+            ? ` (${String(res.sfx_warning)})`
+            : "";
       setSuccessMsg(
-        `Placed ${String(res.placed_cues ?? cues.length)} OGraf captions on V${String(res.track_index ?? trackIndex)} (${String(res.timeline_name ?? "active timeline")}).`
+        `Placed ${String(res.placed_cues ?? cues.length)} OGraf captions on V${String(
+          res.track_index ?? trackIndex
+        )}${sfxSummary} (${String(res.timeline_name ?? "active timeline")}).`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -770,36 +893,73 @@ export default function App() {
   };
 
   const applyPreset = (preset: CaptionPreset) => {
-    if (preset === "hormozi_pop") {
+    if (preset === "word_reveal") {
       setStyle((s) => ({
         ...s,
         preset,
+        font_size: 82,
         base_color: "#ffffff",
         highlight_color: "#ffe600",
         stroke_color: "#000000",
         stroke_width: 5,
         box_enabled: false,
+        y_percent: 72,
+        pop_intensity: 1.18,
+        uppercase: true,
+      }));
+    } else if (preset === "center_punch") {
+      setStyle((s) => ({
+        ...s,
+        preset,
+        font_size: 100,
+        base_color: "#ffffff",
+        highlight_color: "#ffe600",
+        stroke_color: "#000000",
+        stroke_width: 6,
+        box_enabled: false,
+        y_percent: 50,
+        pop_intensity: 1.24,
+        uppercase: true,
+      }));
+    } else if (preset === "hormozi_pop") {
+      setStyle((s) => ({
+        ...s,
+        preset,
+        font_size: 76,
+        base_color: "#ffffff",
+        highlight_color: "#ffe600",
+        stroke_color: "#000000",
+        stroke_width: 5,
+        box_enabled: false,
+        y_percent: 76,
+        pop_intensity: 1.14,
         uppercase: true,
       }));
     } else if (preset === "clean_box") {
       setStyle((s) => ({
         ...s,
         preset,
+        font_size: 64,
         base_color: "#f8fafc",
         highlight_color: "#38bdf8",
         stroke_width: 0,
         box_enabled: true,
         box_color: "#0f172a",
+        y_percent: 78,
+        pop_intensity: 1.1,
         uppercase: false,
       }));
     } else {
       setStyle((s) => ({
         ...s,
         preset,
+        font_size: 74,
         base_color: "#ffffff",
         highlight_color: "#34d399",
         stroke_width: 2,
         box_enabled: false,
+        y_percent: 76,
+        pop_intensity: 1.12,
         uppercase: true,
       }));
     }
@@ -1318,9 +1478,149 @@ export default function App() {
 
         {/* TAB 3: POP-UP CAPTIONS */}
         {tab === "captions" && (
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-            {/* ASR, 3-Stage Accuracy Pipeline & Style Controls */}
+          <div className="space-y-4">
+            {/* Caption Workflow Mode Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchCaptionMode("full_asr")}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition ${
+                    captionMode === "full_asr"
+                      ? "border-amber-400/70 bg-amber-500/15 text-amber-200"
+                      : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  }`}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Full Video (Whisper ASR)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchCaptionMode("selective_srt")}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition ${
+                    captionMode === "selective_srt"
+                      ? "border-purple-400/70 bg-purple-500/15 text-purple-200 shadow-[0_0_16px_rgba(168,85,247,0.16)]"
+                      : "border-zinc-800 bg-zinc-950/70 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  }`}
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  Selective Pop SRT (Claude / Custom)
+                </button>
+              </div>
+              <span className="text-[11px] text-zinc-400">
+                {captionMode === "selective_srt"
+                  ? "Drop or paste selected .srt lines → instant word-pop captions on V5–V12 + optional Pop SFX"
+                  : "Local Apple Silicon Whisper transcription + 3-stage accuracy proofreading"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            {/* ASR / Selective SRT & Style Controls */}
             <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
+              {captionMode === "selective_srt" ? (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-sm font-semibold text-white">Selective Pop SRT</h2>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectiveSrtText(SAMPLE_SELECTIVE_SRT);
+                        void handleParseSelectiveSrt(SAMPLE_SELECTIVE_SRT);
+                      }}
+                      className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] font-medium text-zinc-300 hover:border-purple-400/60 hover:text-purple-200"
+                    >
+                      Load Sample SRT
+                    </button>
+                  </div>
+
+                  {/* File Upload Dropzone */}
+                  <div
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      const f = e.dataTransfer.files?.[0];
+                      if (f) void handleSelectiveSrtFile(f);
+                    }}
+                    onClick={() => selectiveSrtFileRef.current?.click()}
+                    className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-purple-500/40 bg-purple-500/5 px-3 py-4 text-center transition hover:border-purple-400 hover:bg-purple-500/10"
+                  >
+                    <Upload className="h-4 w-4 text-purple-300" />
+                    <span className="text-xs font-medium text-purple-200">
+                      Drop your selected .srt file or click to browse
+                    </span>
+                    <span className="text-[10px] text-zinc-400">
+                      Only the cues inside your .srt are placed — empty gaps stay untouched
+                    </span>
+                    <input
+                      ref={selectiveSrtFileRef}
+                      type="file"
+                      accept=".srt,text/plain"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleSelectiveSrtFile(f);
+                        e.target.value = "";
+                      }}
+                    />
+                  </div>
+
+                  {/* Direct Paste Textbox */}
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-zinc-300">
+                      Or paste selected SRT cues directly (Claude markdown fences OK):
+                    </span>
+                    <textarea
+                      rows={6}
+                      value={selectiveSrtText}
+                      onChange={(e) => setSelectiveSrtText(e.target.value)}
+                      placeholder={"1\n00:00:12,400 --> 00:00:14,200\nSTOP DOING THIS\n\n2\n00:01:05,000 --> 00:01:06,800\n10X FASTER WORKFLOW"}
+                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-2 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-purple-400 focus:outline-none"
+                    />
+                  </label>
+
+                  {/* Timing Shift Slider */}
+                  <label className="block space-y-1 text-xs">
+                    <div className="flex justify-between text-zinc-300">
+                      <span>Timeline Sync Offset</span>
+                      <span className="font-mono text-purple-300">
+                        {chunking.sync_offset_ms > 0
+                          ? `+${chunking.sync_offset_ms} ms`
+                          : `${chunking.sync_offset_ms} ms`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-250}
+                      max={250}
+                      step={10}
+                      value={chunking.sync_offset_ms}
+                      onChange={(e) =>
+                        setChunking((c) => ({ ...c, sync_offset_ms: Number(e.target.value) }))
+                      }
+                      className="w-full"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={!selectiveSrtText.trim() || Boolean(busyLabel)}
+                    onClick={() => void handleParseSelectiveSrt()}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-purple-500 to-amber-500 px-3 py-2.5 text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-40"
+                  >
+                    <Zap className="h-4 w-4" />
+                    Parse Selected SRT Cues
+                  </button>
+
+                  {selectiveSrtWarnings.length > 0 && (
+                    <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                      {selectiveSrtWarnings.map((w, i) => (
+                        <div key={i}>• {w}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+              <>
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-white">3-Stage Accuracy ASR</h2>
                 <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
@@ -1593,23 +1893,32 @@ export default function App() {
                 </div>
               </div>
 
+              </>
+              )}
+
               <div className="border-t border-zinc-800 pt-3">
                 <h3 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  OGraf Style Presets
+                  OGraf Pop-Up Presets
                 </h3>
-                <div className="grid grid-cols-3 gap-1.5 text-xs">
-                  {(["hormozi_pop", "clean_box", "minimal_glow"] as CaptionPreset[]).map((p) => (
+                <div className="grid grid-cols-2 gap-1.5 text-xs">
+                  {([
+                    ["word_reveal", "Word Reveal"],
+                    ["hormozi_pop", "Hormozi Pop"],
+                    ["clean_box", "Clean Pill"],
+                    ["center_punch", "Center Punch"],
+                    ["minimal_glow", "Minimal Glow"],
+                  ] as Array<[CaptionPreset, string]>).map(([p, label]) => (
                     <button
                       key={p}
                       type="button"
                       onClick={() => applyPreset(p)}
-                      className={`rounded-lg border px-2 py-1.5 font-medium capitalize ${
+                      className={`rounded-lg border px-2 py-1.5 font-medium transition ${
                         style.preset === p
                           ? "border-amber-400 bg-amber-500/15 text-amber-300"
                           : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:text-zinc-200"
                       }`}
                     >
-                      {p.replace("_", " ")}
+                      {label}
                     </button>
                   ))}
                 </div>
@@ -1692,6 +2001,78 @@ export default function App() {
                     </label>
                   </div>
                 </div>
+              </div>
+
+              {/* Synced Pop SFX Controls */}
+              <div className="space-y-2.5 border-t border-zinc-800 pt-3 text-xs">
+                <label className="flex cursor-pointer items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-200">
+                    <Volume2 className="h-3.5 w-3.5 text-purple-300" />
+                    Synced Pop SFX on Entrance
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={enablePopSfx}
+                    onChange={(e) => setEnablePopSfx(e.target.checked)}
+                    className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-purple-400"
+                  />
+                </label>
+                {enablePopSfx && (
+                  <div className="space-y-2.5 rounded-xl border border-purple-500/30 bg-purple-500/5 p-3">
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={sfxStyle}
+                        onChange={(e) => setSfxStyle(e.target.value as CaptionSfxStyle)}
+                        className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-zinc-200"
+                      >
+                        <option value="soft_pop">Soft Pop (Warm YouTuber)</option>
+                        <option value="bubble_pop">Bubble Pop (Snappy Rise)</option>
+                        <option value="crisp_tick">Crisp Tick (Editorial UI)</option>
+                        <option value="whoosh_pop">Whoosh Pop (Airy Punch)</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={handlePreviewPopSfx}
+                        title="Preview Pop SFX"
+                        className="inline-flex items-center gap-1 rounded-lg border border-purple-400/50 bg-purple-500/15 px-2.5 py-1.5 text-[11px] font-medium text-purple-200 hover:bg-purple-500/25"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                        Play
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <label className="block space-y-1">
+                        <span className="text-zinc-400">Audio Track</span>
+                        <select
+                          value={sfxTrackIndex}
+                          onChange={(e) => setSfxTrackIndex(Number(e.target.value))}
+                          className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-zinc-200"
+                        >
+                          {[2, 3, 4, 5, 6, 7, 8].map((a) => (
+                            <option key={a} value={a}>
+                              A{a}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block space-y-1">
+                        <div className="flex justify-between text-zinc-400">
+                          <span>Volume</span>
+                          <span className="font-mono text-purple-300">{sfxVolumeDb} dB</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-28}
+                          max={0}
+                          step={1}
+                          value={sfxVolumeDb}
+                          onChange={(e) => setSfxVolumeDb(Number(e.target.value))}
+                          className="w-full"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
             </section>
 
@@ -1812,9 +2193,11 @@ export default function App() {
                         onChange={(e) => setTrackIndex(Number(e.target.value))}
                         className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-200"
                       >
-                        <option value={2}>V2</option>
-                        <option value={3}>V3</option>
-                        <option value={4}>V4</option>
+                        {[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((v) => (
+                          <option key={v} value={v}>
+                            V{v}
+                          </option>
+                        ))}
                       </select>
                     </label>
                     <button
@@ -1824,14 +2207,16 @@ export default function App() {
                       className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
                     >
                       <Captions className="h-3.5 w-3.5" />
-                      Place OGraf Captions on V{trackIndex}
+                      Place on V{trackIndex}{enablePopSfx ? ` + A${sfxTrackIndex} SFX` : ""}
                     </button>
                   </div>
                 </div>
 
                 {cues.length === 0 ? (
                   <p className="py-6 text-center text-xs text-zinc-500">
-                    Click <strong>Transcribe &amp; Sync</strong> to generate editable voice-synced pop-up cues, or click <strong>Import .srt</strong> to load a corrected subtitle file.
+                    {captionMode === "selective_srt"
+                      ? "Drop an .srt file or paste your Claude-selected cues on the left, then click Parse Selected SRT Cues."
+                      : "Click Transcribe & Sync to generate editable voice-synced pop-up cues, or switch to Selective Pop SRT for sparse highlight lines."}
                   </p>
                 ) : (
                   <div className="max-h-96 space-y-2 overflow-y-auto pr-1">
@@ -1882,6 +2267,17 @@ export default function App() {
                                 Fixed
                               </span>
                             )}
+                            <button
+                              type="button"
+                              title="Remove cue"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteCue(idx);
+                              }}
+                              className="shrink-0 rounded p-1 text-zinc-500 transition hover:bg-red-500/15 hover:text-red-300"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
                           </div>
 
                           {/* Per-word confidence chips, 1-click suggestions & live AI fix badges */}
@@ -1965,6 +2361,7 @@ export default function App() {
                 )}
               </div>
             </section>
+            </div>
           </div>
         )}
 
