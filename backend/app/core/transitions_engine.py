@@ -5,7 +5,7 @@ Two-tier architecture engineered for MacBook M2 (16 GB RAM, 256 GB SSD) & Resolv
   zero-disk, real-time GPU dissolves, dips, pushes, slides, and wipes.
 - Tier B (Overlay): Streams ultra-short (0.35–0.65s) cached ProRes 4444 Alpha + synced
   PCM SFX `.mov` overlays via FFmpeg stdin (< 35 MB peak RAM, zero Fusion render cache,
-  works even when timeline clips have zero handles).
+  works even when timeline clips have zero handles or sit on separate video tracks).
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ from app.core.ffmpeg_io import resolve_ffmpeg_bin
 from app.core.markings_engine import parse_hex_color, probe_mov_metadata
 from app.core.media_storage import SHARED_FOLDER_NAME, get_shared_media_dir
 from app.core.transitions_schemas import (
+    CutDetectionMode,
+    FlashDirection,
     OverlayTransitionSettings,
     TimelineCutPoint,
     TransitionAutoMode,
@@ -35,6 +37,13 @@ from app.core.transitions_schemas import (
 )
 
 TRANSITIONS_CACHE_DIR = PERSISTENT_MEDIA_ROOT / SHARED_FOLDER_NAME / "transitions"
+SFX_LIBRARY_WHOOSH_DIR = Path(__file__).resolve().parents[3] / "sfx_library" / "whoosh"
+
+LIBRARY_TRANSITION_SFX_FILES: dict[str, str] = {
+    "flash_lens_flare": "transition_lens_flare_transition.mp3",
+    "flash_swoosh": "transition_clean_fast_swooshaiff_14784.mp3",
+    "flash_wind": "transition_mixkit_cinematic_transition_wind_swoosh_1468.wav",
+}
 
 TRANSITION_PRESETS: list[TransitionPresetInfo] = [
     # --- Tier A: Native Resolve 21.2 Transitions ---
@@ -137,6 +146,21 @@ TRANSITION_PRESETS: list[TransitionPresetInfo] = [
         accent_hex="#A78BFA",
     ),
     # --- Tier B: Lightweight Cached ProRes 4444 Alpha + Synced SFX Overlays ---
+    TransitionPresetInfo(
+        id="bright_flash",
+        label="Bright Flash Light",
+        tier="overlay",
+        category="Flash",
+        creator_style="AE Flash Light / Screen Switch",
+        description=(
+            "Bright white-hot core + glowing flashlight sweep (Bottom-to-Top or Full Bloom) "
+            "with peak-synced flash SFX — built for Facecam <-> macOS Screen switches."
+        ),
+        default_duration_frames=10,
+        default_duration_sec=0.42,
+        paired_sfx="flash_lens_flare",
+        accent_hex="#38BDF8",
+    ),
     TransitionPresetInfo(
         id="whip_pan_left",
         label="Whip Sweep Left",
@@ -277,10 +301,74 @@ def detect_cut_points(
                 right_clip_name=str(right.get("name") or f"Clip {idx + 2}"),
                 has_handles=has_handles,
                 track_index=track_index,
+                edge_kind="cut",
             )
         )
 
     return cuts
+
+
+def detect_track_trigger_points(
+    items: list[dict[str, Any]],
+    *,
+    mode: CutDetectionMode = "adjacent_cuts",
+    timeline_fps: float = 24.0,
+    track_index: int = 1,
+    min_clip_duration_sec: float = 0.0,
+) -> list[TimelineCutPoint]:
+    """Detect either same-track adjacent cut seams or cross-track clip start/end trigger points.
+
+    Cross-track modes (`clip_starts`, `clip_ends`, `clip_both`) let you trigger an overlay
+    transition (e.g. Bright Flash Light on V3/V4) every time a clip appears or disappears on
+    a trigger track such as V2 (e.g. macOS screen recording entering over Facecam).
+    """
+    if mode == "adjacent_cuts":
+        return detect_cut_points(items, timeline_fps=timeline_fps, track_index=track_index)
+
+    if not items:
+        return []
+
+    fps = max(1.0, float(timeline_fps))
+    sorted_items = sorted(items, key=lambda x: float(x.get("tl_start") or 0.0))
+    dedup_tol = 1.5 / fps
+    raw_events: list[tuple[float, int, str, str, str]] = []
+
+    for idx, clip in enumerate(sorted_items):
+        tl_start = max(0.0, float(clip.get("tl_start") or 0.0))
+        tl_end = max(tl_start, float(clip.get("tl_end") or tl_start))
+        if (tl_end - tl_start) < max(0.0, float(min_clip_duration_sec)):
+            continue
+        c_idx = int(clip.get("clip_index", idx))
+        c_name = str(clip.get("name") or f"Clip {idx + 1}")
+
+        if mode in ("clip_starts", "clip_both"):
+            raw_events.append((tl_start, c_idx, f"V{track_index} In", c_name, "clip_start"))
+        if mode in ("clip_ends", "clip_both"):
+            raw_events.append((tl_end, c_idx, c_name, f"V{track_index} Out", "clip_end"))
+
+    raw_events.sort(key=lambda e: (e[0], 0 if e[4] == "clip_start" else 1))
+
+    points: list[TimelineCutPoint] = []
+    for t_sec, c_idx, left_lbl, right_lbl, edge_kind in raw_events:
+        if points and abs(t_sec - points[-1].time_sec) <= dedup_tol:
+            # Two clips touch back-to-back in clip_both mode: keep a single transition at the seam
+            continue
+        points.append(
+            TimelineCutPoint(
+                cut_index=len(points),
+                time_sec=round(t_sec, 3),
+                frame_offset=int(round(t_sec * fps)),
+                left_clip_index=c_idx,
+                right_clip_index=c_idx,
+                left_clip_name=left_lbl,
+                right_clip_name=right_lbl,
+                has_handles=False,
+                track_index=track_index,
+                edge_kind=edge_kind,  # type: ignore[arg-type]
+            )
+        )
+
+    return points
 
 
 def auto_select_cuts(
@@ -323,6 +411,84 @@ def auto_select_cuts(
     return selected
 
 
+def _load_peak_aligned_library_sfx(
+    sfx_style: str,
+    *,
+    n_samples: int,
+    sample_rate: int = 48000,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Decode a real SFX file from sfx_library/whoosh and align its loudest peak to midpoint."""
+    rel_name = LIBRARY_TRANSITION_SFX_FILES.get(sfx_style)
+    if not rel_name:
+        return None
+    src_path = SFX_LIBRARY_WHOOSH_DIR / rel_name
+    if not src_path.is_file():
+        return None
+
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "-ac",
+        "2",
+        "-ar",
+        str(sample_rate),
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0 or len(proc.stdout) < 64:
+        return None
+
+    raw = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float64) / 32768.0
+    if raw.size < 4:
+        return None
+    stereo = raw[: (raw.size // 2) * 2].reshape(-1, 2)
+    src_len = stereo.shape[0]
+    if src_len < 16:
+        return None
+
+    # Locate smoothed acoustic energy peak so the audio punch lands right on the flash apex (u=0.5)
+    mono_abs = 0.5 * (np.abs(stereo[:, 0]) + np.abs(stereo[:, 1]))
+    win = max(8, min(src_len // 4, int(sample_rate * 0.02)))
+    env = np.convolve(mono_abs, np.ones(win, dtype=np.float64) / win, mode="same")
+    peak_idx = int(np.argmax(env))
+
+    target_mid = n_samples // 2
+    out_l = np.zeros(n_samples, dtype=np.float64)
+    out_r = np.zeros(n_samples, dtype=np.float64)
+
+    # Copy slice centered on peak_idx into target_mid
+    src_start = peak_idx - target_mid
+    dst_start = 0
+    if src_start < 0:
+        dst_start = -src_start
+        src_start = 0
+    copy_len = min(n_samples - dst_start, src_len - src_start)
+    if copy_len <= 0:
+        return None
+
+    out_l[dst_start : dst_start + copy_len] = stereo[src_start : src_start + copy_len, 0]
+    out_r[dst_start : dst_start + copy_len] = stereo[src_start : src_start + copy_len, 1]
+
+    # Smooth 25ms edge fades so there are never clicks on cut boundaries
+    fade_n = max(8, min(n_samples // 5, int(sample_rate * 0.025)))
+    fade_in = np.linspace(0.0, 1.0, fade_n, dtype=np.float64)
+    fade_out = np.linspace(1.0, 0.0, fade_n, dtype=np.float64)
+    out_l[:fade_n] *= fade_in
+    out_r[:fade_n] *= fade_in
+    out_l[-fade_n:] *= fade_out
+    out_r[-fade_n:] *= fade_out
+    return out_l, out_r
+
+
 def write_transition_sfx_wav(
     out_wav_path: str | Path,
     *,
@@ -332,7 +498,7 @@ def write_transition_sfx_wav(
     seed: int = 42,
     sample_rate: int = 48000,
 ) -> Path:
-    """Synthesize a crisp, lightweight 48 kHz stereo PCM transition SFX WAV in pure NumPy."""
+    """Create a crisp 48 kHz stereo PCM transition SFX WAV (real library peak-aligned or NumPy synth)."""
     out = Path(out_wav_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -342,7 +508,27 @@ def write_transition_sfx_wav(
     u = t / dur
     rng = np.random.default_rng(int(seed))
 
-    if sfx_style == "paper_rip":
+    lib_audio = _load_peak_aligned_library_sfx(sfx_style, n_samples=n, sample_rate=sample_rate)
+    if lib_audio is not None:
+        stereo_l, stereo_r = lib_audio
+    elif sfx_style in ("flash_synth", "flash_lens_flare", "flash_swoosh", "flash_wind"):
+        # High-energy bright flash shimmer + fast upward air whoosh + crisp sub impact at u=0.5
+        white = rng.standard_normal(n)
+        hp = np.diff(white, prepend=0.0)
+        kernel = np.hanning(25)
+        kernel /= kernel.sum()
+        air = np.convolve(white, kernel, mode="same")
+        env_whoosh = np.sin(math.pi * np.clip(u, 0.0, 1.0)) ** 1.4
+        env_peak = np.exp(-((u - 0.5) / 0.14) ** 2)
+        shimmer = (
+            0.35 * np.sin(2.0 * math.pi * (900.0 + 2400.0 * (u ** 1.4)) * t)
+            + 0.20 * np.sin(2.0 * math.pi * (1800.0 + 3600.0 * u) * t)
+        ) * env_peak
+        sub_hit = 0.45 * np.sin(2.0 * math.pi * (95.0 - 45.0 * u) * t) * np.exp(-((u - 0.48) / 0.12) ** 2)
+        mono = (air * 1.9 * env_whoosh) + (hp * 0.45 * env_peak) + shimmer + sub_hit
+        stereo_l = mono * (0.7 + 0.3 * np.cos(0.5 * math.pi * u))
+        stereo_r = np.roll(mono, 14) * (0.7 + 0.3 * np.sin(0.5 * math.pi * u))
+    elif sfx_style == "paper_rip":
         # Crisp fibrous tear: high-passed noise bursts modulated by ragged tear envelope
         white = rng.standard_normal(n)
         hp = np.diff(white, prepend=0.0)
@@ -371,7 +557,7 @@ def write_transition_sfx_wav(
         c2 = np.exp(-((t - dur * 0.54) / 0.011) ** 2) * (
             0.6 * rng.standard_normal(n) + 0.4 * np.sin(2.0 * math.pi * 1150.0 * t)
         )
-        mono = (c1 + 0.85 * c2)
+        mono = c1 + 0.85 * c2
         stereo_l = mono
         stereo_r = np.roll(mono, 10)
     else:
@@ -412,7 +598,7 @@ def write_transition_sfx_wav(
 def compute_overlay_hash(settings: OverlayTransitionSettings) -> str:
     """Deterministic cache key so identical overlay transitions render once and reuse forever."""
     eff_sfx = resolve_effective_sfx(settings.preset_id, settings.sfx_style)
-    payload = {
+    payload: dict[str, Any] = {
         "v": 1,
         "preset": settings.preset_id,
         "dur": round(float(settings.duration_sec), 3),
@@ -423,7 +609,106 @@ def compute_overlay_hash(settings: OverlayTransitionSettings) -> str:
         "accent": settings.accent_hex.upper(),
         "seed": int(settings.seed),
     }
+    if settings.preset_id == "bright_flash":
+        payload["v"] = 2
+        payload["flash_dir"] = settings.flash_direction
+        payload["flash_int"] = round(float(settings.flash_intensity), 2)
+        payload["flash_soft"] = round(float(settings.flash_softness), 2)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+
+
+def _render_bright_flash_frame(
+    u: float,
+    width: int,
+    height: int,
+    accent_rgb: tuple[int, int, int],
+    *,
+    x_norm: np.ndarray,
+    y_norm: np.ndarray,
+    streak_noise: np.ndarray,
+    direction: FlashDirection = "bottom_to_top",
+    intensity: float = 1.0,
+    softness: float = 0.55,
+) -> np.ndarray:
+    """Render an AE-style bright white-core + colored flashlight glow frame at u in [0, 1]."""
+    frame = np.zeros((height, width, 4), dtype=np.uint8)
+    ar, ag, ab = float(accent_rgb[0]), float(accent_rgb[1]), float(accent_rgb[2])
+    u_c = max(0.0, min(1.0, float(u)))
+    inten = max(0.4, min(1.6, float(intensity)))
+    soft = max(0.15, min(1.0, float(softness)))
+
+    # Asymmetric optical flash envelope: fast punch up to cut midpoint (u=0.48), creamy decay after
+    if u_c <= 0.48:
+        flash_env = (u_c / 0.48) ** 1.15
+    else:
+        flash_env = max(0.0, 1.0 - (u_c - 0.48) / 0.52) ** 1.35
+
+    # Full-frame peak bloom right across the edit seam (u=0.40..0.60) so the cut is 100% hidden
+    seam_bloom = math.exp(-((u_c - 0.50) / (0.14 + 0.08 * soft)) ** 2)
+
+    if direction == "full_bloom":
+        # Exact AE reference style: radial center-bright whiteout + luminous tinted outer aura
+        dx = (x_norm[None, :] - 0.5) * 1.15
+        dy = (y_norm[:, None] - 0.5) * 1.15
+        radial = np.hypot(dx, dy)
+        center_falloff = np.clip(1.35 - radial * (0.85 - 0.35 * soft), 0.0, 1.0)
+        aura = (center_falloff * flash_env * 0.92 + seam_bloom * 0.72) * inten
+        shimmer = 0.92 + 0.08 * streak_noise[:, None]
+        energy = np.clip(aura * shimmer, 0.0, 1.6)
+    else:
+        # Directional flashlight beam sweeping smoothly across the frame
+        if direction == "bottom_to_top":
+            axis = y_norm[:, None]  # 0 at top, 1 at bottom
+            center = 1.18 - 1.36 * u_c
+            shimmer_2d = 0.90 + 0.10 * streak_noise[:, None]
+        elif direction == "top_to_bottom":
+            axis = y_norm[:, None]
+            center = -0.18 + 1.36 * u_c
+            shimmer_2d = 0.90 + 0.10 * streak_noise[:, None]
+        elif direction == "left_to_right":
+            axis = x_norm[None, :]
+            center = -0.18 + 1.36 * u_c
+            shimmer_2d = 0.90 + 0.10 * streak_noise[:, None]
+        else:  # right_to_left
+            axis = x_norm[None, :]
+            center = 1.18 - 1.36 * u_c
+            shimmer_2d = 0.90 + 0.10 * streak_noise[:, None]
+
+        # Beam expands at the cut midpoint so it washes the entire frame cleanly
+        beam_half_w = (0.18 + 0.42 * soft) + (0.48 * seam_bloom)
+        dist = np.abs(axis - center)
+        beam = np.clip(1.0 - dist / max(0.08, beam_half_w), 0.0, 1.0) ** (1.6 - 0.65 * soft)
+
+        # Subtle transverse optical vignette so the flashlight feels rounded, not a hard bar
+        if direction in ("bottom_to_top", "top_to_bottom"):
+            cross_glow = 0.86 + 0.14 * np.clip(1.0 - np.abs(x_norm[None, :] - 0.5) * 1.4, 0.0, 1.0)
+        else:
+            cross_glow = 0.86 + 0.14 * np.clip(1.0 - np.abs(y_norm[:, None] - 0.5) * 1.4, 0.0, 1.0)
+
+        # Combine directional flashlight wave + full-frame white-out bloom at the cut seam
+        energy = (
+            beam * cross_glow * (0.45 + 0.75 * flash_env)
+            + seam_bloom * (0.62 + 0.25 * soft)
+        ) * shimmer_2d * inten
+        energy = np.clip(energy, 0.0, 1.6)
+
+    # Outer halo uses tinted flashlight color; inner hot core blows out to pure luminous white
+    white_mix = np.clip((energy - 0.35) / 0.55, 0.0, 1.0) ** 1.15
+    # Lift accent slightly toward pastel highlight so even deep blue glows like real light
+    halo_r = min(255.0, ar * 0.78 + 56.0)
+    halo_g = min(255.0, ag * 0.78 + 56.0)
+    halo_b = min(255.0, ab * 0.78 + 56.0)
+
+    r_ch = halo_r + (255.0 - halo_r) * white_mix
+    g_ch = halo_g + (255.0 - halo_g) * white_mix
+    b_ch = halo_b + (255.0 - halo_b) * white_mix
+    alpha = np.clip(energy * 0.96, 0.0, 1.0)
+
+    frame[:, :, 0] = np.clip(r_ch, 0.0, 255.0).astype(np.uint8)
+    frame[:, :, 1] = np.clip(g_ch, 0.0, 255.0).astype(np.uint8)
+    frame[:, :, 2] = np.clip(b_ch, 0.0, 255.0).astype(np.uint8)
+    frame[:, :, 3] = np.clip(alpha * 255.0, 0.0, 255.0).astype(np.uint8)
+    return frame
 
 
 def _render_overlay_frame(
@@ -438,8 +723,25 @@ def _render_overlay_frame(
     tear_noise: np.ndarray,
     streak_noise: np.ndarray,
     rng: np.random.Generator,
+    flash_direction: FlashDirection = "bottom_to_top",
+    flash_intensity: float = 1.0,
+    flash_softness: float = 0.55,
 ) -> np.ndarray:
     """Render one RGBA uint8 frame at normalized progress u in [0, 1] (cut midpoint at u=0.5)."""
+    if preset_id == "bright_flash":
+        return _render_bright_flash_frame(
+            u,
+            width,
+            height,
+            accent_rgb,
+            x_norm=x_norm,
+            y_norm=y_norm,
+            streak_noise=streak_noise,
+            direction=flash_direction,
+            intensity=flash_intensity,
+            softness=flash_softness,
+        )
+
     frame = np.zeros((height, width, 4), dtype=np.uint8)
     ar, ag, ab = accent_rgb
     peak_env = math.sin(math.pi * max(0.0, min(1.0, u)))
@@ -482,11 +784,11 @@ def _render_overlay_frame(
         jagged = tear_noise[:, None] * 0.045
         if u <= 0.5:
             edge = (u / 0.5) * 1.12 - 0.06
-            mask = (x_norm[None, :] <= (edge + jagged))
+            mask = x_norm[None, :] <= (edge + jagged)
             rim = np.abs(x_norm[None, :] - (edge + jagged)) < 0.014
         else:
             edge = ((u - 0.5) / 0.5) * 1.12 - 0.06
-            mask = (x_norm[None, :] >= (edge + jagged))
+            mask = x_norm[None, :] >= (edge + jagged)
             rim = np.abs(x_norm[None, :] - (edge + jagged)) < 0.014
 
         # Subtle warm paper grain
@@ -508,7 +810,7 @@ def _render_overlay_frame(
             bw = int(rng.integers(width // 4, width))
             x1 = min(width, x0 + bw)
             channel = int(rng.integers(0, 4))
-            alpha_v = int(min(255, round((140 + 115 * peak_env))))
+            alpha_v = int(min(255, round(140 + 115 * peak_env)))
             if channel == 0:
                 frame[y0:y1, x0:x1] = [0, 235, 255, alpha_v]
             elif channel == 1:
@@ -694,6 +996,9 @@ def render_overlay_transition_mov(
                 tear_noise=tear_noise,
                 streak_noise=streak_noise,
                 rng=rng,
+                flash_direction=settings.flash_direction,
+                flash_intensity=settings.flash_intensity,
+                flash_softness=settings.flash_softness,
             )
             proc.stdin.write(rgba.tobytes())
 
