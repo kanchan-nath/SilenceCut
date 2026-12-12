@@ -8,6 +8,10 @@ import {
   ChevronLeft,
   Clapperboard,
   Frame,
+  Gauge,
+  Image,
+  Images,
+  Layers,
   Mic,
   Music,
   PenTool,
@@ -15,12 +19,16 @@ import {
   Scissors,
   Shuffle,
   Sliders,
+  SlidersHorizontal,
+  Sparkles,
+  Type,
   Volume2,
   ZoomIn,
 } from "lucide-react";
 
 export type TabId =
   | "silence"
+  | "speed"
   | "facecam"
   | "dynamic_zoom"
   | "frame_mask"
@@ -31,7 +39,13 @@ export type TabId =
   | "markings"
   | "transitions"
   | "sfx"
-  | "bgm";
+  | "bgm"
+  | "audio_master"
+  | "kinetic"
+  | "motion_graphics"
+  | "eclipse"
+  | "image_anim"
+  | "auto_images";
 
 export interface WorkflowStepDef {
   id: TabId;
@@ -55,8 +69,18 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
     icon: Scissors,
   },
   {
-    id: "facecam",
+    id: "speed",
     step: 2,
+    shortTitle: "Speed",
+    title: "Speed & Pacing",
+    phase: "Structure",
+    whyNow:
+      "Tighten slow long-form talking pace to 1.25× or 1.5× (V1 + A1 synced natively via OTIO, zero re-encoding) across the whole timeline or a Mark In/Out range.",
+    icon: Gauge,
+  },
+  {
+    id: "facecam",
+    step: 3,
     shortTitle: "Facecam Pro",
     title: "Facecam Pro",
     phase: "Visual Base",
@@ -66,7 +90,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "dynamic_zoom",
-    step: 3,
+    step: 4,
     shortTitle: "Dynamic Zoom",
     title: "Dynamic Zoom",
     phase: "Visual Base",
@@ -76,7 +100,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "frame_mask",
-    step: 4,
+    step: 5,
     shortTitle: "Frame & Mask",
     title: "Frame & Mask Studio",
     phase: "Visual Base",
@@ -86,7 +110,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "voice",
-    step: 5,
+    step: 6,
     shortTitle: "Voice Clean",
     title: "Voice Enhancer",
     phase: "Audio Base",
@@ -96,7 +120,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "audio_fx",
-    step: 6,
+    step: 7,
     shortTitle: "Audio FX",
     title: "Audio FX",
     phase: "Audio Base",
@@ -106,7 +130,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "captions",
-    step: 7,
+    step: 8,
     shortTitle: "Captions",
     title: "Pop-Up Captions (OGraf)",
     phase: "Visuals & Pacing",
@@ -116,7 +140,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "broll",
-    step: 8,
+    step: 9,
     shortTitle: "Auto B-Roll",
     title: "Auto B-Roll",
     phase: "Visuals & Pacing",
@@ -126,7 +150,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "markings",
-    step: 9,
+    step: 10,
     shortTitle: "Markings",
     title: "Hand Markings",
     phase: "Visuals & Pacing",
@@ -136,7 +160,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "transitions",
-    step: 10,
+    step: 11,
     shortTitle: "Transitions",
     title: "Transitions",
     phase: "Visuals & Pacing",
@@ -146,7 +170,7 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "sfx",
-    step: 11,
+    step: 12,
     shortTitle: "Auto-SFX",
     title: "Auto-SFX",
     phase: "Final Mix",
@@ -156,13 +180,73 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
   },
   {
     id: "bgm",
-    step: 12,
+    step: 13,
     shortTitle: "Auto-BGM",
     title: "Auto-BGM",
     phase: "Final Mix",
     whyNow:
-      "Run last: arranges music beats to the final timeline length and computes the ducking envelope under both voice and SFX.",
+      "Arranges music beats to the final timeline length and prepares the musical bed before final mastering.",
     icon: Music,
+  },
+  {
+    id: "audio_master",
+    step: 14,
+    shortTitle: "Audio Master",
+    title: "Final Audio Master",
+    phase: "Final Mix",
+    whyNow:
+      "Run last: measures every individual clip across all audio tracks, levels each clip to its role target relative to Voiceover, ducks B-Roll/BGM, and renders toggleable stems or a single mastered mix.",
+    icon: SlidersHorizontal,
+  },
+  {
+    id: "kinetic",
+    step: 15,
+    shortTitle: "Kinetic",
+    title: "Kinetic Motion Graphics",
+    phase: "Motion B-Roll",
+    whyNow:
+      "Generates fast word-onset kinetic typography clips (zero AI matting, 30 fps H.264) and stacks them directly onto Resolve Track V2.",
+    icon: Type,
+  },
+  {
+    id: "motion_graphics",
+    step: 16,
+    shortTitle: "Motion GFX",
+    title: "Normal Motion Graphics",
+    phase: "Motion B-Roll",
+    whyNow:
+      "Renders animated HUD callout cards, progress bars, 3D geometric solids, and CC0 cut-outs onto Resolve Track V2.",
+    icon: Layers,
+  },
+  {
+    id: "eclipse",
+    step: 17,
+    shortTitle: "Eclipse",
+    title: "Eclipse Videographics",
+    phase: "Motion B-Roll",
+    whyNow:
+      "Creates Swiss/Japanese alternating light/dark posters with red geometric accents, CC0 art cut-outs, and a red-to-black eclipse finale on Resolve Track V2.",
+    icon: Sparkles,
+  },
+  {
+    id: "image_anim",
+    step: 18,
+    shortTitle: "Image Anim",
+    title: "Image Animation + SFX",
+    phase: "Overlays",
+    whyNow:
+      "Animates positioned/keyed image overlays (DeltaKeyer-safe) with 9 popular YouTuber pops, drops, and whips plus zero-silence synced SFX, Undo, and Remove.",
+    icon: Image,
+  },
+  {
+    id: "auto_images",
+    step: 19,
+    shortTitle: "Auto Images",
+    title: "Auto Images + Green Screen",
+    phase: "Overlays",
+    whyNow:
+      "Batch-places JSON-timed overlay images (capped <=5s, clamped overlaps) onto any Resolve track V2–V12 with automatic Pre-Key transparent PNG or native Fusion DeltaKeyer.",
+    icon: Images,
   },
 ] as const;
 
