@@ -189,7 +189,7 @@ async def apply_audio_master_to_resolve(req: AudioMasterApplyRequest) -> AudioMa
                 "replaceExisting": req.replace_existing,
                 "timelineFps": req.timeline_fps,
             },
-            timeout_sec=120.0,
+            timeout_sec=300.0,
         )
     except BridgeUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
