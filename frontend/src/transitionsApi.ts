@@ -10,6 +10,7 @@ export type TransitionPresetId =
   | "push_left"
   | "slide_left"
   | "edge_wipe"
+  | "bright_flash"
   | "whip_pan_left"
   | "whip_pan_right"
   | "film_burn"
@@ -18,9 +19,28 @@ export type TransitionPresetId =
   | "shutter_flash"
   | "ink_wipe";
 
-export type TransitionSfxId = "auto" | "whoosh" | "paper_rip" | "glitch" | "shutter" | "none";
+export type TransitionSfxId =
+  | "auto"
+  | "flash_lens_flare"
+  | "flash_swoosh"
+  | "flash_wind"
+  | "flash_synth"
+  | "whoosh"
+  | "paper_rip"
+  | "glitch"
+  | "shutter"
+  | "none";
+
 export type TransitionAutoMode = "all_spaced" | "every_2nd" | "every_3rd" | "broll_edges";
 export type TransitionResolution = "720p" | "1080p";
+export type FlashDirection =
+  | "bottom_to_top"
+  | "top_to_bottom"
+  | "full_bloom"
+  | "left_to_right"
+  | "right_to_left";
+export type CutDetectionMode = "adjacent_cuts" | "clip_starts" | "clip_ends" | "clip_both";
+export type CutEdgeKind = "cut" | "clip_start" | "clip_end";
 
 export interface TransitionPresetInfo {
   id: TransitionPresetId;
@@ -47,6 +67,7 @@ export interface TimelineCutPoint {
   right_clip_name: string;
   has_handles: boolean;
   track_index: number;
+  edge_kind?: CutEdgeKind;
 }
 
 export interface TransitionsCutsResponse {
@@ -55,6 +76,8 @@ export interface TransitionsCutsResponse {
   timeline_fps: number;
   track_index: number;
   video_track_count: number;
+  detection_mode?: CutDetectionMode;
+  clip_count?: number;
   cuts: TimelineCutPoint[];
 }
 
@@ -67,6 +90,9 @@ export interface OverlayTransitionSettings {
   sfx_volume_db: number;
   accent_hex: string;
   seed: number;
+  flash_direction?: FlashDirection;
+  flash_intensity?: number;
+  flash_softness?: number;
 }
 
 export interface TransitionApplyRequest {
@@ -144,8 +170,17 @@ export function fetchTransitionPresets(): Promise<TransitionPresetInfo[]> {
   return requestJson<TransitionPresetInfo[]>("/api/transitions/presets");
 }
 
-export function fetchTimelineCuts(trackIndex = 1): Promise<TransitionsCutsResponse> {
-  return requestJson<TransitionsCutsResponse>(`/api/transitions/cuts?track_index=${trackIndex}`);
+export function fetchTimelineCuts(
+  trackIndex = 1,
+  detectionMode: CutDetectionMode = "adjacent_cuts",
+  minClipDurationSec = 0
+): Promise<TransitionsCutsResponse> {
+  const params = new URLSearchParams({
+    track_index: String(trackIndex),
+    detection_mode: detectionMode,
+    min_clip_duration_sec: String(minClipDurationSec),
+  });
+  return requestJson<TransitionsCutsResponse>(`/api/transitions/cuts?${params.toString()}`);
 }
 
 export function autoPickTransitionCuts(payload: {
