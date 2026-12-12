@@ -105,7 +105,7 @@ def test_transcribe_single_file_endpoint_mocked(tmp_path: Path):
     ):
         import numpy as np
 
-        with patch("app.api.routes.read_wav_float32", return_value=(np.zeros(16000, dtype=np.float32), 16000)):
+        with patch("app.api.routes.read_wav_float32", return_value=(np.full(16000, 0.2, dtype=np.float32), 16000)):
             res = client.post(
                 "/api/captions/transcribe",
                 json={"source_mode": "file", "file_path": str(dummy), "model_key": "small"},
