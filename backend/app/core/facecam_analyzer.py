@@ -136,6 +136,10 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
     bg_shifts: list[float] = []
     sharp_scores: list[float] = []
     noise_scores: list[float] = []
+    skin_ratios: list[float] = []
+    skin_lumas: list[float] = []
+    skin_sats: list[float] = []
+    skin_hues: list[float] = []
 
     for frame in frames:
         arr = np.asarray(frame, dtype=np.float32)
@@ -161,6 +165,36 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
         rg_shifts.append((r_m - g_m) / g_m)
         bg_shifts.append((b_m - g_m) / g_m)
 
+        # Skin-tone cluster telemetry (YCbCr + HSV skin heuristic for facecam protection)
+        r_c, g_c, b_c = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+        cb = 0.5 - 0.168736 * r_c - 0.331264 * g_c + 0.5 * b_c
+        cr = 0.5 + 0.5 * r_c - 0.418688 * g_c - 0.081312 * b_c
+        skin_mask = (
+            (luma >= 0.14)
+            & (luma <= 0.90)
+            & (cb >= 0.30)
+            & (cb <= 0.50)
+            & (cr >= 0.52)
+            & (cr <= 0.69)
+            & (r_c > b_c + 0.03)
+        )
+        s_count = int(np.count_nonzero(skin_mask))
+        s_ratio = s_count / max(1, luma.size)
+        skin_ratios.append(float(s_ratio))
+        if s_count >= 24:
+            sr = r_c[skin_mask]
+            sg = g_c[skin_mask]
+            sb = b_c[skin_mask]
+            s_max = np.maximum(np.maximum(sr, sg), sb)
+            s_min = np.minimum(np.minimum(sr, sg), sb)
+            s_del = np.maximum(s_max - s_min, 1e-6)
+            s_sat = np.where(s_max > 1e-6, (s_max - s_min) / np.maximum(s_max, 1e-6), 0.0)
+            # Dominant R channel gives skin hue in degrees
+            s_hue = np.mod(60.0 * ((sg - sb) / s_del), 360.0)
+            skin_lumas.append(float(np.mean(luma[skin_mask])))
+            skin_sats.append(float(np.mean(s_sat)))
+            skin_hues.append(float(np.median(s_hue)))
+
         sharp_scores.append(_laplacian_variance(luma))
         noise_scores.append(_estimate_noise_floor(luma))
 
@@ -172,6 +206,10 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
     wb_bg = float(np.mean(bg_shifts))
     sharpness = float(np.mean(sharp_scores))
     noise_est = float(np.mean(noise_scores))
+    skin_ratio = float(np.mean(skin_ratios)) if skin_ratios else 0.0
+    skin_luma = float(np.mean(skin_lumas)) if skin_lumas else luma_mean
+    skin_sat = float(np.mean(skin_sats)) if skin_sats else 0.30
+    skin_hue = float(np.mean(skin_hues)) if skin_hues else 25.0
 
     # Classify room lighting & recommend Mode A vs Mode B
     if noise_est > NOISE_FLOOR_FFMPEG_THRESHOLD or (luma_mean < 0.28 and noise_est > 0.012):
@@ -179,35 +217,35 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
         recommended_mode: FacecamMode = "ffmpeg_lowlight"
         summary = (
             f"Dim/noisy lighting detected (luma {luma_mean:.2f}, noise {noise_est:.3f}). "
-            "Recommended Mode B (VideoToolbox 3D Denoise + CAS Sharpen) to keep grain clean."
+            "Recommended Mode B (VideoToolbox 3D Denoise + 3D LUT + CAS) to keep grain clean."
         )
     elif luma_mean > 0.68 or luma_p95 > 0.96:
         lighting_class = "overexposed_flat"
         recommended_mode = "resolve_color_page"
         summary = (
             f"Bright/overexposed lighting (luma {luma_mean:.2f}, p95 {luma_p95:.2f}). "
-            "Pulling highlights back and restoring contrast on Color Page."
+            "Pulling highlights back with filmic roll-off on Color Page 3D LUT."
         )
     elif wb_bg < -0.06 or wb_rg > 0.08:
         lighting_class = "warm_indoor"
         recommended_mode = "resolve_color_page"
         summary = (
             f"Warm indoor room cast detected (R/G {wb_rg:+.2f}, B/G {wb_bg:+.2f}). "
-            "Neutralizing yellow cast while preserving natural skin tones."
+            "Neutralizing yellow cast with skin-tone-protected 3D LUT."
         )
     elif wb_bg > 0.07 or luma_mean < 0.38:
         lighting_class = "cool_dim"
         recommended_mode = "resolve_color_page"
         summary = (
             f"Cool/dim lighting detected (luma {luma_mean:.2f}, B/G {wb_bg:+.2f}). "
-            "Lifting midtones and warming skin balance gently."
+            "Lifting midtones and warming skin balance cleanly via 3D LUT."
         )
     else:
         lighting_class = "daylight_balanced"
         recommended_mode = "resolve_color_page"
         summary = (
             f"Balanced lighting (luma {luma_mean:.2f}, span {span:.2f}). "
-            "Zero-load Native Color Page polish ready."
+            "Zero-load Native Color Page 3D LUT polish ready."
         )
 
     return LightingTelemetry(
@@ -220,6 +258,10 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
         wb_shift_bg=round(wb_bg, 4),
         sharpness_score=round(sharpness, 6),
         noise_floor_est=round(noise_est, 5),
+        skin_pixel_ratio=round(_clamp(skin_ratio, 0.0, 1.0), 4),
+        skin_luma_mean=round(_clamp(skin_luma, 0.0, 1.0), 4),
+        skin_sat_mean=round(_clamp(skin_sat, 0.0, 1.0), 4),
+        skin_hue_deg=round(_clamp(skin_hue, 0.0, 359.9), 2),
         lighting_class=lighting_class,
         recommended_mode=recommended_mode,
         summary=summary,
@@ -345,6 +387,7 @@ def sample_video_frames_rgb(
                 "csv=p=0:s=x",
                 str(video_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=10,
@@ -366,6 +409,7 @@ def sample_video_frames_rgb(
         proc = subprocess.run(
             [
                 ffmpeg_bin,
+                "-nostdin",
                 "-v",
                 "error",
                 "-ss",
@@ -382,6 +426,7 @@ def sample_video_frames_rgb(
                 "rgb24",
                 "pipe:1",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=12,
             check=False,
