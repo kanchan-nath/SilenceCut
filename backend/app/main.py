@@ -10,14 +10,20 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.audio_fx_routes import router as audio_fx_router
+from app.api.audio_master_routes import router as audio_master_router
+from app.api.auto_images_routes import router as auto_images_router
 from app.api.bgm_routes import router as bgm_router
 from app.api.broll_routes import router as broll_router
+from app.api.cleanup_routes import router as cleanup_router
 from app.api.dynamic_zoom_routes import router as dynamic_zoom_router
 from app.api.facecam_routes import router as facecam_router
 from app.api.frame_mask_routes import router as frame_mask_router
+from app.api.image_anim_routes import router as image_anim_router
 from app.api.markings_routes import router as markings_router
+from app.api.motion_routes import router as motion_router
 from app.api.routes import router as api_router
 from app.api.sfx_routes import router as sfx_router
+from app.api.speed_routes import router as speed_router
 from app.api.transitions_routes import router as transitions_router
 from app.api.voice_routes import router as voice_router
 from app.bridge.routes import router as bridge_router
@@ -41,16 +47,22 @@ app = FastAPI(
 )
 
 app.include_router(api_router)
+app.include_router(cleanup_router)
+app.include_router(speed_router)
 app.include_router(sfx_router)
 app.include_router(bgm_router)
 app.include_router(voice_router)
 app.include_router(markings_router)
 app.include_router(broll_router)
+app.include_router(motion_router)
 app.include_router(audio_fx_router)
+app.include_router(audio_master_router)
 app.include_router(transitions_router)
 app.include_router(facecam_router)
 app.include_router(dynamic_zoom_router)
 app.include_router(frame_mask_router)
+app.include_router(image_anim_router)
+app.include_router(auto_images_router)
 app.include_router(bridge_router)
 
 if FRONTEND_ASSETS_DIR.is_dir():
