@@ -109,6 +109,10 @@ class BridgeManager:
             payload=cmd.payload,
         )
 
+    def clear_timeline(self) -> None:
+        """Clear cached active timeline name after all timelines are removed."""
+        self._session.timeline_name = ""
+
     def update_context(
         self,
         *,
@@ -119,7 +123,7 @@ class BridgeManager:
         """Keep active Resolve project/timeline metadata fresh when user switches projects."""
         if project_name is not None and str(project_name).strip():
             self._session.project_name = str(project_name).strip()
-        if timeline_name is not None and str(timeline_name).strip():
+        if timeline_name is not None:
             self._session.timeline_name = str(timeline_name).strip()
         if timeline_fps is not None and float(timeline_fps) > 0:
             self._session.timeline_fps = float(timeline_fps)
