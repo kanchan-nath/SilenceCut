@@ -33,6 +33,7 @@ export interface AudioMasterPresetInfo {
   ambience_duck_under_vo_db: number;
   bgm_duck_under_vo_db: number;
   bgm_duck_under_sfx_db: number;
+  bgm_vocal_pocket_db: number;
   ceiling_dbfs: number;
 }
 
@@ -50,6 +51,7 @@ export interface AudioMasterMixSettings {
   ambience_duck_under_vo_db: number;
   bgm_duck_under_vo_db: number;
   bgm_duck_under_sfx_db: number;
+  bgm_vocal_pocket_db: number;
   duck_attack_ms: number;
   duck_release_ms: number;
   max_clip_boost_db: number;
