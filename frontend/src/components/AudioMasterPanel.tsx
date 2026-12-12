@@ -51,11 +51,12 @@ const DEFAULT_SETTINGS: AudioMasterMixSettings = {
   icon_sfx_rel_db: -8.5,
   broll_sfx_rel_db: -12.0,
   ambience_rel_db: -18.0,
-  bgm_rel_db: -20.0,
+  bgm_rel_db: -13.0,
   broll_sfx_duck_under_vo_db: 6.0,
   ambience_duck_under_vo_db: 5.0,
-  bgm_duck_under_vo_db: 8.0,
-  bgm_duck_under_sfx_db: 4.0,
+  bgm_duck_under_vo_db: 5.0,
+  bgm_duck_under_sfx_db: 2.5,
+  bgm_vocal_pocket_db: 3.5,
   duck_attack_ms: 45.0,
   duck_release_ms: 320.0,
   max_clip_boost_db: 18.0,
@@ -219,6 +220,7 @@ export function AudioMasterPanel({
       ambience_duck_under_vo_db: p.ambience_duck_under_vo_db,
       bgm_duck_under_vo_db: p.bgm_duck_under_vo_db,
       bgm_duck_under_sfx_db: p.bgm_duck_under_sfx_db,
+      bgm_vocal_pocket_db: p.bgm_vocal_pocket_db ?? 3.5,
       ceiling_dbfs: p.ceiling_dbfs,
     }));
   };
@@ -457,7 +459,7 @@ export function AudioMasterPanel({
                 >
                   <div className="font-semibold">{p.name}</div>
                   <div className="mt-0.5 font-mono text-[10px] opacity-80">
-                    SFX {p.script_sfx_rel_db} · BGM {p.bgm_rel_db} dB
+                    SFX {p.script_sfx_rel_db} · BGM {p.bgm_rel_db - p.bgm_duck_under_vo_db} dB under VO
                   </div>
                 </button>
               ))}
@@ -550,7 +552,7 @@ export function AudioMasterPanel({
           <label className="block space-y-1">
             <div className="flex justify-between text-purple-300">
               <span className="inline-flex items-center gap-1">
-                <Music className="h-3.5 w-3.5" /> BGM (Music)
+                <Music className="h-3.5 w-3.5" /> BGM (Pause Swell)
               </span>
               <span className="font-mono">
                 {fmtDb(settings.bgm_rel_db)} ({getRoleTargetLufs("bgm", settings, voAnchorLufs).toFixed(1)} LUFS)
@@ -558,8 +560,8 @@ export function AudioMasterPanel({
             </div>
             <input
               type="range"
-              min={-30}
-              max={-8}
+              min={-26}
+              max={-6}
               step={0.5}
               value={settings.bgm_rel_db}
               onChange={(e) =>
@@ -567,12 +569,18 @@ export function AudioMasterPanel({
               }
               className="w-full"
             />
+            <div className="flex justify-between text-[10px] text-purple-200/75">
+              <span>While speaking (under VO):</span>
+              <span className="font-mono font-semibold text-purple-300">
+                {fmtDb(settings.bgm_rel_db - settings.bgm_duck_under_vo_db)} ({(getRoleTargetLufs("bgm", settings, voAnchorLufs) - settings.bgm_duck_under_vo_db).toFixed(1)} LUFS)
+              </span>
+            </div>
           </label>
         </div>
 
         {/* Continuous VO-Following Ducking Sliders */}
         <div className="space-y-2.5 border-t border-zinc-800/80 pt-3 text-xs">
-          <div className="font-medium text-zinc-300">Smooth VO-Following Ducking</div>
+          <div className="font-medium text-zinc-300">Smooth VO-Following Ducking &amp; Clarity</div>
 
           <label className="block space-y-1">
             <div className="flex justify-between text-zinc-300">
@@ -582,11 +590,29 @@ export function AudioMasterPanel({
             <input
               type="range"
               min={0}
-              max={18}
+              max={15}
               step={0.5}
               value={settings.bgm_duck_under_vo_db}
               onChange={(e) =>
                 setSettings((s) => ({ ...s, preset: "custom", bgm_duck_under_vo_db: Number(e.target.value) }))
+              }
+              className="w-full"
+            />
+          </label>
+
+          <label className="block space-y-1" title="Carves 1.8 kHz speech frequencies out of BGM so music stays clearly audible at any device volume without masking your voice.">
+            <div className="flex justify-between text-zinc-300">
+              <span>BGM Vocal Pocket EQ (1.8 kHz)</span>
+              <span className="font-mono text-emerald-300">-{settings.bgm_vocal_pocket_db.toFixed(1)} dB</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={8}
+              step={0.5}
+              value={settings.bgm_vocal_pocket_db}
+              onChange={(e) =>
+                setSettings((s) => ({ ...s, preset: "custom", bgm_vocal_pocket_db: Number(e.target.value) }))
               }
               className="w-full"
             />
