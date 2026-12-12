@@ -1,0 +1,649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, height=1080, initial-scale=1.0" />
+<title>SilenceCut — White Grid Kinetic</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800;900&family=JetBrains+Mono:wght@500;700&display=swap');
+
+  :root {
+    --bg: #FAFAFC;
+    --ink: #0F1117;
+    --muted: #646B7A;
+    --grid: #E3E6F0;
+    --grid-strong: #CBD0E0;
+    --accent: #5B4BFF;
+    --accent-soft: rgba(91, 75, 255, 0.10);
+    --coral: #FF4D5A;
+    --emerald: #10B981;
+    --card-bg: rgba(255, 255, 255, 0.92);
+    --card-border: #E2E5F0;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: var(--bg);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 45%, #FFFFFF 0%, #F4F6FB 100%);
+  }
+
+  /* Animated Architectural Grid */
+  #grid-layer {
+    position: absolute;
+    inset: -120px;
+    pointer-events: none;
+    will-change: transform;
+  }
+
+  .grid-line-v {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--grid);
+    transform-origin: top center;
+  }
+
+  .grid-line-h {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: var(--grid);
+    transform-origin: left center;
+  }
+
+  .grid-cross {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    margin-left: -7px;
+    margin-top: -7px;
+    opacity: 0;
+  }
+  .grid-cross::before,
+  .grid-cross::after {
+    content: '';
+    position: absolute;
+    background: var(--grid-strong);
+  }
+  .grid-cross::before {
+    left: 6px;
+    top: 0;
+    width: 2px;
+    height: 14px;
+  }
+  .grid-cross::after {
+    top: 6px;
+    left: 0;
+    height: 2px;
+    width: 14px;
+  }
+
+  /* Corner HUD coordinates */
+  .hud-corner {
+    position: absolute;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    opacity: 0;
+  }
+  #hud-tl { top: 44px; left: 56px; }
+  #hud-tr { top: 44px; right: 56px; }
+  #hud-bl { bottom: 44px; left: 56px; }
+  #hud-br { bottom: 44px; right: 56px; }
+
+  /* Scenes */
+  .scene {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  /* BEAT 1: Hero Kinetic Intro */
+  .pill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 24px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1.5px solid rgba(91, 75, 255, 0.25);
+    color: var(--accent);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    margin-bottom: 32px;
+    opacity: 0;
+  }
+  .pill-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .hero-title {
+    font-size: 148px;
+    font-weight: 900;
+    letter-spacing: -0.045em;
+    line-height: 0.95;
+    display: flex;
+    gap: 4px;
+    overflow: hidden;
+    padding: 10px 0;
+  }
+  .hero-char {
+    display: inline-block;
+    opacity: 0;
+    transform: translateY(110px);
+  }
+  .hero-char.accent {
+    color: var(--accent);
+  }
+
+  .hero-sub {
+    margin-top: 26px;
+    font-size: 34px;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: -0.02em;
+    opacity: 0;
+  }
+
+  /* BEAT 2: Waveform & Auto-Cut */
+  .demo-card {
+    width: 1240px;
+    padding: 48px 56px;
+    border-radius: 32px;
+    background: var(--card-bg);
+    border: 1.5px solid var(--card-border);
+    box-shadow:
+      0 30px 70px -20px rgba(15, 17, 23, 0.10),
+      0 8px 24px -8px rgba(91, 75, 255, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 32px;
+    opacity: 0;
+  }
+
+  .demo-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .demo-title {
+    font-size: 32px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+  }
+  .demo-tag {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 16px;
+    font-weight: 700;
+    padding: 8px 18px;
+    border-radius: 999px;
+    background: #FFF0F1;
+    color: var(--coral);
+    border: 1px solid rgba(255, 77, 90, 0.25);
+  }
+
+  .wave-track {
+    position: relative;
+    height: 180px;
+    background: #F6F7FB;
+    border-radius: 20px;
+    border: 1px solid #E6E9F2;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 0 36px;
+    overflow: hidden;
+  }
+  .wave-bar {
+    width: 14px;
+    border-radius: 999px;
+    background: var(--ink);
+    transform-origin: center center;
+  }
+  .wave-bar.silence {
+    background: #D0D5E2;
+  }
+  .playhead {
+    position: absolute;
+    top: 12px;
+    bottom: 12px;
+    width: 4px;
+    border-radius: 4px;
+    background: var(--coral);
+    box-shadow: 0 0 16px rgba(255, 77, 90, 0.5);
+    left: 36px;
+    opacity: 0;
+  }
+
+  .demo-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .stat-pill {
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .stat-pill span {
+    color: var(--accent);
+  }
+
+  /* BEAT 3: 3-Card Kinetic Feature Grid */
+  .cards-row {
+    display: flex;
+    gap: 36px;
+    align-items: stretch;
+  }
+  .feat-card {
+    width: 420px;
+    padding: 44px 38px;
+    border-radius: 28px;
+    background: var(--card-bg);
+    border: 1.5px solid var(--card-border);
+    box-shadow: 0 24px 60px -18px rgba(15, 17, 23, 0.09);
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    opacity: 0;
+  }
+  .feat-num {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--accent);
+    letter-spacing: 0.1em;
+  }
+  .feat-name {
+    font-size: 38px;
+    font-weight: 900;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+  }
+  .feat-desc {
+    font-size: 21px;
+    font-weight: 500;
+    color: var(--muted);
+    line-height: 1.4;
+  }
+  .feat-bar {
+    margin-top: auto;
+    height: 8px;
+    border-radius: 999px;
+    background: #EEF0F6;
+    overflow: hidden;
+  }
+  .feat-bar-fill {
+    height: 100%;
+    width: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transform-origin: left center;
+    transform: scaleX(0);
+  }
+
+  /* BEAT 4: Kinetic Outro */
+  .outro-kicker {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    color: var(--accent);
+    text-transform: uppercase;
+    margin-bottom: 18px;
+    opacity: 0;
+  }
+  .outro-big {
+    font-size: 132px;
+    font-weight: 900;
+    letter-spacing: -0.045em;
+    line-height: 0.96;
+    text-align: center;
+    opacity: 0;
+  }
+  .outro-underline {
+    width: 560px;
+    height: 12px;
+    border-radius: 999px;
+    background: var(--accent);
+    margin-top: 24px;
+    transform-origin: left center;
+    transform: scaleX(0);
+  }
+  .outro-cta {
+    margin-top: 38px;
+    padding: 18px 40px;
+    border-radius: 999px;
+    background: var(--ink);
+    color: #FFFFFF;
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    opacity: 0;
+  }
+</style>
+</head>
+<body>
+<div id="stage" data-composition-id="white-grid-kinetic" data-duration="10">
+  <div id="grid-layer"></div>
+
+  <div id="hud-tl" class="hud-corner">SILENCECUT // V2.4</div>
+  <div id="hud-tr" class="hud-corner">1920×1080 · 30FPS</div>
+  <div id="hud-bl" class="hud-corner">GRID: 96PX</div>
+  <div id="hud-br" class="hud-corner" id="hud-time">00:00.00</div>
+
+  <!-- SCENE 1: HERO (0.0s - 2.4s) -->
+  <div id="scene-1" class="scene">
+    <div id="s1-pill" class="pill-badge">
+      <span class="pill-dot"></span>
+      AI VIDEO ENGINE
+    </div>
+    <div id="s1-title" class="hero-title"></div>
+    <div id="s1-sub" class="hero-sub">Cut dead air. Ship 10x faster.</div>
+  </div>
+
+  <!-- SCENE 2: WAVEFORM DEMO (2.2s - 5.2s) -->
+  <div id="scene-2" class="scene">
+    <div id="s2-card" class="demo-card">
+      <div class="demo-header">
+        <div class="demo-title">Auto-Silence Removal</div>
+        <div id="s2-tag" class="demo-tag">SCANNING AUDIO...</div>
+      </div>
+      <div id="s2-wave" class="wave-track">
+        <div id="s2-playhead" class="playhead"></div>
+      </div>
+      <div class="demo-footer">
+        <div class="stat-pill">Removed: <span id="s2-removed">0.0s</span></div>
+        <div class="stat-pill">Pace: <span>+42% tighter</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SCENE 3: FEATURE CARDS (5.0s - 7.8s) -->
+  <div id="scene-3" class="scene">
+    <div class="cards-row">
+      <div id="c1" class="feat-card">
+        <div class="feat-num">01 / CAPTIONS</div>
+        <div class="feat-name">Word-Synced<br/>Captions</div>
+        <div class="feat-desc">Frame-accurate kinetic subtitles with zero manual timing.</div>
+        <div class="feat-bar"><div id="cb1" class="feat-bar-fill"></div></div>
+      </div>
+      <div id="c2" class="feat-card">
+        <div class="feat-num">02 / VISUALS</div>
+        <div class="feat-name">Smart<br/>B-Roll</div>
+        <div class="feat-desc">Context-aware cutaways placed right on your beat.</div>
+        <div class="feat-bar"><div id="cb2" class="feat-bar-fill"></div></div>
+      </div>
+      <div id="c3" class="feat-card">
+        <div class="feat-num">03 / AUDIO</div>
+        <div class="feat-name">1-Click<br/>Master</div>
+        <div class="feat-desc">Broadcast-ready voice clarity and balanced SFX ducking.</div>
+        <div class="feat-bar"><div id="cb3" class="feat-bar-fill"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- SCENE 4: OUTRO (7.6s - 10.0s) -->
+  <div id="scene-4" class="scene">
+    <div id="s4-kicker" class="outro-kicker">READY IN SECONDS</div>
+    <div id="s4-big" class="outro-big">EDIT AT<br/>10X SPEED</div>
+    <div id="s4-line" class="outro-underline"></div>
+    <div id="s4-cta" class="outro-cta">SilenceCut</div>
+  </div>
+</div>
+
+<script>
+  // Build Grid
+  const gridLayer = document.getElementById('grid-layer');
+  const step = 96;
+  const cols = Math.ceil(2160 / step);
+  const rows = Math.ceil(1320 / step);
+  const vLines = [];
+  const hLines = [];
+  const crosses = [];
+
+  for (let c = 0; c <= cols; c++) {
+    const el = document.createElement('div');
+    el.className = 'grid-line-v';
+    el.style.left = (c * step) + 'px';
+    gridLayer.appendChild(el);
+    vLines.push(el);
+  }
+  for (let r = 0; r <= rows; r++) {
+    const el = document.createElement('div');
+    el.className = 'grid-line-h';
+    el.style.top = (r * step) + 'px';
+    gridLayer.appendChild(el);
+    hLines.push(el);
+  }
+  for (let c = 2; c < cols - 1; c += 3) {
+    for (let r = 2; r < rows - 1; r += 3) {
+      const el = document.createElement('div');
+      el.className = 'grid-cross';
+      el.style.left = (c * step) + 'px';
+      el.style.top = (r * step) + 'px';
+      gridLayer.appendChild(el);
+      crosses.push(el);
+    }
+  }
+
+  // Build Hero Title Chars
+  const word = 'SILENCECUT';
+  const titleEl = document.getElementById('s1-title');
+  const chars = [];
+  for (let i = 0; i < word.length; i++) {
+    const span = document.createElement('span');
+    span.className = 'hero-char' + (i >= 7 ? ' accent' : '');
+    span.textContent = word[i];
+    titleEl.appendChild(span);
+    chars.push(span);
+  }
+
+  // Build Waveform Bars
+  const waveEl = document.getElementById('s2-wave');
+  const bars = [];
+  const barHeights = [
+    36, 64, 92, 54, 110, 78, 42, 18, 16, 18, 16,
+    88, 124, 96, 62, 108, 70, 18, 16, 16, 18,
+    98, 130, 84, 58, 114, 72, 48, 18, 16, 18,
+    90, 118, 76, 64, 102, 56
+  ];
+  barHeights.forEach((h, idx) => {
+    const b = document.createElement('div');
+    const isSilence = h <= 20;
+    b.className = 'wave-bar' + (isSilence ? ' silence' : '');
+    b.style.height = h + 'px';
+    waveEl.appendChild(b);
+    bars.push({ el: b, h, isSilence, idx });
+  });
+
+  // Math helpers
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+  const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+  const easeOutBack = (t) => {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+  const easeInOutCubic = (t) => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+  function renderAtTime(t) {
+    // Grid continuous drift + draw-in
+    const gridIn = easeOutCubic(invLerp(0.0, 0.8, t));
+    const driftX = -t * 14;
+    const driftY = -t * 9;
+    gridLayer.style.transform = `translate3d(${driftX}px, ${driftY}px, 0)`;
+
+    vLines.forEach((el, i) => {
+      const d = easeOutCubic(invLerp(i * 0.02, i * 0.02 + 0.55, t));
+      el.style.transform = `scaleY(${d})`;
+      el.style.opacity = 0.85 * gridIn;
+    });
+    hLines.forEach((el, i) => {
+      const d = easeOutCubic(invLerp(i * 0.025, i * 0.025 + 0.55, t));
+      el.style.transform = `scaleX(${d})`;
+      el.style.opacity = 0.85 * gridIn;
+    });
+    crosses.forEach((el, i) => {
+      const p = easeOutBack(invLerp(0.2 + (i % 5) * 0.06, 0.7 + (i % 5) * 0.06, t));
+      el.style.opacity = clamp(p, 0, 0.9);
+      el.style.transform = `scale(${p}) rotate(${(1 - clamp(p, 0, 1)) * 45}deg)`;
+    });
+
+    // HUD
+    const hudIn = easeOutCubic(invLerp(0.2, 0.7, t));
+    const hudOut = 1 - easeOutCubic(invLerp(9.6, 10.0, t));
+    document.querySelectorAll('.hud-corner').forEach(el => {
+      el.style.opacity = hudIn * hudOut;
+    });
+    document.getElementById('hud-br').textContent = `00:${t.toFixed(2).padStart(5, '0')}`;
+
+    // SCENE 1: 0.0s - 2.35s
+    const s1Out = easeInOutCubic(invLerp(2.05, 2.4, t));
+    const s1El = document.getElementById('scene-1');
+    s1El.style.opacity = 1 - s1Out;
+    s1El.style.transform = `translate3d(0, ${-s1Out * 40}px, 0) scale(${1 - s1Out * 0.05})`;
+
+    const pillP = easeOutBack(invLerp(0.15, 0.55, t));
+    const s1Pill = document.getElementById('s1-pill');
+    s1Pill.style.opacity = clamp(pillP, 0, 1);
+    s1Pill.style.transform = `translate3d(0, ${(1 - pillP) * 24}px, 0) scale(${0.9 + 0.1 * pillP})`;
+
+    chars.forEach((ch, idx) => {
+      const start = 0.25 + idx * 0.045;
+      const p = easeOutBack(invLerp(start, start + 0.38, t));
+      ch.style.opacity = clamp(p, 0, 1);
+      ch.style.transform = `translate3d(0, ${(1 - p) * 110}px, 0)`;
+    });
+
+    const subP = easeOutCubic(invLerp(0.85, 1.3, t));
+    const s1Sub = document.getElementById('s1-sub');
+    s1Sub.style.opacity = subP;
+    s1Sub.style.transform = `translate3d(0, ${(1 - subP) * 20}px, 0)`;
+
+    // SCENE 2: 2.25s - 5.15s
+    const s2In = easeOutBack(invLerp(2.25, 2.75, t));
+    const s2Out = easeInOutCubic(invLerp(4.85, 5.2, t));
+    const s2Card = document.getElementById('s2-card');
+    s2Card.style.opacity = clamp(s2In, 0, 1) * (1 - s2Out);
+    s2Card.style.transform = `translate3d(0, ${(1 - s2In) * 60 - s2Out * 50}px, 0) scale(${0.94 + 0.06 * s2In - s2Out * 0.04})`;
+
+    const scanT = invLerp(2.75, 4.35, t);
+    const playhead = document.getElementById('s2-playhead');
+    playhead.style.opacity = (t >= 2.7 && t <= 4.7) ? 1 : 0;
+    playhead.style.transform = `translate3d(${scanT * 1056}px, 0, 0)`;
+
+    const cutDone = invLerp(3.9, 4.35, t);
+    document.getElementById('s2-tag').textContent = cutDone > 0.5 ? '12 SILENCES CUT' : 'SCANNING AUDIO...';
+    document.getElementById('s2-removed').textContent = (cutDone * 4.8).toFixed(1) + 's';
+
+    bars.forEach((b) => {
+      const barNorm = b.idx / bars.length;
+      const pulse = 1 + 0.12 * Math.sin(t * 8 + b.idx * 0.5);
+      if (b.isSilence && scanT > barNorm) {
+        const collapse = easeOutCubic(invLerp(barNorm, barNorm + 0.08, scanT));
+        b.el.style.transform = `scaleY(${1 - collapse}) scaleX(${1 - collapse})`;
+        b.el.style.opacity = 1 - collapse;
+      } else {
+        b.el.style.transform = `scaleY(${pulse})`;
+        b.el.style.opacity = 1;
+      }
+    });
+
+    // SCENE 3: 5.05s - 7.75s
+    const s3Out = easeInOutCubic(invLerp(7.45, 7.8, t));
+    const s3El = document.getElementById('scene-3');
+    s3El.style.opacity = 1 - s3Out;
+    s3El.style.transform = `translate3d(0, ${-s3Out * 40}px, 0)`;
+
+    const cardIds = ['c1', 'c2', 'c3'];
+    const barIds = ['cb1', 'cb2', 'cb3'];
+    cardIds.forEach((id, idx) => {
+      const start = 5.05 + idx * 0.16;
+      const p = easeOutBack(invLerp(start, start + 0.45, t));
+      const card = document.getElementById(id);
+      card.style.opacity = clamp(p, 0, 1);
+      card.style.transform = `translate3d(0, ${(1 - p) * 70}px, 0) scale(${0.92 + 0.08 * p})`;
+
+      const fillP = easeOutCubic(invLerp(start + 0.25, start + 0.85, t));
+      document.getElementById(barIds[idx]).style.transform = `scaleX(${fillP})`;
+    });
+
+    // SCENE 4: 7.65s - 10.0s
+    const kP = easeOutCubic(invLerp(7.65, 8.05, t));
+    const s4K = document.getElementById('s4-kicker');
+    s4K.style.opacity = kP;
+    s4K.style.transform = `translate3d(0, ${(1 - kP) * 20}px, 0)`;
+
+    const bP = easeOutBack(invLerp(7.8, 8.3, t));
+    const s4B = document.getElementById('s4-big');
+    s4B.style.opacity = clamp(bP, 0, 1);
+    s4B.style.transform = `translate3d(0, ${(1 - bP) * 45}px, 0) scale(${0.92 + 0.08 * bP})`;
+
+    const lP = easeOutCubic(invLerp(8.2, 8.75, t));
+    document.getElementById('s4-line').style.transform = `scaleX(${lP})`;
+
+    const cP = easeOutBack(invLerp(8.5, 9.0, t));
+    const s4C = document.getElementById('s4-cta');
+    s4C.style.opacity = clamp(cP, 0, 1);
+    s4C.style.transform = `translate3d(0, ${(1 - cP) * 25}px, 0) scale(${0.9 + 0.1 * cP})`;
+  }
+
+  // HyperFrames hook + standalone preview fallback
+  window.__hf = window.__hf || {};
+  window.__hf.duration = 10;
+  window.__hf.fps = 30;
+  window.__hf.width = 1920;
+  window.__hf.height = 1080;
+  window.__hf.render = (time) => renderAtTime(time);
+  window.__hf.seek = (time) => renderAtTime(time);
+
+  // If opened directly in browser without HyperFrames driving it
+  if (!window.__hfControlled) {
+    let start = null;
+    function loop(ts) {
+      if (!start) start = ts;
+      const t = ((ts - start) / 1000) % 10;
+      renderAtTime(t);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  }
+</script>
+</body>
+</html>
