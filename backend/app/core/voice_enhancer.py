@@ -1,9 +1,14 @@
-"""Local studio voiceover mastering engine for SilenceCut (Tab 5: Voice Enhancer).
+"""Local studio voiceover mastering engine for SilenceCut (Tab 5: Voice Enhancer / Audacity Studio Suite).
 
 Transforms MacBook built-in mic / phone recordings into broadcast-ready 48 kHz / 24-bit WAVs
-using native FFmpeg DSP filters: adaptive FFT denoise (with manual-noise bypass), noise gate,
-multi-band parametric EQ (bass boost, mud cut, mid clarity, presence sharpen, treble boost/cut,
-and custom point boosts), de-esser, vocal compression, and two-pass EBU R128 loudness normalization.
+using native FFmpeg DSP filters:
+- Repair & Cleanup: Clip Fix (adeclip), Mouth Click & Pop Removal (adeclick), 50/60 Hz Hum Notch (bandreject)
+- Noise Reduction: Adaptive FFT spectral denoise (afftdn, with manual-noise bypass) + Noise Gate (agate)
+- Equalizer: High-Pass rumble cut, Low-Pass hiss cut, 5-band vocal shaper, 10-band Graphic EQ (31 Hz–16 kHz),
+  and unlimited custom Parametric EQ points
+- Dynamics: Speech Auto-Leveler (speechnorm), De-Esser, Full Broadcast Compressor (attack/release/knee/makeup),
+  3-Band Multiband Compressor (mcompand), and Brickwall Lookahead Limiter (alimiter)
+- Polish & Mastering: Subtle Studio Ambience (aecho), Fade-In/Out (afade), and Two-Pass EBU R128 Loudness Normalization.
 """
 
 from __future__ import annotations
@@ -19,6 +24,9 @@ import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+GRAPHIC_EQ_10_FREQS: tuple[int, ...] = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 
 
 def _resolve_ffmpeg_bin() -> str:
@@ -51,9 +59,15 @@ class TimelineAudioClip:
 
 @dataclass
 class VoiceEnhanceSettings:
-    """Full studio voice mastering chain settings."""
+    """Full Audacity-class studio voice mastering chain settings."""
 
     preset: str = "studio_5k_mic"
+
+    # Repair & Cleanup (Audacity Clip Fix, Click Removal, Hum Notch)
+    declip_enabled: bool = False
+    declick_enabled: bool = False
+    declick_threshold: float = 2.0  # 1.0..10.0 (lower = more sensitive)
+    hum_notch_hz: int = 0  # 0 = off, 50 = India/EU mains (+100/150Hz), 60 = US mains (+120/180Hz)
 
     # Noise reduction (set denoise_enabled=False for manual noise workflow)
     denoise_enabled: bool = True
@@ -61,25 +75,43 @@ class VoiceEnhanceSettings:
     denoise_floor_db: float = -35.0  # -80..-20 dB
     noise_gate_enabled: bool = True
     noise_gate_threshold_db: float = -42.0  # -65..-20 dB
+    noise_gate_attack_ms: float = 10.0  # 1..100 ms
+    noise_gate_release_ms: float = 180.0  # 20..800 ms
+    noise_gate_range_db: float = -18.4  # -60..-3 dB (~0.12 linear)
 
-    # Multi-band Equalizer (dB gains, -12..+12)
+    # Multi-band Equalizer & 10-Band Graphic EQ (dB gains, -12..+12)
     highpass_hz: float = 85.0  # 0 = off, typical 60..140 Hz
+    lowpass_hz: float = 0.0  # 0 = off, typical 14000..18000 Hz
     bass_gain_db: float = 3.5  # 130 Hz warm low shelf
     mud_cut_db: float = -3.5  # 320 Hz boxy bedroom/laptop mic cut
     mid_gain_db: float = 0.5  # 1200 Hz body/clarity
     presence_gain_db: float = 3.5  # 3500 Hz vocal sharpening/clarity
     treble_gain_db: float = 2.5  # 9000 Hz studio air (boost >0, cut <0)
+    graphic_eq_10: dict[str, float] = field(default_factory=dict)  # "31".."16000" -> dB
     custom_bands: list[EqBand] = field(default_factory=list)
 
-    # Sibilance & Dynamics
+    # Sibilance & Dynamics (Speech Auto-Leveler, De-Esser, Compressor, Multiband, Limiter)
+    speech_leveler_enabled: bool = False
+    speech_leveler_expansion: float = 4.0  # 1.5..12.0
     deesser_enabled: bool = True
     deesser_amount: float = 0.35  # 0.0..1.0
     compressor_enabled: bool = True
-    compressor_threshold_db: float = -20.0  # -40..-6 dB
-    compressor_ratio: float = 3.0  # 1.5..8.0
+    compressor_threshold_db: float = -20.0  # -45..-2 dB
+    compressor_ratio: float = 3.0  # 1.1..12.0
+    compressor_attack_ms: float = 12.0  # 1..100 ms
+    compressor_release_ms: float = 140.0  # 20..600 ms
+    compressor_knee_db: float = 4.0  # 1..8 dB
+    compressor_makeup_db: float = 2.0  # 0..12 dB
+    multiband_enabled: bool = False  # 3-band broadcast mcompand
 
-    # Loudness Normalization (EBU R128)
+    # Polish & Ambience
+    studio_reverb_amount: float = 0.0  # 0.0..0.40 (subtle room warmth)
+    fade_in_sec: float = 0.0  # 0..5.0 s
+    fade_out_sec: float = 0.0  # 0..5.0 s
+
+    # Loudness Normalization (EBU R128) & Brickwall Limiter
     normalize_enabled: bool = True
+    limiter_enabled: bool = True
     target_lufs: float = -14.0  # YouTube standard -14 LUFS, Podcast -16 LUFS
     true_peak_db: float = -1.0  # True-peak ceiling
 
@@ -126,6 +158,8 @@ VOICE_PRESETS: dict[str, VoicePresetSpec] = {
         description="Punchy high-clarity commentary with strong presence sharpening for tech/tutorial videos.",
         settings=VoiceEnhanceSettings(
             preset="crisp_youtube",
+            declick_enabled=True,
+            declick_threshold=2.5,
             denoise_enabled=True,
             denoise_strength_db=10.0,
             denoise_floor_db=-36.0,
@@ -137,6 +171,8 @@ VOICE_PRESETS: dict[str, VoicePresetSpec] = {
             mid_gain_db=1.0,
             presence_gain_db=4.5,
             treble_gain_db=3.0,
+            speech_leveler_enabled=True,
+            speech_leveler_expansion=3.5,
             deesser_enabled=True,
             deesser_amount=0.45,
             compressor_enabled=True,
@@ -150,7 +186,7 @@ VOICE_PRESETS: dict[str, VoicePresetSpec] = {
     "warm_podcast": VoicePresetSpec(
         id="warm_podcast",
         label="Warm Podcast",
-        description="Deep radio chest warmth with gentle treble cut for long-form listening (-16 LUFS).",
+        description="Deep radio chest warmth with multiband broadcast polish for long-form listening (-16 LUFS).",
         settings=VoiceEnhanceSettings(
             preset="warm_podcast",
             denoise_enabled=True,
@@ -169,6 +205,7 @@ VOICE_PRESETS: dict[str, VoicePresetSpec] = {
             compressor_enabled=True,
             compressor_threshold_db=-22.0,
             compressor_ratio=2.5,
+            multiband_enabled=True,
             normalize_enabled=True,
             target_lufs=-16.0,
             true_peak_db=-1.0,
@@ -177,20 +214,26 @@ VOICE_PRESETS: dict[str, VoicePresetSpec] = {
     "phone_rescue": VoicePresetSpec(
         id="phone_rescue",
         label="Phone / Laptop Rescue",
-        description="Aggressive room-noise cleanup + mud removal + strong vocal sharpening for rough recordings.",
+        description="Full Audacity repair (Clip Fix + Click Removal + Denoise + Auto-Leveler) for rough recordings.",
         settings=VoiceEnhanceSettings(
             preset="phone_rescue",
+            declip_enabled=True,
+            declick_enabled=True,
+            declick_threshold=2.0,
             denoise_enabled=True,
             denoise_strength_db=18.0,
             denoise_floor_db=-30.0,
             noise_gate_enabled=True,
             noise_gate_threshold_db=-40.0,
             highpass_hz=100.0,
+            lowpass_hz=15500.0,
             bass_gain_db=3.0,
             mud_cut_db=-5.0,
             mid_gain_db=1.5,
             presence_gain_db=5.0,
             treble_gain_db=2.0,
+            speech_leveler_enabled=True,
+            speech_leveler_expansion=5.0,
             deesser_enabled=True,
             deesser_amount=0.50,
             compressor_enabled=True,
@@ -239,24 +282,44 @@ def get_preset_settings(preset_id: str) -> VoiceEnhanceSettings:
     s = spec.settings
     return VoiceEnhanceSettings(
         preset=s.preset,
+        declip_enabled=s.declip_enabled,
+        declick_enabled=s.declick_enabled,
+        declick_threshold=s.declick_threshold,
+        hum_notch_hz=s.hum_notch_hz,
         denoise_enabled=s.denoise_enabled,
         denoise_strength_db=s.denoise_strength_db,
         denoise_floor_db=s.denoise_floor_db,
         noise_gate_enabled=s.noise_gate_enabled,
         noise_gate_threshold_db=s.noise_gate_threshold_db,
+        noise_gate_attack_ms=s.noise_gate_attack_ms,
+        noise_gate_release_ms=s.noise_gate_release_ms,
+        noise_gate_range_db=s.noise_gate_range_db,
         highpass_hz=s.highpass_hz,
+        lowpass_hz=s.lowpass_hz,
         bass_gain_db=s.bass_gain_db,
         mud_cut_db=s.mud_cut_db,
         mid_gain_db=s.mid_gain_db,
         presence_gain_db=s.presence_gain_db,
         treble_gain_db=s.treble_gain_db,
+        graphic_eq_10=dict(s.graphic_eq_10),
         custom_bands=list(s.custom_bands),
+        speech_leveler_enabled=s.speech_leveler_enabled,
+        speech_leveler_expansion=s.speech_leveler_expansion,
         deesser_enabled=s.deesser_enabled,
         deesser_amount=s.deesser_amount,
         compressor_enabled=s.compressor_enabled,
         compressor_threshold_db=s.compressor_threshold_db,
         compressor_ratio=s.compressor_ratio,
+        compressor_attack_ms=s.compressor_attack_ms,
+        compressor_release_ms=s.compressor_release_ms,
+        compressor_knee_db=s.compressor_knee_db,
+        compressor_makeup_db=s.compressor_makeup_db,
+        multiband_enabled=s.multiband_enabled,
+        studio_reverb_amount=s.studio_reverb_amount,
+        fade_in_sec=s.fade_in_sec,
+        fade_out_sec=s.fade_out_sec,
         normalize_enabled=s.normalize_enabled,
+        limiter_enabled=s.limiter_enabled,
         target_lufs=s.target_lufs,
         true_peak_db=s.true_peak_db,
     )
@@ -266,46 +329,80 @@ def _db_to_linear(db: float) -> float:
     return math.pow(10.0, db / 20.0)
 
 
-def build_voice_filter_chain(settings: VoiceEnhanceSettings) -> str:
-    """Build the ordered FFmpeg audio filter graph (excluding two-pass loudnorm)."""
+def build_voice_filter_chain(settings: VoiceEnhanceSettings, duration_sec: float | None = None) -> str:
+    """Build the ordered Audacity-class FFmpeg audio filter graph (excluding two-pass loudnorm)."""
     filters: list[str] = []
 
-    # 1. Sub-bass rumble cut (desk thumps / AC hum)
+    # 1. Audacity Repair Stage — Clip Fix & Click/Pop Removal (must run first on raw peaks)
+    if settings.declip_enabled:
+        filters.append("adeclip")
+
+    if settings.declick_enabled:
+        thresh = max(1.0, min(10.0, float(settings.declick_threshold)))
+        filters.append(f"adeclick=t={thresh:.1f}:w=55")
+
+    # 2. Sub-bass rumble cut & optional high-frequency hiss low-pass
     if settings.highpass_hz > 20.0:
         filters.append(f"highpass=f={settings.highpass_hz:.1f}:p=2")
 
-    # 2. Adaptive FFT spectral denoiser (skipped completely when user chooses manual noise)
+    if settings.lowpass_hz >= 6000.0:
+        lp = max(6000.0, min(20000.0, float(settings.lowpass_hz)))
+        filters.append(f"lowpass=f={lp:.1f}:p=2")
+
+    # 3. Surgical 50 Hz / 60 Hz Power-Line Hum Notch (+ 2nd & 3rd harmonics)
+    if settings.hum_notch_hz in (50, 60):
+        base_hz = int(settings.hum_notch_hz)
+        for mult in (1, 2, 3):
+            filters.append(f"bandreject=f={base_hz * mult}:t=q:w=18")
+
+    # 4. Adaptive FFT spectral denoiser (skipped completely when user chooses manual noise)
     if settings.denoise_enabled and settings.denoise_strength_db > 0.0:
         nr = max(0.01, min(97.0, float(settings.denoise_strength_db)))
         nf = max(-80.0, min(-20.0, float(settings.denoise_floor_db)))
         filters.append(f"afftdn=nr={nr:.1f}:nf={nf:.1f}:tn=1")
 
-    # 3. Gentle vocal noise gate between phrases
+    # 5. Vocal noise gate between phrases
     if settings.noise_gate_enabled:
         thresh_lin = max(0.0005, min(0.5, _db_to_linear(settings.noise_gate_threshold_db)))
-        filters.append(f"agate=threshold={thresh_lin:.6f}:ratio=2.5:attack=10:release=180:range=0.12")
+        atk = max(1.0, min(100.0, float(settings.noise_gate_attack_ms)))
+        rel = max(20.0, min(800.0, float(settings.noise_gate_release_ms)))
+        rng_lin = max(0.001, min(0.8, _db_to_linear(settings.noise_gate_range_db)))
+        filters.append(
+            f"agate=threshold={thresh_lin:.6f}:ratio=2.5:attack={atk:.0f}:release={rel:.0f}:range={rng_lin:.3f}"
+        )
 
-    # 4. Subtractive EQ — mud cut (boxy MacBook/room resonance at 320 Hz)
+    # 6. Subtractive EQ — mud cut (boxy MacBook/room resonance at 320 Hz)
     if abs(settings.mud_cut_db) >= 0.05:
         filters.append(f"equalizer=f=320.0:t=q:w=1.4:g={settings.mud_cut_db:.1f}")
 
-    # 5. Additive EQ — bass warmth shelf (130 Hz)
+    # 7. Additive EQ — bass warmth shelf (130 Hz)
     if abs(settings.bass_gain_db) >= 0.05:
         filters.append(f"bass=g={settings.bass_gain_db:.1f}:f=130.0:t=q:w=0.8")
 
-    # 6. Mid clarity point (1200 Hz)
+    # 8. Mid clarity point (1200 Hz)
     if abs(settings.mid_gain_db) >= 0.05:
         filters.append(f"equalizer=f=1200.0:t=q:w=1.2:g={settings.mid_gain_db:.1f}")
 
-    # 7. Presence / vocal sharpening boost (3500 Hz)
+    # 9. Presence / vocal sharpening boost (3500 Hz)
     if abs(settings.presence_gain_db) >= 0.05:
         filters.append(f"equalizer=f=3500.0:t=q:w=1.2:g={settings.presence_gain_db:.1f}")
 
-    # 8. Treble shelf — treble boost (air) or treble cut (tame shrill mic) at 9000 Hz
+    # 10. Treble shelf — treble boost (air) or treble cut (tame shrill mic) at 9000 Hz
     if abs(settings.treble_gain_db) >= 0.05:
         filters.append(f"treble=g={settings.treble_gain_db:.1f}:f=9000.0:t=q:w=0.8")
 
-    # 9. Custom parametric EQ point boosts/cuts
+    # 11. Audacity-style 10-Band Graphic EQ (31 Hz .. 16 kHz)
+    if settings.graphic_eq_10:
+        for freq in GRAPHIC_EQ_10_FREQS:
+            raw_gain = settings.graphic_eq_10.get(str(freq), 0.0)
+            try:
+                gain = max(-12.0, min(12.0, float(raw_gain)))
+            except (TypeError, ValueError):
+                continue
+            if abs(gain) >= 0.05:
+                filters.append(f"equalizer=f={float(freq):.1f}:t=q:w=1.4:g={gain:.1f}")
+
+    # 12. Custom parametric EQ point boosts/cuts
     for band in settings.custom_bands:
         if abs(band.gain_db) < 0.05:
             continue
@@ -314,18 +411,53 @@ def build_voice_filter_chain(settings: VoiceEnhanceSettings) -> str:
         gain = max(-18.0, min(18.0, float(band.gain_db)))
         filters.append(f"equalizer=f={freq:.1f}:t=q:w={q:.1f}:g={gain:.1f}")
 
-    # 10. De-esser (tames harsh S/SH sibilance after vocal sharpening)
+    # 13. Speech Auto-Leveler (rides quiet vs. loud sentences smoothly before compression)
+    if settings.speech_leveler_enabled:
+        exp = max(1.5, min(12.0, float(settings.speech_leveler_expansion)))
+        filters.append(f"speechnorm=e={exp:.1f}:r=0.0001:l=1")
+
+    # 14. De-esser (tames harsh S/SH sibilance after vocal sharpening)
     if settings.deesser_enabled and settings.deesser_amount > 0.0:
         intensity = max(0.05, min(1.0, float(settings.deesser_amount)))
         filters.append(f"deesser=i={intensity:.2f}:m=0.5:f=0.5:s=o")
 
-    # 11. Broadcast vocal compressor
+    # 15. Broadcast vocal compressor (with full Attack/Release/Knee/Makeup control)
     if settings.compressor_enabled:
         thresh_db = max(-45.0, min(-2.0, float(settings.compressor_threshold_db)))
         ratio = max(1.1, min(12.0, float(settings.compressor_ratio)))
+        atk = max(1.0, min(100.0, float(settings.compressor_attack_ms)))
+        rel = max(20.0, min(600.0, float(settings.compressor_release_ms)))
+        knee = max(1.0, min(8.0, float(settings.compressor_knee_db)))
+        makeup = max(0.0, min(12.0, float(settings.compressor_makeup_db)))
         filters.append(
-            f"acompressor=threshold={thresh_db:.1f}dB:ratio={ratio:.1f}:attack=12:release=140:makeup=2.0:knee=4"
+            f"acompressor=threshold={thresh_db:.1f}dB:ratio={ratio:.1f}:"
+            f"attack={atk:.0f}:release={rel:.0f}:makeup={makeup:.1f}:knee={knee:.1f}"
         )
+
+    # 16. 3-Band Broadcast Multiband Compressor (tight lows <250Hz, controlled mids <3kHz, smooth highs)
+    if settings.multiband_enabled:
+        filters.append(
+            "mcompand='0.005,0.1 6 -47/-40,-34/-34,-17/-33 250 | "
+            "0.003,0.06 6 -47/-40,-34/-34,-17/-33 3000 | "
+            "0.0005,0.03 6 -42/-36,-28/-28,-12/-24 22000'"
+        )
+
+    # 17. Subtle Studio Room Ambience (optional short vocal early-reflection warmth)
+    if settings.studio_reverb_amount > 0.01:
+        amt = max(0.02, min(0.40, float(settings.studio_reverb_amount)))
+        d1 = round(amt * 0.45, 3)
+        d2 = round(amt * 0.22, 3)
+        filters.append(f"aecho=0.85:0.88:26|44:{d1}|{d2}")
+
+    # 18. Optional Fade-In / Fade-Out
+    if settings.fade_in_sec > 0.01:
+        fi = max(0.02, min(5.0, float(settings.fade_in_sec)))
+        filters.append(f"afade=t=in:st=0:d={fi:.3f}")
+
+    if settings.fade_out_sec > 0.01 and duration_sec is not None and duration_sec > settings.fade_out_sec + 0.05:
+        fo = max(0.02, min(5.0, float(settings.fade_out_sec)))
+        st = max(0.0, duration_sec - fo)
+        filters.append(f"afade=t=out:st={st:.3f}:d={fo:.3f}")
 
     return ",".join(filters) if filters else "anull"
 
@@ -363,6 +495,7 @@ def _measure_lufs_ffmpeg(audio_path: Path, extra_filter: str | None = None) -> d
 
     cmd = [
         ffmpeg_bin,
+        "-nostdin",
         "-hide_banner",
         "-i",
         str(audio_path),
@@ -372,7 +505,7 @@ def _measure_lufs_ffmpeg(audio_path: Path, extra_filter: str | None = None) -> d
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg loudnorm measure failed: {proc.stderr.strip()}")
 
@@ -522,7 +655,7 @@ def extract_voice_source_wav(
     out_path = Path(out_wav_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd = [_resolve_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error"]
+    cmd = [_resolve_ffmpeg_bin(), "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
     if start_sec is not None and start_sec > 0:
         cmd.extend(["-ss", f"{start_sec:.6f}"])
     cmd.extend(["-i", str(src), "-vn"])
@@ -541,7 +674,7 @@ def extract_voice_source_wav(
             str(out_path),
         ]
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not out_path.is_file():
         raise RuntimeError(f"ffmpeg voice extraction failed: {proc.stderr.strip()}")
     return out_path
@@ -630,7 +763,7 @@ def enhance_voice_audio(
     output_wav_path: str | Path,
     settings: VoiceEnhanceSettings,
 ) -> VoiceEnhanceResult:
-    """Run the full studio voice mastering chain and write a 48 kHz / 24-bit WAV."""
+    """Run the full Audacity-class studio voice mastering chain and write a 48 kHz / 24-bit WAV."""
     src = Path(input_wav_path)
     if not src.is_file():
         raise FileNotFoundError(f"Input audio file not found: {src}")
@@ -639,15 +772,16 @@ def enhance_voice_audio(
     out.parent.mkdir(parents=True, exist_ok=True)
 
     before_metrics, before_peaks = analyze_wav_metrics(src)
-    dsp_chain = build_voice_filter_chain(settings)
+    dsp_chain = build_voice_filter_chain(settings, duration_sec=before_metrics.duration_sec)
 
     full_chain_parts: list[str] = []
     if dsp_chain and dsp_chain != "anull":
         full_chain_parts.append(dsp_chain)
 
+    target_tp = max(-3.0, min(-0.1, float(settings.true_peak_db)))
+
     if settings.normalize_enabled:
         target_i = max(-24.0, min(-8.0, float(settings.target_lufs)))
-        target_tp = max(-3.0, min(-0.1, float(settings.true_peak_db)))
         measured = _measure_lufs_ffmpeg(src, extra_filter=dsp_chain)
         try:
             m_i = float(measured.get("input_i", "nan"))
@@ -669,6 +803,7 @@ def enhance_voice_audio(
         else:
             full_chain_parts.append(f"loudnorm=I={target_i:.1f}:TP={target_tp:.1f}:LRA=11")
 
+    if settings.normalize_enabled or settings.limiter_enabled:
         peak_lin = max(0.5, min(0.98, _db_to_linear(target_tp)))
         full_chain_parts.append(f"alimiter=limit={peak_lin:.4f}:attack=5:release=50")
 
@@ -676,6 +811,7 @@ def enhance_voice_audio(
 
     cmd = [
         _resolve_ffmpeg_bin(),
+        "-nostdin",
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -694,7 +830,7 @@ def enhance_voice_audio(
         "wav",
         str(out),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not out.is_file():
         raise RuntimeError(f"ffmpeg voice enhancement failed: {proc.stderr.strip()}")
 
