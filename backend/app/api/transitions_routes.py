@@ -19,12 +19,13 @@ from app.core.transitions_engine import (
     TRANSITION_PRESET_MAP,
     TRANSITION_PRESETS,
     auto_select_cuts,
-    detect_cut_points,
+    detect_track_trigger_points,
     render_overlay_transition_mov,
     resolve_effective_sfx,
     write_transition_sfx_wav,
 )
 from app.core.transitions_schemas import (
+    CutDetectionMode,
     TransitionApplyRequest,
     TransitionApplyResponse,
     TransitionAutoPickRequest,
@@ -47,10 +48,16 @@ async def list_transition_presets() -> list[TransitionPresetInfo]:
 @router.get("/cuts", response_model=TransitionsCutsResponse)
 async def list_timeline_cuts(
     track_index: int = Query(default=1, ge=1, le=12),
+    detection_mode: CutDetectionMode = Query(default="adjacent_cuts"),
+    min_clip_duration_sec: float = Query(default=0.0, ge=0.0, le=30.0),
 ) -> TransitionsCutsResponse:
-    """Inspect a DaVinci Resolve video track and list every cut seam between adjacent clips."""
+    """Inspect a DaVinci Resolve video track for adjacent cut seams or clip start/end triggers."""
     if not bridge_manager.is_connected():
-        return TransitionsCutsResponse(connected=False, track_index=track_index)
+        return TransitionsCutsResponse(
+            connected=False,
+            track_index=track_index,
+            detection_mode=detection_mode,
+        )
 
     try:
         snap = await bridge_manager.execute_command(
@@ -58,13 +65,23 @@ async def list_timeline_cuts(
             {"track_index": track_index},
         )
     except BridgeUnavailableError:
-        return TransitionsCutsResponse(connected=False, track_index=track_index)
+        return TransitionsCutsResponse(
+            connected=False,
+            track_index=track_index,
+            detection_mode=detection_mode,
+        )
     except BridgeExecutionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     tl_fps = float(snap.get("timeline_fps") or 24.0)
     raw_items = snap.get("items") or []
-    cuts = detect_cut_points(raw_items, timeline_fps=tl_fps, track_index=track_index)
+    cuts = detect_track_trigger_points(
+        raw_items,
+        mode=detection_mode,
+        timeline_fps=tl_fps,
+        track_index=track_index,
+        min_clip_duration_sec=min_clip_duration_sec,
+    )
 
     return TransitionsCutsResponse(
         connected=True,
@@ -72,6 +89,8 @@ async def list_timeline_cuts(
         timeline_fps=tl_fps,
         track_index=int(snap.get("track_index") or track_index),
         video_track_count=max(1, int(snap.get("video_track_count") or 1)),
+        detection_mode=detection_mode,
+        clip_count=len(raw_items),
         cuts=cuts,
     )
 
