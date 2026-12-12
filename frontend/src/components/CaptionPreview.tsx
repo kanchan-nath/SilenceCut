@@ -203,37 +203,31 @@ export function CaptionPreview({
               const popProgress = clamp((ms - w.relStart) / adaptivePopMs, 0, 1);
 
               let scale = 1.0;
-              let liftY = 0;
               let opacity = active ? 1 : spoken ? 0.96 : isCenterPunch ? 0.92 : 0.84;
 
               if (isWordReveal) {
                 if (ms < w.relStart) {
                   opacity = 0;
-                  scale = 0.55;
-                  liftY = 14;
+                  scale = 0.82;
                 } else {
-                  const revealDur = clamp(w.wordDur * 0.45, 80, 145);
+                  const revealDur = clamp(w.wordDur * 0.42, 75, 135);
                   const rProg = clamp((ms - w.relStart) / revealDur, 0, 1);
-                  opacity = clamp(rProg * 2.2, 0, 1);
+                  opacity = clamp(rProg * 2.4, 0, 1);
                   scale = active
-                    ? popScale(rProg, clamp((style.pop_intensity ?? 1.12) * 1.05, 1.05, 1.38)) * 1.03
+                    ? popScale(rProg, clamp(style.pop_intensity ?? 1.12, 1.0, 1.32))
                     : 1.0;
-                  liftY = (1 - rProg) * 14 - (active ? 2.5 : 0);
                 }
               } else if (active) {
-                scale =
-                  popScale(popProgress, style.pop_intensity ?? 1.12) *
-                  (isCenterPunch ? 1.06 : 1.04);
-                liftY =
-                  (isCenterPunch ? -4.5 : -3.5) * Math.sin(popProgress * Math.PI) - 1.0;
+                scale = popScale(popProgress, clamp(style.pop_intensity ?? 1.12, 1.0, 1.32));
               }
 
               return (
                 <span
                   key={`${w.text}-${idx}`}
-                  className="inline-block font-black leading-tight tracking-tight"
+                  className="inline-block font-black tracking-tight"
                   style={{
                     fontSize: `${previewFontPx}px`,
+                    lineHeight: 1.14,
                     color: active ? style.highlight_color : style.base_color,
                     opacity,
                     WebkitTextStroke:
@@ -245,7 +239,8 @@ export function CaptionPreview({
                       isGlow || isCenterPunch || active
                         ? `0 0 ${active ? 18 : 12}px ${hexToRgba(style.highlight_color, active ? 0.55 : 0.30)}, 0 4px 12px rgba(0,0,0,0.88)`
                         : "0 4px 10px rgba(0,0,0,0.8)",
-                    transform: `translateY(${liftY.toFixed(2)}px) scale(${scale.toFixed(3)})`,
+                    transformOrigin: "50% 82%",
+                    transform: `scale(${scale.toFixed(3)})`,
                   }}
                 >
                   {style.uppercase ? w.text.toUpperCase() : w.text}
