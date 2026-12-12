@@ -183,14 +183,43 @@ def get_role_target_lufs(
     return SILENCE_FLOOR_LUFS
 
 
-def _match_secondary_role_keywords(text: str) -> tuple[AudioRole, str] | None:
-    """Match explicit audio role keywords for secondary tracks (A2+)."""
+def _has_token(text: str, keywords: tuple[str, ...]) -> bool:
+    """Match keywords on alphanumeric token boundaries so 'pop' doesn't match 'popular' or 'hit' match 'white'."""
+    if not text:
+        return False
+    for kw in keywords:
+        if re.search(rf"(?:^|[^a-z0-9]){re.escape(kw)}(?:$|[^a-z0-9])", text):
+            return True
+    return False
+
+
+def _match_explicit_silencecut_prefix(text: str) -> tuple[AudioRole, str] | None:
+    """Match explicit SilenceCut-generated prefixes before file-extension heuristics."""
     if not text:
         return None
-    if any(
-        k in text
-        for k in (
-            "silencecut_bgm",
+    if "silencecut_bgm" in text:
+        return "bgm", "Matched SilenceCut BGM naming"
+    if "silencecut_imganim" in text or "silencecut_markings" in text:
+        return "icon_sfx", "Matched SilenceCut Icon / Marking SFX naming"
+    if "silencecut_broll" in text:
+        return "broll_sfx", "Matched SilenceCut B-Roll SFX naming"
+    if "silencecut_sfx" in text:
+        return "script_sfx", "Matched SilenceCut Script SFX naming"
+    if "silencecut_voice" in text or "silencecut_audiofx" in text:
+        return "voiceover", "Matched SilenceCut Voice naming"
+    return None
+
+
+def _match_secondary_role_keywords(text: str) -> tuple[AudioRole, str] | None:
+    """Match explicit audio role keywords for secondary tracks (A2+) using token boundaries."""
+    if not text:
+        return None
+    sc_match = _match_explicit_silencecut_prefix(text)
+    if sc_match is not None:
+        return sc_match
+    if _has_token(
+        text,
+        (
             "bgm",
             "music",
             "soundtrack",
@@ -199,21 +228,21 @@ def _match_secondary_role_keywords(text: str) -> tuple[AudioRole, str] | None:
             "song",
             "instrumental",
             "backing_track",
-        )
+        ),
     ):
         return "bgm", "Matched BGM / music naming"
-    if any(
-        k in text
-        for k in (
-            "silencecut_imganim",
+    if _has_token(
+        text,
+        (
             "imganim",
-            "silencecut_markings",
             "marking",
+            "markings",
             "icon",
+            "icons",
             "popup",
             "pop-up",
             "pop_up",
-            "ui_",
+            "ui",
             "ding",
             "bloop",
             "bubble",
@@ -225,28 +254,26 @@ def _match_secondary_role_keywords(text: str) -> tuple[AudioRole, str] | None:
             "click",
             "tick",
             "pop",
-        )
+        ),
     ):
         return "icon_sfx", "Matched Icon / Pop-up SFX naming"
-    if any(
-        k in text
-        for k in (
-            "silencecut_broll",
+    if _has_token(
+        text,
+        (
             "broll",
             "b-roll",
             "b_roll",
-            "flow_",
+            "flow",
             "google_flow",
             "veo",
             "stock",
-            "scene_",
-        )
+            "scene",
+        ),
     ):
         return "broll_sfx", "Matched B-Roll SFX naming"
-    if any(
-        k in text
-        for k in (
-            "silencecut_sfx",
+    if _has_token(
+        text,
+        (
             "sfx",
             "whoosh",
             "swoosh",
@@ -260,18 +287,17 @@ def _match_secondary_role_keywords(text: str) -> tuple[AudioRole, str] | None:
             "glitch",
             "stinger",
             "hit",
-        )
+        ),
     ):
         return "script_sfx", "Matched Script / VO SFX naming"
-    if any(
-        k in text
-        for k in ("ambience", "ambient", "roomtone", "room_tone", "atmos", "crowd", "rain", "wind")
+    if _has_token(
+        text,
+        ("ambience", "ambient", "roomtone", "room_tone", "atmos", "crowd", "rain", "wind"),
     ):
         return "ambience", "Matched Ambience naming"
-    if any(
-        k in text
-        for k in (
-            "silencecut_voice",
+    if _has_token(
+        text,
+        (
             "voice",
             "vocal",
             "dialogue",
@@ -282,8 +308,7 @@ def _match_secondary_role_keywords(text: str) -> tuple[AudioRole, str] | None:
             "aroll",
             "facecam",
             "audiofx",
-            "silencecut_audiofx",
-        )
+        ),
     ):
         return "voiceover", "Matched Voiceover / dialogue naming"
     return None
@@ -321,21 +346,27 @@ def classify_track_role(
     if track_match is not None:
         return track_match
 
-    # Rule 3: Clip display names & file basenames
-    clip_match = _match_secondary_role_keywords(clip_text)
-    if clip_match is not None:
-        return clip_match
+    # Rule 3: Explicit SilenceCut-generated clip prefixes (e.g. SilenceCut_Markings.mov -> icon_sfx)
+    sc_clip_match = _match_explicit_silencecut_prefix(clip_text)
+    if sc_clip_match is not None:
+        return sc_clip_match
 
-    # Rule 4: Video-backed audio clips on A2+ (.mp4/.mov/.mkv) are almost always B-Roll SFX
+    # Rule 4: Video-backed audio clips on A2+ (.mp4/.mov/.mkv) are B-Roll SFX
+    # Checked BEFORE generic clip-name keywords so B-Roll titles containing words like "pop"/"icon" stay broll_sfx.
     video_backed = sum(
         1
         for c in clips
         if c.file_path and Path(c.file_path).suffix.lower() in VIDEO_FILE_EXTENSIONS
     )
-    if video_backed > 0 and video_backed >= max(1, len(clips) // 2):
+    if video_backed > 0 and video_backed >= max(1, (len(clips) + 1) // 2):
         return "broll_sfx", f"Video-linked audio clips ({video_backed}/{len(clips)} video files)"
 
-    # Rule 5: Duration & track-position fallback heuristics
+    # Rule 5: Generic clip display names & file basenames
+    clip_match = _match_secondary_role_keywords(clip_text)
+    if clip_match is not None:
+        return clip_match
+
+    # Rule 6: Duration & track-position fallback heuristics
     durations = [max(0.0, c.duration_sec) for c in clips]
     avg_dur = float(np.mean(durations)) if durations else 0.0
     max_dur = float(np.max(durations)) if durations else 0.0
