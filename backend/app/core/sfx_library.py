@@ -177,6 +177,7 @@ def measure_integrated_lufs(audio_path: str | Path, fallback_lufs: float = DEFAU
 
     cmd = [
         resolve_ffmpeg_bin(),
+        "-nostdin",
         "-hide_banner",
         "-nostats",
         "-i",
@@ -187,7 +188,14 @@ def measure_integrated_lufs(audio_path: str | Path, fallback_lufs: float = DEFAU
         "null",
         "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     if proc.returncode != 0:
         return fallback_lufs
 
@@ -258,6 +266,7 @@ def _render_trimmed_cache_wav(
 
     cmd = [
         resolve_ffmpeg_bin(),
+        "-nostdin",
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -279,7 +288,14 @@ def _render_trimmed_cache_wav(
         "wav",
         str(out_wav),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg trim failed for {src_path.name}: {proc.stderr.strip()}")
     return out_wav
@@ -425,12 +441,15 @@ def render_leveled_sfx_clip(
 
     cmd = [
         resolve_ffmpeg_bin(),
+        "-nostdin",
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
         "-i",
         str(src),
+        "-t",
+        f"{dur_sec:.6f}",
         "-af",
         af_chain,
         "-ac",
@@ -443,7 +462,14 @@ def render_leveled_sfx_clip(
         "wav",
         str(out),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg leveling failed for {src.name}: {proc.stderr.strip()}")
     return out
