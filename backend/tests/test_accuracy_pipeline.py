@@ -86,13 +86,14 @@ def test_stage2_initial_prompt_and_whisper_decode_options(tmp_path: Path):
         transcribe_fn=fake_whisper,
         available_ram_mb=8000,
         initial_prompt=prompt,
+        use_vad=False,
     )
     assert resolved_key == "large-v3-turbo-q4"
     assert lang == "en"
     assert warn is None
     assert len(words) == 1
     assert captured_kwargs["initial_prompt"] == prompt
-    assert captured_kwargs["condition_on_previous_text"] is True
+    assert captured_kwargs["condition_on_previous_text"] is False
     assert isinstance(captured_kwargs["temperature"], tuple)
 
 
