@@ -213,11 +213,12 @@ class SilenceCutPopUp extends HTMLElement {
     this._parsedWords = words;
     this._payloadStyle = payloadStyle;
 
-    const useBox = Boolean(s.boxEnabled) || payloadStyle.preset === "clean_box";
+    const preset = payloadStyle.preset || "hormozi_pop";
+    const useBox = Boolean(s.boxEnabled) || preset === "clean_box";
     if (useBox) {
-      this._pill.style.background = hexToRgba(s.boxColor || "#111827", 0.82);
-      this._pill.style.padding = "0.18em 0.42em";
-      this._pill.style.boxShadow = "0 10px 28px rgba(0, 0, 0, 0.45)";
+      this._pill.style.background = hexToRgba(s.boxColor || "#111827", 0.86);
+      this._pill.style.padding = "0.20em 0.48em";
+      this._pill.style.boxShadow = "0 12px 32px rgba(0, 0, 0, 0.50)";
     } else {
       this._pill.style.background = "transparent";
       this._pill.style.padding = "0";
@@ -225,7 +226,8 @@ class SilenceCutPopUp extends HTMLElement {
     }
 
     const useUpper = s.uppercase !== undefined ? Boolean(s.uppercase) : Boolean(payloadStyle.uppercase ?? true);
-    const isMinimalGlow = payloadStyle.preset === "minimal_glow";
+    const isMinimalGlow = preset === "minimal_glow";
+    const isCenterPunch = preset === "center_punch";
 
     this._pill.textContent = "";
     this._wordEls = words.map((w) => {
@@ -234,10 +236,15 @@ class SilenceCutPopUp extends HTMLElement {
       const label = String(w.text || "");
       span.textContent = useUpper ? label.toUpperCase() : label;
       span.style.color = s.baseColor || "#ffffff";
+      span.style.letterSpacing = isCenterPunch ? "-0.025em" : "-0.01em";
       span.style.webkitTextStroke = strokeWidth > 0 ? `${strokeWidth}px ${strokeColor}` : "0px transparent";
-      span.style.textShadow = isMinimalGlow
-        ? `0 0 22px ${hexToRgba(s.highlightColor || "#ffe600", 0.55)}, 0 4px 12px rgba(0,0,0,0.8)`
-        : "0 6px 14px rgba(0, 0, 0, 0.78)";
+      if (isMinimalGlow) {
+        span.style.textShadow = `0 0 22px ${hexToRgba(s.highlightColor || "#ffe600", 0.55)}, 0 4px 12px rgba(0,0,0,0.8)`;
+      } else if (isCenterPunch) {
+        span.style.textShadow = `0 10px 28px rgba(0, 0, 0, 0.92), 0 0 26px ${hexToRgba(s.highlightColor || "#ffe600", 0.35)}`;
+      } else {
+        span.style.textShadow = "0 6px 14px rgba(0, 0, 0, 0.78)";
+      }
       this._pill.appendChild(span);
       return span;
     });
@@ -250,12 +257,29 @@ class SilenceCutPopUp extends HTMLElement {
     }
 
     const s = this._state;
-    const basePopDur = Number(this._payloadStyle.popDurationMs) || 95;
+    const preset = this._payloadStyle.preset || "hormozi_pop";
+    const isWordReveal = preset === "word_reveal";
+    const isCenterPunch = preset === "center_punch";
+    const basePopDur = isCenterPunch
+      ? 125
+      : Number(this._payloadStyle.popDurationMs) || 95;
     const peak = clamp(Number(s.popIntensity || this._payloadStyle.popScale || 1.12), 1.0, 1.35);
-    const introScale = popScale(ms / basePopDur, peak);
-    const introY = ms < basePopDur ? (1 - clamp(ms / basePopDur, 0, 1)) * 10 : 0;
+
     this._scene.style.opacity = "1";
-    this._pill.style.transform = `translateY(${introY.toFixed(2)}px) scale(${(ms < basePopDur ? introScale : 1.0).toFixed(3)})`;
+    if (isWordReveal) {
+      // In Word Reveal mode, each word animates individually onto screen
+      this._pill.style.transform = "translateY(0px) scale(1.000)";
+    } else if (isCenterPunch) {
+      const t = clamp(ms / basePopDur, 0, 1);
+      const punchPeak = clamp(peak * 1.10, 1.12, 1.42);
+      const punchScale = ms < basePopDur ? popScale(t, punchPeak) : 1.0;
+      const punchY = ms < basePopDur ? (1 - t) * 18 : 0;
+      this._pill.style.transform = `translateY(${punchY.toFixed(2)}px) scale(${punchScale.toFixed(3)})`;
+    } else {
+      const introScale = popScale(ms / basePopDur, peak);
+      const introY = ms < basePopDur ? (1 - clamp(ms / basePopDur, 0, 1)) * 10 : 0;
+      this._pill.style.transform = `translateY(${introY.toFixed(2)}px) scale(${(ms < basePopDur ? introScale : 1.0).toFixed(3)})`;
+    }
 
     const baseColor = s.baseColor || "#ffffff";
     const hiColor = s.highlightColor || "#ffe600";
@@ -282,10 +306,28 @@ class SilenceCutPopUp extends HTMLElement {
       const wordDur = Math.max(80, (w.endMs || 0) - (w.startMs || 0));
       const adaptivePop = clamp(wordDur * 0.36, 65, 130);
 
+      if (isWordReveal) {
+        if (ms < w.startMs) {
+          el.style.color = baseColor;
+          el.style.opacity = "0";
+          el.style.transform = "translateY(14px) scale(0.550)";
+          return;
+        }
+        const elapsed = Math.max(0, ms - w.startMs);
+        const revealDur = clamp(wordDur * 0.45, 80, 145);
+        const prog = clamp(elapsed / revealDur, 0, 1);
+        const wScale = popScale(prog, clamp(peak * 1.05, 1.05, 1.38));
+        const slideY = (1 - prog) * 14 - (idx === activeIdx ? 2.5 : 0);
+        el.style.color = idx === activeIdx ? hiColor : baseColor;
+        el.style.opacity = `${clamp(prog * 2.2, 0, 1).toFixed(3)}`;
+        el.style.transform = `translateY(${slideY.toFixed(2)}px) scale(${(idx === activeIdx ? wScale * 1.03 : 1.0).toFixed(3)})`;
+        return;
+      }
+
       if (idx === activeIdx) {
         const elapsed = Math.max(0, ms - w.startMs);
-        const wScale = popScale(elapsed / adaptivePop, peak) * 1.04;
-        const liftY = -3.5 * clamp(elapsed / (adaptivePop * 0.6), 0, 1);
+        const wScale = popScale(elapsed / adaptivePop, peak) * (isCenterPunch ? 1.06 : 1.04);
+        const liftY = (isCenterPunch ? -4.5 : -3.5) * clamp(elapsed / (adaptivePop * 0.6), 0, 1);
         el.style.color = hiColor;
         el.style.opacity = "1";
         el.style.transform = `translateY(${liftY.toFixed(2)}px) scale(${wScale.toFixed(3)})`;
@@ -295,7 +337,7 @@ class SilenceCutPopUp extends HTMLElement {
         el.style.transform = "translateY(0px) scale(1.000)";
       } else {
         el.style.color = baseColor;
-        el.style.opacity = "0.86";
+        el.style.opacity = isCenterPunch ? "0.92" : "0.86";
         el.style.transform = "translateY(0px) scale(1.000)";
       }
     });
