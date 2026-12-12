@@ -132,11 +132,29 @@ export function rechunkCaptions(body: {
   });
 }
 
+export function parseSelectiveSrt(body: {
+  srt_text: string;
+  sync_offset_ms?: number;
+  min_cue_ms?: number;
+}): Promise<import("./types").SelectiveSrtParseResponse> {
+  return requestJson<import("./types").SelectiveSrtParseResponse>(
+    "/api/captions/parse-selective-srt",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    }
+  );
+}
+
 export function applyCaptions(body: {
   cues: CaptionCue[];
   style: CaptionStyle;
   track_index: number;
   timeline_fps: number;
+  enable_pop_sfx?: boolean;
+  sfx_track_index?: number;
+  sfx_style?: import("./types").CaptionSfxStyle;
+  sfx_volume_db?: number;
 }): Promise<Record<string, unknown>> {
   return requestJson<Record<string, unknown>>("/api/captions/apply", {
     method: "POST",
