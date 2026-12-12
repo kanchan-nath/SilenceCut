@@ -39,9 +39,11 @@ from app.core.chunker import (
 from app.core.ffmpeg_io import (
     apply_asr_speech_clarity_filter,
     assemble_timeline_asr_wav,
+    check_audio_has_signal,
     cleanup_job_dir,
     compute_waveform_peaks,
     extract_audio_16k_mono,
+    prepare_asr_audio_16k_mono,
     read_wav_float32,
 )
 from app.core.media_storage import get_persistent_media_root
@@ -52,6 +54,7 @@ from app.core.silence import (
     detect_speech_intervals_detailed,
     map_clip_intervals_to_kept_segments,
 )
+from app.core.timeline_asr import transcribe_resolve_audio_track
 from app.core.transcribe import (
     InsufficientMemoryError,
     WhisperUnavailableError,
@@ -73,6 +76,9 @@ from app.models.schemas import (
     SilenceAnalyzeResponse,
     SilenceApplyRequest,
     TimelineSnapshot,
+    TimelineTranscribeRequest,
+    TimelineTranscribeResponse,
+    TimelineTranscribeWord,
     WordTiming,
 )
 
@@ -80,6 +86,7 @@ router = APIRouter(prefix="/api", tags=["silencecut"])
 
 # Hardware rule (ARCHITECTURE.md): serialize heavy DSP/ML jobs to protect M2 16 GB RAM.
 _heavy_job_lock = asyncio.Lock()
+_MLX_LM_AVAILABLE = importlib.util.find_spec("mlx_lm") is not None
 
 
 def get_system_health() -> dict[str, Any]:
@@ -196,21 +203,101 @@ async def api_health() -> dict[str, Any]:
         "bridge": bridge_manager.status(),
         "whisper_models": SUPPORTED_WHISPER_MODELS,
         "proofread_model": DEFAULT_PROOFREAD_MODEL_REPO,
-        "mlx_lm_available": importlib.util.find_spec("mlx_lm") is not None,
+        "mlx_lm_available": _MLX_LM_AVAILABLE,
         "default_glossary": DEFAULT_GLOSSARY_TERMS,
     }
 
 
 @router.get("/timeline/snapshot", response_model=TimelineSnapshot)
 async def get_timeline_snapshot() -> TimelineSnapshot:
-    """Fetch the active DaVinci Resolve timeline clip list via the Lua/OFX bridge."""
+    """Fetch the active DaVinci Resolve timeline video + audio clip lists via the Lua/OFX bridge."""
     try:
         raw = await bridge_manager.execute_command("get_timeline_snapshot", timeout_sec=30.0)
     except BridgeUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except BridgeExecutionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if isinstance(raw, dict) and "audio_items" not in raw:
+        try:
+            audio_raw = await bridge_manager.execute_command(
+                "get_all_audio_tracks_snapshot", timeout_sec=20.0
+            )
+            flattened: list[dict[str, Any]] = []
+            for track in (audio_raw.get("tracks") or []):
+                t_idx = int(track.get("track_index") or 1)
+                for item in (track.get("items") or []):
+                    flattened.append({"track_index": t_idx, **item})
+            raw = {
+                **raw,
+                "audio_track_count": int(audio_raw.get("audio_track_count") or 0),
+                "audio_items": flattened,
+            }
+        except (BridgeUnavailableError, BridgeExecutionError):
+            pass
+
     return TimelineSnapshot.model_validate(raw)
+
+
+@router.post("/timeline/duplicate")
+async def duplicate_active_timeline(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Fork the active DaVinci Resolve timeline non-destructively before applying edits."""
+    body = payload or {}
+    try:
+        result = await bridge_manager.execute_command(
+            "duplicate_timeline",
+            payload={
+                "new_timeline_name": body.get("new_timeline_name"),
+                "suffix": body.get("suffix", "VS"),
+            },
+            timeout_sec=30.0,
+        )
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", **result}
+
+
+@router.get("/timeline/inspect")
+async def inspect_full_timeline() -> dict[str, Any]:
+    """Return all video tracks (V1..Vn), all audio tracks (A1..An), markers, and project timelines."""
+    try:
+        raw = await bridge_manager.execute_command("get_full_timeline_inspect", timeout_sec=30.0)
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"status": "ok", **raw}
+
+
+@router.post("/transcribe", response_model=TimelineTranscribeResponse)
+async def transcribe_timeline_audio(req: TimelineTranscribeRequest) -> TimelineTranscribeResponse:
+    """Transcribe full Audio Track 1 (or requested track) across the active Resolve timeline."""
+    if _heavy_job_lock.locked():
+        raise HTTPException(status_code=409, detail="Another heavy job is currently running.")
+
+    async with _heavy_job_lock:
+        asr = await transcribe_resolve_audio_track(
+            audio_track_index=req.audio_track_index,
+            model_key=req.model_key,
+            language=req.language,
+            low_power_mode=req.low_power_mode,
+        )
+        return TimelineTranscribeResponse(
+            text=asr.text,
+            words=[
+                TimelineTranscribeWord(word=w.word, start=w.start, end=w.end)
+                for w in asr.words
+            ],
+            duration_sec=asr.duration_sec,
+            language=asr.language,
+            audio_track_index=asr.audio_track_index,
+            timeline_name=asr.timeline_name,
+            clips_transcribed=asr.clips_transcribed,
+            model_key=asr.model_key,
+            warnings=asr.warnings,
+        )
 
 
 @router.post("/silence/analyze", response_model=SilenceAnalyzeResponse)
@@ -434,6 +521,23 @@ async def apply_silence_cuts(req: SilenceApplyRequest) -> dict[str, Any]:
     return {"status": "ok", **result}
 
 
+@router.post("/silence/close-gaps")
+async def close_timeline_gaps() -> dict[str, Any]:
+    """Close all empty gaps on V1 + linked A1 in-place on the active DaVinci Resolve timeline."""
+    try:
+        result = await bridge_manager.execute_command(
+            "close_timeline_gaps",
+            payload={},
+            timeout_sec=120.0,
+        )
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {"status": "ok", **result}
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: Local mlx-whisper Transcription & OGraf Pop-Up Captions
 # ---------------------------------------------------------------------------
@@ -466,18 +570,13 @@ async def _transcribe_resolve_timeline(
     job_dir: Path,
     req: CaptionTranscribeRequest,
 ) -> CaptionTranscribeResponse:
-    """Stitch all Track V1 clips into one WAV and run mlx-whisper ONCE (zero per-clip GPU reloads)."""
-    try:
-        raw_snap = await bridge_manager.execute_command("get_timeline_snapshot", timeout_sec=30.0)
-    except BridgeUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except BridgeExecutionError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    """AutoSubs-grade Resolve timeline transcription.
 
-    snapshot = TimelineSnapshot.model_validate(raw_snap)
-    if not snapshot.items:
-        raise HTTPException(status_code=400, detail="Active Resolve timeline has no video clips on V1.")
-
+    Primary path: asks DaVinci Resolve to render an audio-only WAV of the active timeline
+    (capturing 1.25x/1.5x retimed clips, separate A1/A2 dialogue tracks, compound clips,
+    and timeline audio FX with 100% WYSIWYG timestamp accuracy).
+    Fallback path: stitches A1 audio clips (or V1 clips if A1 is empty) via FFmpeg.
+    """
     effective_accuracy = (
         req.accuracy.model_copy(update={"speech_clarity_filter": False, "enable_ai_proofread": False})
         if req.low_power_mode
@@ -485,6 +584,7 @@ async def _transcribe_resolve_timeline(
     )
 
     stitched_wav_path = job_dir / "asr_timeline_stitched.wav"
+    norm_wav_path = job_dir / "asr_timeline_norm.wav"
     clean_wav_path = job_dir / "asr_timeline_stitched_clean.wav"
     clarity_applied = False
     initial_prompt = (
@@ -497,29 +597,125 @@ async def _transcribe_resolve_timeline(
         )
     )
 
-    try:
-        stitched_wav, samples, sr, total_duration_sec, clips_stitched = await asyncio.to_thread(
-            assemble_timeline_asr_wav,
-            snapshot.items,
-            stitched_wav_path,
-            job_dir,
-            snapshot.timeline_fps or req.fps,
-        )
+    timeline_name = "Resolve Timeline"
+    timeline_fps = req.fps if req.fps > 0 else 24.0
+    clips_stitched = 0
+    exported_audio_path: Path | None = None
+    used_native_export = False
 
-        if clips_stitched == 0 or samples.size == 0:
-            return CaptionTranscribeResponse(
-                job_id=job_id,
-                timeline_name=snapshot.timeline_name or "Resolve Timeline",
-                model_key=req.model_key,
-                model_repo=SUPPORTED_WHISPER_MODELS[req.model_key],
-                language=req.language or "en",
-                duration_sec=0.0,
-                fps=snapshot.timeline_fps or req.fps,
-                words=[],
-                cues=[],
-                single_pass_stitched=True,
-                clips_stitched=0,
-                low_power_mode=req.low_power_mode,
+    # 1. Primary AutoSubs-style path: native Resolve Audio-Only WAV Export
+    try:
+        export_res = await bridge_manager.execute_command(
+            "export_timeline_audio",
+            payload={
+                "outputDir": str(job_dir),
+                "customName": "resolve_timeline_audio",
+            },
+            timeout_sec=300.0,
+        )
+        if isinstance(export_res, dict):
+            timeline_name = str(export_res.get("timeline_name") or timeline_name)
+            exp_fps = float(export_res.get("timeline_fps") or 0.0)
+            if exp_fps > 0:
+                timeline_fps = exp_fps
+            raw_wav = Path(str(export_res.get("wav_path") or ""))
+            if raw_wav.is_file() and raw_wav.stat().st_size > 44:
+                exported_audio_path = raw_wav
+            else:
+                matches = sorted(job_dir.glob("resolve_timeline_audio*.wav"))
+                if matches and matches[0].stat().st_size > 44:
+                    exported_audio_path = matches[0]
+            if exported_audio_path is not None:
+                used_native_export = True
+                clips_stitched = 1
+    except BridgeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BridgeExecutionError:
+        # Older SilenceCut.lua or Deliver unavailable — fall back cleanly to snapshot stitching
+        exported_audio_path = None
+
+    try:
+        if used_native_export and exported_audio_path is not None:
+            try:
+                stitched_wav, _norm_ok = await asyncio.to_thread(
+                    prepare_asr_audio_16k_mono,
+                    exported_audio_path,
+                    stitched_wav_path,
+                    True,
+                )
+            finally:
+                exported_audio_path.unlink(missing_ok=True)
+            samples, sr = await asyncio.to_thread(read_wav_float32, stitched_wav)
+            total_duration_sec = samples.size / float(sr or SAMPLE_RATE_HZ)
+        else:
+            # 2. Fallback path: prefer A1 / audio_items over V1 so separate mic tracks work
+            try:
+                raw_snap = await bridge_manager.execute_command(
+                    "get_timeline_snapshot", timeout_sec=30.0
+                )
+            except BridgeUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except BridgeExecutionError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            snapshot = TimelineSnapshot.model_validate(raw_snap)
+            timeline_name = snapshot.timeline_name or timeline_name
+            if snapshot.timeline_fps and snapshot.timeline_fps > 0:
+                timeline_fps = snapshot.timeline_fps
+
+            a1_items = [c for c in snapshot.audio_items if c.track_index == 1 and c.file_path]
+            all_audio_items = [c for c in snapshot.audio_items if c.file_path]
+            target_clips = a1_items or all_audio_items or snapshot.items
+            if not target_clips:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Active Resolve timeline has no audio or video clips to transcribe.",
+                )
+
+            raw_stitched, samples, sr, total_duration_sec, clips_stitched = await asyncio.to_thread(
+                assemble_timeline_asr_wav,
+                target_clips,
+                stitched_wav_path,
+                job_dir,
+                timeline_fps,
+            )
+            if clips_stitched == 0 or samples.size == 0:
+                return CaptionTranscribeResponse(
+                    job_id=job_id,
+                    timeline_name=timeline_name,
+                    model_key=req.model_key,
+                    model_repo=SUPPORTED_WHISPER_MODELS[req.model_key],
+                    language=req.language or "en",
+                    duration_sec=0.0,
+                    fps=timeline_fps,
+                    words=[],
+                    cues=[],
+                    single_pass_stitched=True,
+                    clips_stitched=0,
+                    low_power_mode=req.low_power_mode,
+                )
+            try:
+                stitched_wav, _norm_ok = await asyncio.to_thread(
+                    prepare_asr_audio_16k_mono,
+                    raw_stitched,
+                    norm_wav_path,
+                    True,
+                )
+                samples, sr = await asyncio.to_thread(read_wav_float32, stitched_wav)
+            except (FileNotFoundError, RuntimeError):
+                stitched_wav = raw_stitched
+
+        # Silence energy guard: never feed muted/silent audio into Whisper (prevents "Thank you." loops)
+        has_signal, _peak, max_rms_db = await asyncio.to_thread(
+            check_audio_has_signal, samples, sr
+        )
+        if not has_signal:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"No audible speech detected in timeline audio (peak RMS {max_rms_db:.1f} dBFS — "
+                    "audio appears silent or muted). Unmute your dialogue track in DaVinci Resolve and try again."
+                ),
             )
 
         # Stage 1: ASR-only speech clarity pre-filter (skipped in Cool / Low-Power mode)
@@ -541,7 +737,11 @@ async def _transcribe_resolve_timeline(
             low_power=req.low_power_mode,
         )
         if req.chunking.voice_sync_smoothing and all_words:
-            all_words = align_words_to_audio(all_words, samples, sr, offset_ms=0)
+            all_words = await asyncio.to_thread(
+                align_words_to_audio, all_words, samples, sr, 0
+            )
+    except HTTPException:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -550,6 +750,7 @@ async def _transcribe_resolve_timeline(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         stitched_wav_path.unlink(missing_ok=True)
+        norm_wav_path.unlink(missing_ok=True)
         clean_wav_path.unlink(missing_ok=True)
 
     # Stage 3: Timestamp-locked Glossary + Script Snap + optional Local AI Proofread (runs after Whisper unloads)
@@ -562,20 +763,20 @@ async def _transcribe_resolve_timeline(
     )
 
     if req.chunking.voice_sync_smoothing:
-        all_words, sync_stats = smooth_word_timings(
-            all_words, sync_offset_ms=req.chunking.sync_offset_ms
+        all_words, sync_stats = await asyncio.to_thread(
+            smooth_word_timings, all_words, req.chunking.sync_offset_ms
         )
     else:
         sync_stats = CaptionSyncStats()
-    cues = chunk_words_into_cues(all_words, req.chunking)
+    cues = await asyncio.to_thread(chunk_words_into_cues, all_words, req.chunking)
     return CaptionTranscribeResponse(
         job_id=job_id,
-        timeline_name=snapshot.timeline_name or "Resolve Timeline",
+        timeline_name=timeline_name,
         model_key=resolved_key,
         model_repo=model_repo,
         language=detected_lang,
         duration_sec=round(total_duration_sec, 3),
-        fps=snapshot.timeline_fps or req.fps,
+        fps=timeline_fps,
         words=all_words,
         cues=cues,
         warning=warning,
@@ -604,6 +805,7 @@ async def _transcribe_single_file(
 
     src_path = Path(req.file_path)
     wav_path = job_dir / "asr_source.wav"
+    norm_wav_path = job_dir / "asr_source_norm.wav"
     clean_wav_path = job_dir / "asr_source_clean.wav"
     clarity_applied = False
     initial_prompt = (
@@ -621,11 +823,34 @@ async def _transcribe_single_file(
         samples, sr = await asyncio.to_thread(read_wav_float32, wav_path)
         duration_sec = samples.size / float(sr or SAMPLE_RATE_HZ)
 
+        has_signal, _peak, max_rms_db = await asyncio.to_thread(
+            check_audio_has_signal, samples, sr
+        )
+        if not has_signal:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"No audible speech detected in {src_path.name} (peak RMS {max_rms_db:.1f} dBFS — "
+                    "audio appears silent or muted)."
+                ),
+            )
+
+        # Lightweight dynamic normalization for quiet/unclear voices (fast even in Cool Mode)
         asr_wav_path = wav_path
+        try:
+            asr_wav_path, _norm_ok = await asyncio.to_thread(
+                prepare_asr_audio_16k_mono,
+                wav_path,
+                norm_wav_path,
+                True,
+            )
+        except (FileNotFoundError, RuntimeError):
+            asr_wav_path = wav_path
+
         if effective_accuracy.speech_clarity_filter:
             asr_wav_path, clarity_applied = await asyncio.to_thread(
                 apply_asr_speech_clarity_filter,
-                wav_path,
+                asr_wav_path,
                 clean_wav_path,
             )
 
@@ -639,7 +864,11 @@ async def _transcribe_single_file(
             low_power=req.low_power_mode,
         )
         if req.chunking.voice_sync_smoothing and words:
-            words = align_words_to_audio(words, samples, sr, offset_ms=0)
+            words = await asyncio.to_thread(
+                align_words_to_audio, words, samples, sr, 0
+            )
+    except HTTPException:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -647,6 +876,7 @@ async def _transcribe_single_file(
             raise
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
+        norm_wav_path.unlink(missing_ok=True)
         clean_wav_path.unlink(missing_ok=True)
 
     # Stage 3: Timestamp-locked Glossary + Script Snap + optional Local AI Proofread
@@ -659,12 +889,12 @@ async def _transcribe_single_file(
     )
 
     if req.chunking.voice_sync_smoothing:
-        words, sync_stats = smooth_word_timings(
-            words, sync_offset_ms=req.chunking.sync_offset_ms
+        words, sync_stats = await asyncio.to_thread(
+            smooth_word_timings, words, req.chunking.sync_offset_ms
         )
     else:
         sync_stats = CaptionSyncStats()
-    cues = chunk_words_into_cues(words, req.chunking)
+    cues = await asyncio.to_thread(chunk_words_into_cues, words, req.chunking)
     return CaptionTranscribeResponse(
         job_id=job_id,
         timeline_name=src_path.stem,
