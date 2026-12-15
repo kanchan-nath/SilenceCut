@@ -12,6 +12,10 @@ export interface FrameMaskParams {
   source_aspect_ratio?: number | null;
   corner_radius_pct: number;
   soft_edge: number;
+  source_crop_left?: number;
+  source_crop_right?: number;
+  source_crop_top?: number;
+  source_crop_bottom?: number;
   inner_pan_x: number;
   inner_pan_y: number;
   inner_zoom: number;
@@ -85,6 +89,8 @@ export interface FrameMaskPreviewResponse {
   timeline_height: number;
   sample_time_sec: number;
   fg_clip_name: string;
+  fg_source_width?: number | null;
+  fg_source_height?: number | null;
   bg_clip_name: string | null;
   fg_preview_url: string;
   bg_preview_url: string | null;
