@@ -16,6 +16,93 @@ from app.core.frame_mask_schemas import FrameMaskParams, FrameMaskPresetInfo
 
 FRAME_MASK_PRESETS: list[FrameMaskPresetInfo] = [
     FrameMaskPresetInfo(
+        id="obs_macos_screen",
+        name="My OBS macOS Screen",
+        category="screen",
+        tagline="3840×1080 Right Half · Rounded MacBook Screen",
+        description=(
+            "Pre-cropped for your 3840×1080 OBS dual-recording: isolates the MacBook Air 13.6\" "
+            "screen on the right half (trimming facecam & black pillarbox bars), curves all 4 "
+            "corners, and floats it cleanly over your V1 wallpaper with soft drop shadow."
+        ),
+        params=FrameMaskParams(
+            preset_id="obs_macos_screen",
+            shape_type="rounded_rect",
+            mask_width=1.0,
+            mask_height=1.0,
+            lock_square=False,
+            fit_to_source_aspect=True,
+            source_aspect_ratio=round(2560.0 / 1664.0, 5),
+            corner_radius_pct=5.5,
+            soft_edge=0.0008,
+            source_crop_left=0.5337,
+            source_crop_right=0.0337,
+            source_crop_top=0.0,
+            source_crop_bottom=0.0,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.0,
+            pos_x=0.50,
+            pos_y=0.50,
+            outer_scale=0.86,
+            border_enabled=False,
+            border_color="#FFFFFF",
+            border_width_px=0.0,
+            border_opacity=0.22,
+            shadow_enabled=True,
+            shadow_opacity=0.55,
+            shadow_blur=0.055,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.016,
+            animation_enabled=False,
+            animation_style="smooth_zoom",
+            pop_in_sec=0.30,
+            pop_out_sec=0.25,
+        ),
+    ),
+    FrameMaskPresetInfo(
+        id="obs_facecam",
+        name="My OBS Facecam",
+        category="facecam",
+        tagline="3840×1080 Left Half · Circular PiP",
+        description=(
+            "Pre-cropped for your 3840×1080 OBS dual-recording: isolates the left-half Facecam, "
+            "shapes it into a 1:1 circular PiP bubble with white ring, shadow, and smooth pop-in."
+        ),
+        params=FrameMaskParams(
+            preset_id="obs_facecam",
+            shape_type="circle",
+            mask_width=0.78,
+            mask_height=0.78,
+            lock_square=True,
+            corner_radius_pct=100.0,
+            soft_edge=0.001,
+            source_crop_left=0.0,
+            source_crop_right=0.50,
+            source_crop_top=0.0,
+            source_crop_bottom=0.0,
+            inner_pan_x=0.0,
+            inner_pan_y=0.0,
+            inner_zoom=1.18,
+            pos_x=0.84,
+            pos_y=0.76,
+            outer_scale=0.34,
+            border_enabled=True,
+            border_color="#FFFFFF",
+            border_width_px=6.0,
+            border_opacity=0.95,
+            shadow_enabled=True,
+            shadow_opacity=0.45,
+            shadow_blur=0.035,
+            shadow_offset_x=0.0,
+            shadow_offset_y=0.015,
+            animation_enabled=True,
+            animation_style="pop_scale",
+            pop_in_sec=0.35,
+            pop_out_sec=0.30,
+        ),
+    ),
+    FrameMaskPresetInfo(
         id="circular_facecam",
         name="Circular Facecam",
         category="facecam",
@@ -270,6 +357,8 @@ def compute_fusion_mask_payload(
     params: FrameMaskParams,
     timeline_width: int = 1920,
     timeline_height: int = 1080,
+    source_width: int | None = None,
+    source_height: int | None = None,
 ) -> dict[str, Any]:
     """Convert UI parameters into exact DaVinci Resolve Fusion node inputs.
 
@@ -277,6 +366,7 @@ def compute_fusion_mask_payload(
     - Aspect-ratio correction so 1:1 circles and squares are true pixel squares on 16:9 / 9:16.
     - Y-axis inversion between HTML Canvas (0=top) and Fusion (0=bottom).
     - Border width conversion from pixels at timeline resolution to Fusion normalized BorderWidth.
+    - Guarding built-in 3840×1080 OBS split-crop presets from half-cropping 16:9 single-camera clips.
     """
     w = max(320, int(timeline_width))
     h = max(240, int(timeline_height))
@@ -358,6 +448,41 @@ def compute_fusion_mask_payload(
     shadow_center_x = round(0.5 + float(params.shadow_offset_x), 4)
     shadow_center_y = round(0.5 - float(params.shadow_offset_y), 4)
 
+    # Step-1 Source Crop normalization (guarantees at least 5% remaining width/height)
+    obs_split_preset = bool((params.preset_id or "").startswith("obs_"))
+    c_left = max(0.0, min(0.95, float(getattr(params, "source_crop_left", 0.0) or 0.0)))
+    c_right = max(0.0, min(0.95, float(getattr(params, "source_crop_right", 0.0) or 0.0)))
+    if c_left + c_right > 0.95:
+        overflow = (c_left + c_right) - 0.95
+        c_right = max(0.0, c_right - overflow)
+        if c_left + c_right > 0.95:
+            c_left = max(0.0, 0.95 - c_right)
+
+    c_top = max(0.0, min(0.95, float(getattr(params, "source_crop_top", 0.0) or 0.0)))
+    c_bottom = max(0.0, min(0.95, float(getattr(params, "source_crop_bottom", 0.0) or 0.0)))
+    if c_top + c_bottom > 0.95:
+        overflow = (c_top + c_bottom) - 0.95
+        c_bottom = max(0.0, c_bottom - overflow)
+        if c_top + c_bottom > 0.95:
+            c_top = max(0.0, 0.95 - c_bottom)
+
+    # Built-in OBS 3840x1080 split presets assume an ultrawide 32:9 dual canvas (aspect >= 2.4).
+    # Never let them half-crop a standard 16:9 single-camera clip or Compound Clip.
+    if (
+        obs_split_preset
+        and source_width
+        and source_height
+        and (float(source_width) / max(1.0, float(source_height))) < 2.4
+    ):
+        c_left = 0.0
+        c_right = 0.0
+        c_top = 0.0
+        c_bottom = 0.0
+
+    source_crop_enabled = (
+        c_left > 0.0005 or c_right > 0.0005 or c_top > 0.0005 or c_bottom > 0.0005
+    )
+
     return {
         "fusionMaskTool": "EllipseMask" if use_ellipse_tool else "RectangleMask",
         "shapeType": params.shape_type,
@@ -367,6 +492,12 @@ def compute_fusion_mask_payload(
         "rawMaskHeight": round(float(params.mask_height), 5),
         "fitToSourceAspect": bool(params.fit_to_source_aspect and not use_ellipse_tool and not params.lock_square),
         "sourceAspectRatio": round(float(params.source_aspect_ratio or (2560.0 / 1664.0)), 5),
+        "obsSplitPreset": obs_split_preset,
+        "sourceCropEnabled": source_crop_enabled,
+        "sourceCropLeft": round(c_left, 5),
+        "sourceCropRight": round(c_right, 5),
+        "sourceCropTop": round(c_top, 5),
+        "sourceCropBottom": round(c_bottom, 5),
         "cornerRadius": corner_radius_norm,
         "softEdge": round(float(params.soft_edge), 5),
         "innerCenterX": inner_center_x,
@@ -395,7 +526,7 @@ def extract_preview_frame_jpg(
     video_path: Path,
     sample_sec: float,
     output_path: Path,
-    max_width: int = 1280,
+    max_width: int = 1920,
 ) -> Path:
     """Extract a single crisp JPEG preview frame from a local video file using FFmpeg."""
     ffmpeg = shutil.which("ffmpeg")
@@ -439,8 +570,8 @@ def extract_preview_frame_jpg(
 
 _MINIMAL_RESOLVE_BASE_COMP = """Composition {
 \tCurrentTime = 0,
-\tRenderRange = { 0, 1000 },
-\tGlobalRange = { 0, 1000 },
+\tRenderRange = { 0, 1000000 },
+\tGlobalRange = { 0, 1000000 },
 \tTools = ordered() {
 \t\tMediaIn1 = MediaIn {
 \t\t\tExtentSet = true,
@@ -469,10 +600,27 @@ def ensure_base_fusion_comp(template_dir: Path) -> tuple[Path, Path]:
     whereas ``TimelineItem:ImportFusionComp(path)`` + ``LoadFusionCompByName(...)`` creates an
     active, rendering Fusion composition.
     """
+    import time
+
     template_dir.mkdir(parents=True, exist_ok=True)
     base_comp_path = template_dir / "silencecut_base.comp"
-    if not base_comp_path.is_file() or "MediaOut1" not in base_comp_path.read_text(encoding="utf-8"):
+    needs_write = True
+    if base_comp_path.is_file():
+        existing = base_comp_path.read_text(encoding="utf-8")
+        if "MediaOut1" in existing and "RenderRange = { 0, 1000000 }" in existing:
+            needs_write = False
+    if needs_write:
         base_comp_path.write_text(_MINIMAL_RESOLVE_BASE_COMP, encoding="utf-8")
+
+    # Prune old per-operation scratch exports (>10 min old) created by SilenceCut.lua
+    cutoff = time.time() - 600.0
+    for stale in template_dir.glob("silencecut_export_tmp_*.comp"):
+        try:
+            if stale.stat().st_mtime < cutoff:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     export_comp_path = template_dir / "silencecut_export_tmp.comp"
     return base_comp_path, export_comp_path
 
