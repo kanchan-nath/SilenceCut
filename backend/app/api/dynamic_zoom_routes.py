@@ -224,6 +224,9 @@ async def remove_dynamic_zoom(
             detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
         )
 
+    template_dir = get_project_media_dir("frame_mask", "_templates")
+    _, export_comp_path = ensure_base_fusion_comp(template_dir)
+
     bridge_payload = {
         "trackIndex": payload.track_index,
         "scope": payload.scope,
@@ -231,6 +234,7 @@ async def remove_dynamic_zoom(
         "useMarkInOut": bool(payload.use_mark_in_out or payload.scope == "marked_range"),
         "markInSec": payload.mark_in_sec,
         "markOutSec": payload.mark_out_sec,
+        "exportCompPath": str(export_comp_path),
         "nodeName": "SilenceCut_DynamicZoom",
     }
 
