@@ -29,6 +29,13 @@ class FrameMaskParams(BaseModel):
     corner_radius_pct: float = Field(default=100.0, ge=0.0, le=100.0)
     soft_edge: float = Field(default=0.001, ge=0.0, le=0.05)
 
+    # Optional Step-1 Source Crop (normalized fractions trimmed from each edge before Frame & Mask).
+    # Ideal for 3840x1080 side-by-side OBS recordings (left=Facecam, right=macOS screen).
+    source_crop_left: float = Field(default=0.0, ge=0.0, le=0.95)
+    source_crop_right: float = Field(default=0.0, ge=0.0, le=0.95)
+    source_crop_top: float = Field(default=0.0, ge=0.0, le=0.95)
+    source_crop_bottom: float = Field(default=0.0, ge=0.0, le=0.95)
+
     # Inner video displacement (pan & zoom INSIDE the mask so face stays centered and never cut off)
     inner_pan_x: float = Field(default=0.0, ge=-0.50, le=0.50)
     inner_pan_y: float = Field(default=0.0, ge=-0.50, le=0.50)
@@ -121,6 +128,8 @@ class FrameMaskPreviewResponse(BaseModel):
     timeline_height: int = 1080
     sample_time_sec: float = 0.0
     fg_clip_name: str = ""
+    fg_source_width: int | None = None
+    fg_source_height: int | None = None
     bg_clip_name: str | None = None
     fg_preview_url: str
     bg_preview_url: str | None = None
