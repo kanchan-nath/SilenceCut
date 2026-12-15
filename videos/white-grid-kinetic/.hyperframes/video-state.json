@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "historyId": "c0c6edd9-4413-4247-9dd3-4ddcf3dbdc16",
+  "currentRevision": "b38eeba0-20e9-4a1e-8ac0-5ab3b1bf578a",
+  "pendingChanges": false,
+  "files": {
+    "index.html": {
+      "hash": "63f8b0fec9ef1624e24b83ac40af84c0c7d89cacadc46d3c5a0b9fd76a64db18",
+      "content": "/Users/kanchannath/.cache/hyperframes/history/c0c6edd9-4413-4247-9dd3-4ddcf3dbdc16/blobs/63/63f8b0fec9ef1624e24b83ac40af84c0c7d89cacadc46d3c5a0b9fd76a64db18"
+    }
+  },
+  "revisions": {
+    "b38eeba0-20e9-4a1e-8ac0-5ab3b1bf578a": {
+      "actor": {
+        "kind": "outside",
+        "name": "Outside"
+      },
+      "label": "Changed outside the app",
+      "startedAt": 1796735788233,
+      "endedAt": 1796735788233,
+      "files": {
+        "index.html": {
+          "before": "/Users/kanchannath/.cache/hyperframes/history/c0c6edd9-4413-4247-9dd3-4ddcf3dbdc16/blobs/d9/d934d6ae75f314b32dadd58105e732a09ba964171694978e7d2a11ccca0feb4d",
+          "after": "/Users/kanchannath/.cache/hyperframes/history/c0c6edd9-4413-4247-9dd3-4ddcf3dbdc16/blobs/63/63f8b0fec9ef1624e24b83ac40af84c0c7d89cacadc46d3c5a0b9fd76a64db18"
+        }
+      }
+    }
+  },
+  "checks": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "snapshots": {
+    "latest": null,
+    "revisions": {},
+    "unversioned": []
+  },
+  "renders": {
+    "latest": {
+      "id": "7ec40f2e-7873-470f-8102-265af057f5c3",
+      "completedAt": 1796735798484,
+      "output": "/Users/kanchannath/Coding/SilenceCut/videos/white-grid-kinetic/raw.mp4",
+      "status": "completed",
+      "revision": "b38eeba0-20e9-4a1e-8ac0-5ab3b1bf578a"
+    },
+    "retainedRevisions": [
+      "b38eeba0-20e9-4a1e-8ac0-5ab3b1bf578a"
+    ]
+  },
+  "pendingArtifactCleanup": []
+}
