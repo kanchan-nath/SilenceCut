@@ -299,12 +299,21 @@ async def generate_frame_mask_preview(
         except (FileNotFoundError, RuntimeError):
             bg_preview_url = None
 
+    fg_src_w = int(fg_item["source_width"]) if fg_item.get("source_width") else None
+    fg_src_h = int(fg_item["source_height"]) if fg_item.get("source_height") else None
+    # Compound/Fusion clips exported via Resolve ExportCurrentFrameAsStill always render at timeline resolution
+    if need_resolve_fg and (fg_src_w is None or fg_src_h is None):
+        fg_src_w = tl_width
+        fg_src_h = tl_height
+
     return FrameMaskPreviewResponse(
         job_id=resolved_job_id,
         timeline_width=tl_width,
         timeline_height=tl_height,
         sample_time_sec=round(sample_tl_sec, 3),
         fg_clip_name=str(fg_item.get("name") or "Clip"),
+        fg_source_width=fg_src_w,
+        fg_source_height=fg_src_h,
         bg_clip_name=bg_clip_name,
         fg_preview_url=f"/api/frame-mask/preview/{resolved_job_id}/{fg_name}",
         bg_preview_url=bg_preview_url,
@@ -370,6 +379,7 @@ async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResp
     skipped = int(bridge_res.get("skipped_clips") or 0)
     scoped_io = bool(bridge_res.get("scoped_to_mark_in_out", False))
     range_note = " within Mark In/Out" if scoped_io else ""
+    crop_note = " + Source Crop" if fusion_cfg.get("sourceCropEnabled") else ""
     return FrameMaskApplyResponse(
         track_index=payload.track_index,
         applied_clips=applied,
@@ -377,7 +387,7 @@ async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResp
         scoped_to_mark_in_out=scoped_io,
         bridge_result=bridge_res,
         message=(
-            f"Applied Frame & Mask ({payload.params.shape_type}, radius {payload.params.corner_radius_pct:.0f}%) "
+            f"Applied Frame & Mask{crop_note} ({payload.params.shape_type}, radius {payload.params.corner_radius_pct:.0f}%) "
             f"to {applied} clip(s) on Track V{payload.track_index}{range_note} natively in Fusion."
         ),
     )
@@ -392,9 +402,13 @@ async def remove_frame_mask(payload: FrameMaskRemoveRequest) -> FrameMaskRemoveR
             detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
         )
 
+    template_dir = get_project_media_dir("frame_mask", "_templates")
+    _, export_comp_path = ensure_base_fusion_comp(template_dir)
+
     bridge_payload = {
         "trackIndex": payload.track_index,
         "clipIndices": payload.clip_indices,
+        "exportCompPath": str(export_comp_path),
     }
     try:
         bridge_res = await bridge_manager.execute_command("remove_frame_mask", bridge_payload)
