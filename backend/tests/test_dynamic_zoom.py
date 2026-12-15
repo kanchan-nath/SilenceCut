@@ -374,4 +374,19 @@ def test_dynamic_zoom_mark_in_out_and_selected_clips_scoping() -> None:
     assert rem_res.json()["removed_clips"] == 1
     assert rem_mock.await_args.args[1]["scope"] == "selected_clips"
     assert rem_mock.await_args.args[1]["clipIndices"] == [1]
+    assert rem_mock.await_args.args[1]["exportCompPath"].endswith("silencecut_export_tmp.comp")
+
+
+def test_dynamic_zoom_lua_preserves_frame_mask_and_commits_comp() -> None:
+    """Regression: Dynamic Zoom forces Canvas edge mode with Frame & Mask, commits comp, and preserves downstream wiring on removal."""
+    lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
+    src = lua_path.read_text(encoding="utf-8")
+
+    assert "local has_fm_in_comp = (#_find_frame_mask_tools(comp) > 0)" in src
+    assert "local effective_edge_mode = has_fm_in_comp and 0 or edge_mode" in src
+    assert '_commit_fusion_comp(item, comp, export_comp_path, { node_name }, "dz")' in src
+    assert '_commit_fusion_comp(item, last_cleaned_comp, export_comp_path, {}, "rm_dz")' in src
+    assert "if skip_fm_cleanup and has_custom then" in src
+    assert "if render_end < render_start + clip_len_frames then" in src
+
 
