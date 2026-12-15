@@ -2098,6 +2098,12 @@ local function _find_fusion_tool_by_id(comp, reg_id)
   return nil
 end
 
+local _ensure_active_fusion_comp
+local _get_best_fusion_comp
+local _commit_fusion_comp
+local _find_frame_mask_tools
+local _find_downstream_inputs
+
 local function handle_get_dynamic_zoom_context(payload)
   local _, proj, _, tl = get_context()
   if not proj then error("No active Resolve project.") end
@@ -2146,8 +2152,8 @@ local function handle_get_dynamic_zoom_context(payload)
     if ok_cc and type(cc) == "number" then comp_count = cc end
     local has_dz = false
     if comp_count > 0 then
-      local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
-      if ok_c and comp then
+      local comp = _get_best_fusion_comp(it)
+      if comp then
         local ok_f, existing = pcall(function() return comp:FindTool(node_name) end)
         if ok_f and existing then has_dz = true end
       end
@@ -2267,10 +2273,8 @@ local function _build_dynamic_zoom_keyframes(start_frame, end_frame, fps, payloa
   return kf
 end
 
-local _ensure_active_fusion_comp
-
 local function handle_apply_dynamic_zoom(payload)
-  local _, proj, _, tl = get_context()
+  local pm, proj, _, tl = get_context()
   if not proj or not tl then
     error("Active project or timeline unavailable.")
   end
@@ -2387,6 +2391,9 @@ local function handle_apply_dynamic_zoom(payload)
             render_end = render_start + clip_len_frames
           end
         end
+        if render_end < render_start + clip_len_frames then
+          render_end = render_start + clip_len_frames
+        end
 
         local active_start = render_start
         local active_end = render_end
@@ -2473,10 +2480,12 @@ local function handle_apply_dynamic_zoom(payload)
             end
           end
 
+          local has_fm_in_comp = (#_find_frame_mask_tools(comp) > 0)
+          local effective_edge_mode = has_fm_in_comp and 0 or edge_mode
           pcall(function() xf:SetInput("Center", { 0.5, 0.5 }) end)
           pcall(function() xf:SetInput("Pivot", { center_x, center_y }) end)
           pcall(function() xf:SetInput("UseSizeAndAspect", 1) end)
-          pcall(function() xf:SetInput("Edges", edge_mode) end)
+          pcall(function() xf:SetInput("Edges", effective_edge_mode) end)
         end)
         pcall(function() comp:Unlock() end)
 
@@ -2585,10 +2594,18 @@ local function handle_apply_dynamic_zoom(payload)
           last_err = tostring(wire_err or "Failed to create/wire Transform node")
         end
 
+        local commit_status = "skipped"
+        if method_used ~= "failed" then
+          local committed_comp, _, c_status = _commit_fusion_comp(item, comp, export_comp_path, { node_name }, "dz")
+          if committed_comp then comp = committed_comp end
+          commit_status = tostring(c_status or "unknown")
+        end
+
         http_request("POST", "/bridge/debug", {
           event = "apply_dynamic_zoom_clip",
           clip_index = idx - 1,
           primed_method = primed_method,
+          commit_status = commit_status,
           method = method_used,
           render_start = render_start,
           render_end = render_end,
@@ -2626,6 +2643,10 @@ local function handle_apply_dynamic_zoom(payload)
     )
   end
 
+  if pm and pm.SaveProject then
+    pcall(function() pm:SaveProject() end)
+  end
+
   return {
     timeline_name = safe_str(tl:GetName(), ""),
     track_index = track_idx,
@@ -2639,7 +2660,7 @@ local function handle_apply_dynamic_zoom(payload)
 end
 
 local function handle_remove_dynamic_zoom(payload)
-  local _, proj, _, tl = get_context()
+  local pm, proj, _, tl = get_context()
   if not proj or not tl then
     error("Active project or timeline unavailable.")
   end
@@ -2650,6 +2671,7 @@ local function handle_remove_dynamic_zoom(payload)
   local node_name = safe_str(payload.nodeName, "SilenceCut_DynamicZoom")
   if #node_name == 0 then node_name = "SilenceCut_DynamicZoom" end
   local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local export_comp_path = safe_str(payload.exportCompPath, "")
   local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
   if tl_fps <= 0 then tl_fps = 24.0 end
   local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
@@ -2706,30 +2728,54 @@ local function handle_remove_dynamic_zoom(payload)
     if target_set[idx] then
       local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
       if ok_cc and type(cc) == "number" and cc > 0 then
-        local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(1) end)
-        if ok_g and comp then
-          pcall(function() comp:Lock() end)
-          local ok_rem, did_rem = pcall(function()
-            local xf = comp:FindTool(node_name)
-            if not xf then return false end
-            local xf_in = xf:FindMainInput(1)
-            local upstream_out = xf_in and xf_in:GetConnectedOutput() or nil
-            local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
-            if upstream_out and media_out then
-              local m_in = media_out:FindMainInput(1)
-              if m_in then m_in:ConnectTo(upstream_out) end
+        local clip_removed = false
+        local last_cleaned_comp = nil
+        for ci = 1, cc do
+          local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(ci) end)
+          if ok_g and comp then
+            pcall(function() comp:Lock() end)
+            local ok_rem, did_rem = pcall(function()
+              local xf = comp:FindTool(node_name)
+              if not xf then return false end
+              local xf_in = xf:FindMainInput(1)
+              local upstream_out = xf_in and xf_in:GetConnectedOutput() or nil
+              local downstream_inputs = _find_downstream_inputs(comp, xf)
+              if upstream_out then
+                if #downstream_inputs > 0 then
+                  for _, d_in in ipairs(downstream_inputs) do
+                    pcall(function() d_in:ConnectTo(upstream_out) end)
+                  end
+                else
+                  local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+                  if media_out then
+                    local m_in = media_out:FindMainInput(1)
+                    if m_in then m_in:ConnectTo(upstream_out) end
+                  end
+                end
+              end
+              xf:Delete()
+              return true
+            end)
+            pcall(function() comp:Unlock() end)
+            if ok_rem and did_rem == true then
+              clip_removed = true
+              last_cleaned_comp = comp
             end
-            xf:Delete()
-            return true
-          end)
-          pcall(function() comp:Unlock() end)
-          if ok_rem and did_rem == true then
-            removed = removed + 1
           end
+        end
+        if clip_removed then
+          if last_cleaned_comp then
+            _commit_fusion_comp(item, last_cleaned_comp, export_comp_path, {}, "rm_dz")
+          end
+          removed = removed + 1
         end
       end
       wait_sec(0.01)
     end
+  end
+
+  if removed > 0 and pm and pm.SaveProject then
+    pcall(function() pm:SaveProject() end)
   end
 
   return {
@@ -2751,9 +2797,10 @@ local _FM_NODE_NAMES = {
   "SilenceCut_FM_ClearBG",
   "SilenceCut_FM_Shape",
   "SilenceCut_FM_InnerXF",
+  "SilenceCut_FM_SourceCrop",
 }
 
-local function _find_frame_mask_tools(comp)
+_find_frame_mask_tools = function(comp)
   local found = {}
   local seen = {}
   if not comp then return found end
@@ -2782,6 +2829,14 @@ end
 
 local function _find_frame_mask_upstream(comp)
   if not comp then return nil end
+  local src_crop = comp:FindTool("SilenceCut_FM_SourceCrop")
+  if src_crop then
+    local cinp = src_crop:FindMainInput(1)
+    if cinp then
+      local up = cinp:GetConnectedOutput()
+      if up then return up end
+    end
+  end
   local inner_xf = comp:FindTool("SilenceCut_FM_InnerXF")
   if inner_xf then
     local inp = inner_xf:FindMainInput(1)
@@ -2803,6 +2858,47 @@ local function _find_frame_mask_upstream(comp)
   return nil
 end
 
+_find_downstream_inputs = function(comp, tool)
+  local inputs = {}
+  if not comp or not tool then return inputs end
+  local tool_out = tool:FindMainOutput(1)
+  if not tool_out then return inputs end
+  local ok_all, all_tools = pcall(function() return comp:GetToolList(false) end)
+  if not (ok_all and type(all_tools) == "table") then return inputs end
+  for _, t in pairs(all_tools) do
+    if t ~= tool then
+      local ok_il, il = pcall(function() return t:GetInputList() end)
+      if ok_il and type(il) == "table" then
+        for _, inp in pairs(il) do
+          local ok_co, co = pcall(function() return inp:GetConnectedOutput() end)
+          if ok_co and co == tool_out then
+            inputs[#inputs + 1] = inp
+          end
+        end
+      end
+    end
+  end
+  return inputs
+end
+
+local function _find_frame_mask_tail(comp)
+  if not comp then return nil end
+  local tail_candidates = {
+    "SilenceCut_FM_RangeMix",
+    "SilenceCut_FM_PlaceXF",
+    "SilenceCut_FM_Shadow",
+    "SilenceCut_FM_BorderMerge",
+    "SilenceCut_FM_Cutout",
+    "SilenceCut_FM_InnerXF",
+    "SilenceCut_FM_SourceCrop",
+  }
+  for _, nm in ipairs(tail_candidates) do
+    local t = comp:FindTool(nm)
+    if t then return t end
+  end
+  return nil
+end
+
 local function _remove_frame_mask_nodes(comp)
   if not comp then return false end
   local fm_tools = _find_frame_mask_tools(comp)
@@ -2810,11 +2906,40 @@ local function _remove_frame_mask_nodes(comp)
     return false
   end
 
+  local fm_set = {}
+  for _, t in ipairs(fm_tools) do fm_set[t] = true end
+
   local upstream_out = _find_frame_mask_upstream(comp)
-  local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
-  if upstream_out and media_out then
-    local m_in = media_out:FindMainInput(1)
-    if m_in then m_in:ConnectTo(upstream_out) end
+  local tail = _find_frame_mask_tail(comp)
+  local reconnected = false
+
+  if upstream_out and tail then
+    local downstream_inputs = _find_downstream_inputs(comp, tail)
+    for _, d_in in ipairs(downstream_inputs) do
+      local ok_dt, d_tool = pcall(function() return d_in:GetTool() end)
+      if not (ok_dt and d_tool and fm_set[d_tool]) then
+        pcall(function() d_in:ConnectTo(upstream_out) end)
+        reconnected = true
+      end
+    end
+  end
+
+  if upstream_out and not reconnected then
+    local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+    if media_out then
+      local m_in = media_out:FindMainInput(1)
+      if m_in then
+        local cur_up = m_in:GetConnectedOutput()
+        local cur_tool = nil
+        if cur_up then
+          local ok_ct, ct = pcall(function() return cur_up:GetTool() end)
+          if ok_ct then cur_tool = ct end
+        end
+        if (not cur_tool) or fm_set[cur_tool] then
+          m_in:ConnectTo(upstream_out)
+        end
+      end
+    end
   end
 
   for _, t in ipairs(fm_tools) do
@@ -2933,8 +3058,8 @@ local function handle_get_frame_mask_context(payload)
     local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
     if ok_cc and type(cc) == "number" then comp_count = cc end
     if comp_count > 0 then
-      local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
-      if ok_c and comp then
+      local comp = _get_best_fusion_comp(it)
+      if comp then
         local ok_f, existing = pcall(function() return comp:FindTool("SilenceCut_FM_Shape") end)
         if ok_f and existing then has_fm = true end
       end
@@ -3047,6 +3172,197 @@ local function _get_fusion_comp_names(item)
   return {}
 end
 
+local _comp_export_seq = 0
+
+local function _safe_file_exists(path)
+  if type(path) ~= "string" or #path == 0 then return false end
+  if bmd and bmd.fileexists then
+    local ok, exists = pcall(bmd.fileexists, path)
+    if ok then return exists == true end
+  end
+  if io and io.open then
+    local ok, fh = pcall(io.open, path, "rb")
+    if ok and fh then
+      pcall(function() fh:close() end)
+      return true
+    end
+    return false
+  end
+  return true
+end
+
+local function _safe_remove_file(path)
+  if type(path) ~= "string" or #path == 0 then return end
+  if os and os.remove then
+    pcall(os.remove, path)
+  end
+end
+
+local function _make_unique_comp_path(base_path, tag)
+  if type(base_path) ~= "string" or #base_path == 0 then return nil end
+  _comp_export_seq = _comp_export_seq + 1
+  local safe_tag = tostring(tag or "comp"):gsub("[^%w_%-]", "_")
+  local ts = (os and os.time) and math.floor(os.time()) or 0
+  local suffix = string.format("_%s_%d_%d.comp", safe_tag, ts, _comp_export_seq)
+  if base_path:sub(-5):lower() == ".comp" then
+    return base_path:sub(1, -6) .. suffix
+  end
+  return base_path .. suffix
+end
+
+local function _comp_has_custom_nodes(comp)
+  if not comp then return false end
+  local ok_all, all_tools = pcall(function() return comp:GetToolList(false) end)
+  if not (ok_all and type(all_tools) == "table") then return false end
+  for _, t in pairs(all_tools) do
+    local ok_a, attrs = pcall(function() return t:GetAttrs() end)
+    if ok_a and type(attrs) == "table" then
+      local reg = tostring(attrs.TOOLS_RegID or "")
+      local nm = tostring(attrs.TOOLS_Name or "")
+      if nm:sub(1, 11) == "SilenceCut_" then
+        return true
+      end
+      if reg ~= "" and reg ~= "MediaIn" and reg ~= "MediaOut" and reg ~= "Note" and reg ~= "Underlay" then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+_get_best_fusion_comp = function(item)
+  if not item then return nil, 0 end
+  local cc = 0
+  local ok_cc, raw_cc = pcall(function() return item:GetFusionCompCount() end)
+  if ok_cc and type(raw_cc) == "number" then cc = raw_cc end
+  if cc <= 0 then return nil, 0 end
+
+  local best_comp = nil
+  local best_idx = 0
+  local best_score = -1
+
+  for ci = 1, cc do
+    local ok_g, c = pcall(function() return item:GetFusionCompByIndex(ci) end)
+    if ok_g and c then
+      local score = 0
+      local has_sc = false
+      local ok_all, all_tools = pcall(function() return c:GetToolList(false) end)
+      if ok_all and type(all_tools) == "table" then
+        for _, t in pairs(all_tools) do
+          local ok_a, attrs = pcall(function() return t:GetAttrs() end)
+          local nm = (ok_a and type(attrs) == "table" and attrs.TOOLS_Name) and tostring(attrs.TOOLS_Name) or ""
+          if nm:sub(1, 11) == "SilenceCut_" then
+            has_sc = true
+            break
+          end
+        end
+      end
+      if has_sc then
+        score = score + 100
+      elseif _comp_has_custom_nodes(c) then
+        score = score + 50
+      end
+      local ok_p, is_p = pcall(function() return c:GetData("SilenceCut.FM.Primed") end)
+      local ok_sp, is_sp = pcall(function() return c:GetData("SilenceCut.SC.Primed") end)
+      if (ok_p and is_p == true) or (ok_sp and is_sp == true) then
+        score = score + 10
+      end
+      if score >= best_score then
+        best_score = score
+        best_comp = c
+        best_idx = ci
+      end
+    end
+  end
+
+  return best_comp, best_idx
+end
+
+_commit_fusion_comp = function(item, comp, export_comp_path, verify_tool_names, tag)
+  if not item or not comp then return comp, false, "no_item_or_comp" end
+
+  pcall(function() comp:SetData("SilenceCut.FM.Primed", true) end)
+  pcall(function() comp:SetData("SilenceCut.SC.Primed", true) end)
+  pcall(function() comp:Save() end)
+
+  local unique_path = _make_unique_comp_path(export_comp_path, tag or "commit")
+  if not unique_path or #unique_path == 0 then
+    return comp, false, "no_export_path"
+  end
+
+  local cc = 0
+  local ok_cc, raw_cc = pcall(function() return item:GetFusionCompCount() end)
+  if ok_cc and type(raw_cc) == "number" then cc = raw_cc end
+  if cc <= 0 then return comp, false, "no_comp_count" end
+
+  local _, comp_idx = _get_best_fusion_comp(item)
+  if comp_idx <= 0 then comp_idx = 1 end
+
+  local names_before = _get_fusion_comp_names(item)
+  local before_set = {}
+  for _, nm in ipairs(names_before) do before_set[tostring(nm)] = true end
+  local orig_name = names_before[comp_idx] and tostring(names_before[comp_idx]) or nil
+
+  local ok_ex, ex_res = pcall(function() return item:ExportFusionComp(unique_path, comp_idx) end)
+  if not (ok_ex and ex_res == true) then
+    _safe_remove_file(unique_path)
+    return comp, false, "export_failed"
+  end
+
+  if not _safe_file_exists(unique_path) then
+    _safe_remove_file(unique_path)
+    return comp, false, "export_missing"
+  end
+
+  local ok_imp, imp_comp = pcall(function() return item:ImportFusionComp(unique_path) end)
+  _safe_remove_file(unique_path)
+  if not (ok_imp and imp_comp) then
+    return comp, false, "import_failed"
+  end
+
+  local names_after = _get_fusion_comp_names(item)
+  local new_name = nil
+  for _, nm in ipairs(names_after) do
+    local s = tostring(nm)
+    if not before_set[s] then new_name = s end
+  end
+  if not new_name and #names_after > 0 then
+    new_name = tostring(names_after[#names_after])
+  end
+
+  local loaded_comp = imp_comp
+  if new_name and #new_name > 0 then
+    local ok_ld, loaded = pcall(function() return item:LoadFusionCompByName(new_name) end)
+    if ok_ld and loaded then loaded_comp = loaded end
+  end
+
+  if type(verify_tool_names) == "table" and #verify_tool_names > 0 then
+    for _, req_name in ipairs(verify_tool_names) do
+      local ok_ft, found_tool = pcall(function() return loaded_comp:FindTool(req_name) end)
+      if not (ok_ft and found_tool) then
+        if new_name and orig_name and new_name ~= orig_name then
+          pcall(function() item:LoadFusionCompByName(orig_name) end)
+          pcall(function() item:DeleteFusionCompByName(new_name) end)
+        end
+        return comp, false, "verify_missing:" .. tostring(req_name)
+      end
+    end
+  end
+
+  if new_name and #new_name > 0 then
+    for _, old_nm in ipairs(names_before) do
+      local os_nm = tostring(old_nm)
+      if os_nm ~= new_name then
+        pcall(function() item:DeleteFusionCompByName(os_nm) end)
+      end
+    end
+  end
+
+  pcall(function() loaded_comp:SetData("SilenceCut.FM.Primed", true) end)
+  pcall(function() loaded_comp:SetData("SilenceCut.SC.Primed", true) end)
+  return loaded_comp, true, "committed"
+end
+
 _ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, skip_fm_cleanup)
   if not item then return nil, "no_item" end
 
@@ -3054,22 +3370,20 @@ _ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, sk
   local ok_cc, raw_cc = pcall(function() return item:GetFusionCompCount() end)
   if ok_cc and type(raw_cc) == "number" then cc = raw_cc end
 
-  local existing_comp = nil
-  if cc > 0 then
-    local ok_g, c = pcall(function() return item:GetFusionCompByIndex(1) end)
-    if ok_g and c then existing_comp = c end
-  end
+  local existing_comp, existing_idx = _get_best_fusion_comp(item)
+  local has_custom = existing_comp and _comp_has_custom_nodes(existing_comp) or false
 
-  -- Fast path: already primed via ImportFusionComp + LoadFusionCompByName
   if existing_comp then
     local ok_p, is_primed = pcall(function() return existing_comp:GetData("SilenceCut.FM.Primed") end)
     local ok_sp, is_sc_primed = pcall(function() return existing_comp:GetData("SilenceCut.SC.Primed") end)
     if (ok_p and is_primed == true) or (ok_sp and is_sc_primed == true) then
       return existing_comp, "already_primed"
     end
+    if skip_fm_cleanup and has_custom then
+      return existing_comp, "reuse_existing_custom"
+    end
   end
 
-  -- Preserve saved Edit-page Transform across comp promotion/replacement
   local saved_orig_tf = nil
   if existing_comp then
     local ok_tf, tf = pcall(function() return existing_comp:GetData("SilenceCut.FM.OrigEditTransform") end)
@@ -3080,17 +3394,16 @@ _ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, sk
         _remove_frame_mask_nodes(existing_comp)
         existing_comp:Unlock()
       end)
+      has_custom = _comp_has_custom_nodes(existing_comp)
     end
   end
 
-  -- Work around DaVinci Resolve API bug where AddFusionComp() creates an unprimed/inactive comp
-  -- (no Fusion badge, silently ignored on Edit page). ExportFusionComp -> ImportFusionComp ->
-  -- LoadFusionCompByName creates a genuinely active Fusion comp with native MediaIn1 MediaProps.
   local had_seed = (cc > 0)
   if not existing_comp then
     local ok_a, c = pcall(function() return item:AddFusionComp() end)
     if ok_a and c then
       existing_comp = c
+      existing_idx = 1
       had_seed = true
     end
   end
@@ -3100,17 +3413,20 @@ _ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, sk
   for _, nm in ipairs(names_before) do before_set[tostring(nm)] = true end
 
   local import_src = nil
+  local temp_export = nil
   local method = "add_fallback"
 
   if had_seed and export_comp_path and #export_comp_path > 0 then
-    local ok_ex, ex_res = pcall(function() return item:ExportFusionComp(export_comp_path, 1) end)
+    temp_export = _make_unique_comp_path(export_comp_path, "prime")
+    local ok_ex, ex_res = pcall(function() return item:ExportFusionComp(temp_export, existing_idx > 0 and existing_idx or 1) end)
     if ok_ex and ex_res == true then
-      import_src = export_comp_path
+      import_src = temp_export
       method = "export_reimport"
     end
   end
 
-  if not import_src and base_comp_path and #base_comp_path > 0 then
+  -- SAFETY GUARD: Never overwrite a comp with existing custom/SilenceCut nodes using empty base_comp_path.
+  if not import_src and (not has_custom) and base_comp_path and #base_comp_path > 0 then
     import_src = base_comp_path
     method = "base_import"
   end
@@ -3144,9 +3460,11 @@ _ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, sk
     end
   end
 
+  if temp_export then _safe_remove_file(temp_export) end
+
   if not active_comp then
     active_comp = existing_comp
-    method = "add_fallback"
+    method = has_custom and "preserve_existing" or "add_fallback"
   end
 
   if active_comp then
@@ -3163,7 +3481,7 @@ _ensure_active_fusion_comp = function(item, base_comp_path, export_comp_path, sk
 end
 
 local function handle_apply_frame_mask(payload)
-  local _, proj, _, tl = get_context()
+  local pm, proj, _, tl = get_context()
   if not proj or not tl then
     error("Active project or timeline unavailable.")
   end
@@ -3187,6 +3505,12 @@ local function handle_apply_frame_mask(payload)
   local raw_mask_w = safe_num(payload.rawMaskWidth, 1.0)
   local raw_mask_h = safe_num(payload.rawMaskHeight, 1.0)
   local fit_to_source = (payload.fitToSourceAspect == true)
+  local obs_split_preset = (payload.obsSplitPreset == true)
+  local src_crop_enabled = (payload.sourceCropEnabled == true)
+  local src_crop_l = math.max(0.0, math.min(0.95, safe_num(payload.sourceCropLeft, 0.0)))
+  local src_crop_r = math.max(0.0, math.min(0.95, safe_num(payload.sourceCropRight, 0.0)))
+  local src_crop_t = math.max(0.0, math.min(0.95, safe_num(payload.sourceCropTop, 0.0)))
+  local src_crop_b = math.max(0.0, math.min(0.95, safe_num(payload.sourceCropBottom, 0.0)))
   local corner_r = safe_num(payload.cornerRadius, 1.0)
   local soft_edge = safe_num(payload.softEdge, 0.001)
   local inner_cx = safe_num(payload.innerCenterX, 0.5)
@@ -3292,6 +3616,9 @@ local function handle_apply_frame_mask(payload)
             render_end = render_start + clip_len_frames
           end
         end
+        if render_end < render_start + clip_len_frames then
+          render_end = render_start + clip_len_frames
+        end
 
         -- Compute active window inside this clip (supports partial Mark In/Out on a long single clip,
         -- scaled proportionally to render_span so retimed/speed-changed clips stay in sync!)
@@ -3335,50 +3662,109 @@ local function handle_apply_frame_mask(payload)
           local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
           if not media_out then error("MediaOut1 not found in Fusion comp") end
 
-          local upstream_out = nil
+          -- Golden topology invariant: MediaIn1 -> [SilenceCut_FM_*] -> SilenceCut_DynamicZoom -> MediaOut1.
+          -- If Dynamic Zoom already exists on this clip, splice Frame & Mask UPSTREAM of it and force Edges=0 (Canvas).
+          local dz_tool = comp:FindTool("SilenceCut_DynamicZoom")
           local m_in = media_out:FindMainInput(1)
-          if m_in then upstream_out = m_in:GetConnectedOutput() end
+          local target_downstream_in = m_in
+          local upstream_out = nil
+          if dz_tool then
+            local dz_in = dz_tool:FindMainInput(1)
+            if dz_in then
+              target_downstream_in = dz_in
+              upstream_out = dz_in:GetConnectedOutput()
+            end
+            pcall(function() dz_tool:SetInput("Edges", 0) end)
+            if m_in then
+              local dz_out = dz_tool:FindMainOutput(1)
+              if dz_out and m_in:GetConnectedOutput() ~= dz_out then
+                m_in:ConnectTo(dz_out)
+              end
+            end
+          else
+            if m_in then upstream_out = m_in:GetConnectedOutput() end
+          end
           if not upstream_out then
             local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
             if media_in then upstream_out = media_in:FindMainOutput(1) end
           end
           if not upstream_out then error("No upstream MediaIn output found") end
 
-          -- 1. Inner pan & zoom Transform (shifts face inside fixed shape mask)
+          -- Detect clip's native pixel resolution (e.g. 3840x1080 OBS dual-recording or 2560x1664 MacBook)
+          local src_w, src_h = nil, nil
+          local mpi = item:GetMediaPoolItem()
+          local props = mpi and mpi:GetClipProperty() or nil
+          if type(props) == "table" and props["Resolution"] then
+            local rw, rh = tostring(props["Resolution"]):match("(%d+)%s*[xX×]%s*(%d+)")
+            src_w, src_h = tonumber(rw), tonumber(rh)
+          end
+          if not (src_w and src_h and src_w > 0 and src_h > 0) then
+            local mi = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+            if mi then
+              local ok_ma, mattrs = pcall(function() return mi:GetAttrs() end)
+              if ok_ma and type(mattrs) == "table" then
+                src_w = tonumber(mattrs.TOOLI_ImageWidth)
+                src_h = tonumber(mattrs.TOOLI_ImageHeight)
+              end
+            end
+          end
+
+          local eff_w = src_w or tl_width
+          local eff_h = src_h or tl_height
+          local inner_input_out = upstream_out
+          local clip_src_crop_enabled = src_crop_enabled
+          -- Built-in OBS 3840x1080 split presets assume an ultrawide 32:9 canvas (aspect >= 2.4).
+          -- Skip split-crop automatically on 16:9 clips / Compound Clips so faces are never cut in half.
+          if clip_src_crop_enabled and obs_split_preset and eff_w > 0 and eff_h > 0 and (eff_w / eff_h) < 2.4 then
+            clip_src_crop_enabled = false
+          end
+
+          -- 0. Optional Step-1 Source Crop (GPU Crop node before mask/transform)
+          -- Isolates e.g. right-half macOS screen or left-half facecam from 3840x1080 OBS clips.
+          if clip_src_crop_enabled and eff_w > 0 and eff_h > 0 then
+            local cw_frac = math.max(0.05, 1.0 - src_crop_l - src_crop_r)
+            local ch_frac = math.max(0.05, 1.0 - src_crop_t - src_crop_b)
+            local x_off = math.max(0, math.floor(src_crop_l * eff_w + 0.5))
+            local y_off = math.max(0, math.floor(src_crop_b * eff_h + 0.5))
+            local crop_w = math.max(16, math.min(eff_w - x_off, math.floor(cw_frac * eff_w + 0.5)))
+            local crop_h = math.max(16, math.min(eff_h - y_off, math.floor(ch_frac * eff_h + 0.5)))
+
+            local scrop = comp:AddTool("Crop", -32768, -32768)
+            if not scrop then error("Failed to add SilenceCut_FM_SourceCrop") end
+            pcall(function() scrop:SetAttrs({ TOOLS_Name = "SilenceCut_FM_SourceCrop" }) end)
+            scrop:FindMainInput(1):ConnectTo(upstream_out)
+            pcall(function() scrop:SetInput("KeepCentered", 0) end)
+            pcall(function() scrop:SetInput("KeepAspect", 0) end)
+            pcall(function() scrop:SetInput("XOffset", x_off) end)
+            pcall(function() scrop:SetInput("YOffset", y_off) end)
+            pcall(function() scrop:SetInput("XSize", crop_w) end)
+            pcall(function() scrop:SetInput("YSize", crop_h) end)
+            inner_input_out = scrop:FindMainOutput(1)
+            eff_w = crop_w
+            eff_h = crop_h
+          end
+
+          -- 1. Inner pan & zoom Transform (shifts face/screen inside fixed shape mask)
           local inner_xf = comp:AddTool("Transform", -32768, -32768)
           if not inner_xf then error("Failed to add SilenceCut_FM_InnerXF") end
           pcall(function() inner_xf:SetAttrs({ TOOLS_Name = "SilenceCut_FM_InnerXF" }) end)
-          inner_xf:FindMainInput(1):ConnectTo(upstream_out)
+          inner_xf:FindMainInput(1):ConnectTo(inner_input_out)
           pcall(function() inner_xf:SetInput("Center", { inner_cx, inner_cy }) end)
           pcall(function() inner_xf:SetInput("Size", inner_zoom) end)
           pcall(function() inner_xf:SetInput("Edges", 0) end)
 
-          -- Auto-fit RectangleMask & Merge scale to the clip's real Resolution (e.g. MacBook Air 2560x1664)
-          -- so Fusion Merge scales the screen recording to fit inside the timeline canvas instead of
-          -- compositing 2560x1664 at unscaled 1:1 pixels (which crops left/right on 1080x1920).
+          -- Auto-fit RectangleMask & Merge scale to the cropped/source pixel dimensions so
+          -- Fusion Merge scales the cropped screen cleanly into the timeline canvas and
+          -- the 4 rounded corners hug the exact cropped edges on any timeline resolution.
           local eff_mask_w = mask_w
           local eff_mask_h = mask_h
           local fit_merge_scale = 1.0
-          if fit_to_source and mask_tool_id == "RectangleMask" then
-            local cw, ch = nil, nil
-            local mpi = item:GetMediaPoolItem()
-            local props = mpi and mpi:GetClipProperty() or nil
-            if type(props) == "table" and props["Resolution"] then
-              local rw, rh = tostring(props["Resolution"]):match("(%d+)%s*[xX×]%s*(%d+)")
-              cw, ch = tonumber(rw), tonumber(rh)
+          if eff_w and eff_h and eff_w > 0 and eff_h > 0 then
+            if clip_src_crop_enabled or (fit_to_source and mask_tool_id == "RectangleMask") then
+              fit_merge_scale = math.min(tl_width / eff_w, tl_height / eff_h)
             end
-            if not (cw and ch and cw > 0 and ch > 0) then
-              local mi = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
-              if mi then
-                local ok_ma, mattrs = pcall(function() return mi:GetAttrs() end)
-                if ok_ma and type(mattrs) == "table" then
-                  cw = tonumber(mattrs.TOOLI_ImageWidth)
-                  ch = tonumber(mattrs.TOOLI_ImageHeight)
-                end
-              end
-            end
-            if cw and ch and cw > 0 and ch > 0 then
-              local clip_aspect = cw / ch
+            if fit_to_source and mask_tool_id == "RectangleMask" then
+              local clip_aspect = eff_w / eff_h
               if tl_aspect >= clip_aspect then
                 eff_mask_w = math.max(0.10, math.min(1.0, (clip_aspect / tl_aspect) * raw_mask_w))
                 eff_mask_h = math.max(0.10, math.min(1.0, raw_mask_h))
@@ -3386,7 +3772,6 @@ local function handle_apply_frame_mask(payload)
                 eff_mask_w = math.max(0.10, math.min(1.0, raw_mask_w))
                 eff_mask_h = math.max(0.10, math.min(1.0, (tl_aspect / clip_aspect) * raw_mask_h))
               end
-              fit_merge_scale = math.min(tl_width / cw, tl_height / ch)
             end
           end
 
@@ -3545,9 +3930,22 @@ local function handle_apply_frame_mask(payload)
             end
           end
 
-          m_in:ConnectTo(final_out)
+          target_downstream_in:ConnectTo(final_out)
         end)
         pcall(function() comp:Unlock() end)
+
+        local commit_status = "skipped"
+        if ok_build then
+          local committed_comp, _, c_status = _commit_fusion_comp(
+            item,
+            comp,
+            export_comp_path,
+            { "SilenceCut_FM_Shape", "SilenceCut_FM_PlaceXF" },
+            "fm"
+          )
+          if committed_comp then comp = committed_comp end
+          commit_status = tostring(c_status or "unknown")
+        end
 
         local cc_after = 0
         pcall(function() cc_after = item:GetFusionCompCount() or 0 end)
@@ -3556,6 +3954,7 @@ local function handle_apply_frame_mask(payload)
           clip_index = idx - 1,
           clip_name = safe_str(item:GetName(), ""),
           primed_method = primed_method,
+          commit_status = commit_status,
           comp_count_after = cc_after,
           tl_width = tl_width,
           tl_height = tl_height,
@@ -3588,6 +3987,10 @@ local function handle_apply_frame_mask(payload)
     )
   end
 
+  if pm and pm.SaveProject then
+    pcall(function() pm:SaveProject() end)
+  end
+
   return {
     timeline_name = safe_str(tl:GetName(), ""),
     track_index = track_idx,
@@ -3598,13 +4001,14 @@ local function handle_apply_frame_mask(payload)
 end
 
 local function handle_remove_frame_mask(payload)
-  local _, proj, _, tl = get_context()
+  local pm, proj, _, tl = get_context()
   if not proj or not tl then
     error("Active project or timeline unavailable.")
   end
 
   local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
   local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local export_comp_path = safe_str(payload.exportCompPath, "")
   local v_items = tl:GetItemListInTrack("video", track_idx) or {}
   local target_set = {}
   if #clip_indices > 0 then
@@ -3621,6 +4025,7 @@ local function handle_remove_frame_mask(payload)
       local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
       if ok_cc and type(cc) == "number" and cc > 0 then
         local clip_cleaned = false
+        local last_cleaned_comp = nil
         for ci = 1, cc do
           local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(ci) end)
           if ok_g and comp then
@@ -3629,6 +4034,7 @@ local function handle_remove_frame_mask(payload)
             pcall(function() comp:Unlock() end)
             if ok_r and did_r == true then
               clip_cleaned = true
+              last_cleaned_comp = comp
             end
             local ok_orig, orig_tf = pcall(function() return comp:GetData("SilenceCut.FM.OrigEditTransform") end)
             if ok_orig and type(orig_tf) == "table" then
@@ -3637,10 +4043,19 @@ local function handle_remove_frame_mask(payload)
             end
           end
         end
-        if clip_cleaned then removed = removed + 1 end
+        if clip_cleaned then
+          if last_cleaned_comp then
+            _commit_fusion_comp(item, last_cleaned_comp, export_comp_path, {}, "rm_fm")
+          end
+          removed = removed + 1
+        end
       end
       wait_sec(0.01)
     end
+  end
+
+  if removed > 0 and pm and pm.SaveProject then
+    pcall(function() pm:SaveProject() end)
   end
 
   return {
@@ -3728,8 +4143,8 @@ local function handle_export_frame_mask_stills(payload)
           end
           local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
           if ok_cc and type(cc) == "number" and cc > 0 then
-            local ok_g, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
-            if ok_g and comp and #_find_frame_mask_tools(comp) > 0 then
+            local comp = _get_best_fusion_comp(it)
+            if comp and #_find_frame_mask_tools(comp) > 0 then
               local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
               local m_in = media_out and media_out:FindMainInput(1) or nil
               local prev_out = m_in and m_in:GetConnectedOutput() or nil
@@ -5431,8 +5846,8 @@ local function handle_get_image_anim_context(payload)
       local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
       if ok_cc and type(cc) == "number" then comp_count = cc end
       if comp_count > 0 then
-        local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(1) end)
-        if ok_c and comp then
+        local comp = _get_best_fusion_comp(it)
+        if comp then
           if _find_fusion_tool_by_id(comp, "DeltaKeyer") ~= nil then has_dk = true end
           local ok_xf, xf_tool = pcall(function() return comp:FindTool("SilenceCut_ImgAnim_XF") end)
           if ok_xf and xf_tool then has_ia = true end
@@ -5586,8 +6001,8 @@ local function handle_apply_image_anim(payload)
   local removed_old_sfx = 0
   local ok_cc0, cc0 = pcall(function() return item:GetFusionCompCount() end)
   if ok_cc0 and type(cc0) == "number" and cc0 > 0 then
-    local ok_c0, c0 = pcall(function() return item:GetFusionCompByIndex(1) end)
-    if ok_c0 and c0 then
+    local c0 = _get_best_fusion_comp(item)
+    if c0 then
       local ok_m0, old_meta = pcall(function() return c0:GetData("SilenceCut.ImgAnim.Meta") end)
       if ok_m0 and type(old_meta) == "table" and old_meta.sfx_tag then
         removed_old_sfx = _delete_tagged_sfx_clips(tl, old_meta.sfx_tag, old_meta.sfx_track)
@@ -5846,6 +6261,9 @@ local function handle_apply_image_anim(payload)
     })
   end)
 
+  local committed_ia = _commit_fusion_comp(item, comp, export_comp_path, { "SilenceCut_ImgAnim_XF" }, "ia")
+  if committed_ia then comp = committed_ia end
+
   return {
     applied = true,
     primed_method = primed_method,
@@ -5867,6 +6285,7 @@ local function handle_remove_image_anim(payload)
   local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
   local clip_idx = math.max(0, math.floor(safe_num(payload.clipIndex, 0)))
   local pref_audio = math.floor(safe_num(payload.audioTrackIndex, 0))
+  local export_comp_path = safe_str(payload.exportCompPath, "")
   local v_items = tl:GetItemListInTrack("video", track_idx) or {}
   local item = v_items[clip_idx + 1]
   if not item then
@@ -5903,6 +6322,9 @@ local function handle_remove_image_anim(payload)
         end
 
         pcall(function() comp:SetData("SilenceCut.ImgAnim.Meta", nil) end)
+        if ok_r and type(cnt) == "number" and cnt > 0 and #export_comp_path > 0 then
+          _commit_fusion_comp(item, comp, export_comp_path, {}, "rm_ia")
+        end
       end
     end
   end
@@ -6050,6 +6472,7 @@ local function handle_apply_auto_images(payload)
             end)
             pcall(function() comp:Unlock() end)
             if ok_dk then
+              _commit_fusion_comp(placed_item, comp, export_comp_path, { "SilenceCut_AutoImg_DeltaKeyer" }, "dk")
               deltakeyer_applied = deltakeyer_applied + 1
             end
           end
