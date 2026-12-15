@@ -24,7 +24,9 @@ def test_presets_endpoint_includes_circle_and_macos13() -> None:
     assert res.status_code == 200
     presets = res.json()
     ids = {p["id"] for p in presets}
-    assert len(presets) == len(FRAME_MASK_PRESETS) == 6
+    assert len(presets) == len(FRAME_MASK_PRESETS) == 8
+    assert "obs_macos_screen" in ids
+    assert "obs_facecam" in ids
     assert "circular_facecam" in ids
     assert "macos_13_screen" in ids
     assert "macos_full_bleed" in ids
@@ -356,11 +358,17 @@ def test_wysiwyg_9x16_exact_params_and_lua_edit_transform_neutralization() -> No
     assert "local function _reset_edit_transform(item)" in lua_src
     assert "local function _set_edit_transform(item, tf)" in lua_src
     assert '"SilenceCut.FM.OrigEditTransform"' in lua_src
-    # Verify Fusion Merge scales native screen recordings (e.g. 2560x1664) into timeline canvas
-    assert "fit_merge_scale = math.min(tl_width / cw, tl_height / ch)" in lua_src
+    # Verify Fusion Merge scales native or cropped recordings into timeline canvas
+    assert "fit_merge_scale = math.min(tl_width / eff_w, tl_height / eff_h)" in lua_src
     assert 'cutout:SetInput("Size", fit_merge_scale)' in lua_src
     assert 'clear_bg:SetInput("Width", tl_width)' in lua_src
     assert "local retime_ratio = render_span / math.max(1, clip_len_frames)" in lua_src
+    # Verify Source Crop Fusion node, OBS 3840x1080 split-crop aspect guard, and clean undo upstream lookup
+    assert '"SilenceCut_FM_SourceCrop"' in lua_src
+    assert 'comp:AddTool("Crop"' in lua_src
+    assert 'TOOLS_Name = "SilenceCut_FM_SourceCrop"' in lua_src
+    assert "local obs_split_preset = (payload.obsSplitPreset == true)" in lua_src
+    assert "if clip_src_crop_enabled and obs_split_preset and eff_w > 0 and eff_h > 0 and (eff_w / eff_h) < 2.4 then" in lua_src
     # Verify Shadow is applied AFTER PlaceXF so shadow tracks outerScale & placement 1:1
     assert lua_src.index('TOOLS_Name = "SilenceCut_FM_PlaceXF"') < lua_src.index(
         'TOOLS_Name = "SilenceCut_FM_Shadow"'
@@ -370,7 +378,8 @@ def test_wysiwyg_9x16_exact_params_and_lua_edit_transform_neutralization() -> No
         "local function _ensure_active_fusion_comp(" in lua_src
         or "_ensure_active_fusion_comp = function(" in lua_src
     )
-    assert "item:ExportFusionComp(export_comp_path, 1)" in lua_src
+    assert "item:ExportFusionComp(temp_export," in lua_src
+    assert "item:ExportFusionComp(unique_path, comp_idx)" in lua_src
     assert "item:ImportFusionComp(import_src)" in lua_src
     assert "item:LoadFusionCompByName(new_name)" in lua_src
     assert "item:DeleteFusionCompByName(os)" in lua_src
@@ -388,4 +397,203 @@ def test_ensure_base_fusion_comp_creates_valid_resolve_template(tmp_path) -> Non
     assert "MediaIn1 = MediaIn" in text
     assert "MediaOut1 = MediaOut" in text
     assert 'SourceOp = "MediaIn1"' in text
+
+
+def test_obs_presets_and_source_crop_payload_clamping() -> None:
+    """Verify built-in 3840x1080 OBS presets and safe clamping of overlapping crop edges."""
+    obs_mac = next(p for p in FRAME_MASK_PRESETS if p.id == "obs_macos_screen")
+    mac_payload = compute_fusion_mask_payload(obs_mac.params, timeline_width=1920, timeline_height=1080)
+    assert mac_payload["sourceCropEnabled"] is True
+    assert mac_payload["sourceCropLeft"] == pytest.approx(0.5337, abs=1e-4)
+    assert mac_payload["sourceCropRight"] == pytest.approx(0.0337, abs=1e-4)
+    assert mac_payload["sourceCropTop"] == pytest.approx(0.0, abs=1e-4)
+    assert mac_payload["sourceCropBottom"] == pytest.approx(0.0, abs=1e-4)
+    assert mac_payload["fitToSourceAspect"] is True
+    assert mac_payload["fusionMaskTool"] == "RectangleMask"
+
+    obs_cam = next(p for p in FRAME_MASK_PRESETS if p.id == "obs_facecam")
+    cam_payload = compute_fusion_mask_payload(obs_cam.params, timeline_width=1920, timeline_height=1080)
+    assert cam_payload["sourceCropEnabled"] is True
+    assert cam_payload["sourceCropLeft"] == pytest.approx(0.0, abs=1e-4)
+    assert cam_payload["sourceCropRight"] == pytest.approx(0.50, abs=1e-4)
+    assert cam_payload["fusionMaskTool"] == "EllipseMask"
+
+    # Clamping: overlapping left+right or top+bottom must leave at least 5% frame
+    overlapped = FrameMaskParams(
+        source_crop_left=0.70,
+        source_crop_right=0.60,
+        source_crop_top=0.80,
+        source_crop_bottom=0.50,
+    )
+    clamped = compute_fusion_mask_payload(overlapped, timeline_width=1920, timeline_height=1080)
+    assert clamped["sourceCropEnabled"] is True
+    assert clamped["sourceCropLeft"] + clamped["sourceCropRight"] <= 0.9501
+    assert clamped["sourceCropTop"] + clamped["sourceCropBottom"] <= 0.9501
+
+
+def test_compound_clip_preview_returns_timeline_source_dimensions(tmp_path) -> None:
+    """Regression test: Compound Clip (no file_path, no Resolution prop) must report timeline dims, not None."""
+    context_snap = {
+        "timeline_fps": 24.0,
+        "timeline_width": 1920,
+        "timeline_height": 1080,
+        "playhead_sec": 8.5,
+        "has_mark_in_out": True,
+        "mark_in_sec": 7.3,
+        "mark_out_sec": 10.7,
+        "items": [
+            {
+                "clip_index": 0,
+                "name": "FaceCam",
+                "file_path": "",
+                "tl_start": 7.3,
+                "tl_end": 10.7,
+                "src_start_frame": 0,
+                "clip_fps": 24.0,
+                "source_width": None,
+                "source_height": None,
+                "in_marked_range": True,
+            }
+        ],
+        "bg_clip": None,
+    }
+
+    async def fake_execute(action: str, payload: dict) -> dict:
+        if action == "get_frame_mask_context":
+            return context_snap
+        if action == "export_frame_mask_stills":
+            with open(payload["fgPath"], "wb") as fh:
+                fh.write(b"\xff\xd8\xff\xe0fake-jpeg")
+            return {"fg_exported": True, "bg_exported": False}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.frame_mask_routes.bridge_manager") as mock_bm,
+        patch("app.api.frame_mask_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.post(
+            "/api/frame-mask/preview-frame",
+            json={
+                "track_index": 3,
+                "bg_track_index": 1,
+                "use_mark_in_out": True,
+                "include_background": False,
+            },
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["fg_clip_name"] == "FaceCam"
+    assert body["fg_source_width"] == 1920
+    assert body["fg_source_height"] == 1080
+
+
+def test_obs_facecam_preset_does_not_half_crop_16x9_compound_clip() -> None:
+    """Regression test: applying obs_facecam (50% split-crop) to a 1920x1080 clip must NOT cut the facecam in half."""
+    obs_cam = next(p for p in FRAME_MASK_PRESETS if p.id == "obs_facecam")
+
+    # On a true 3840x1080 OBS dual recording, keep the 50% split crop
+    dual_payload = compute_fusion_mask_payload(
+        obs_cam.params,
+        timeline_width=1920,
+        timeline_height=1080,
+        source_width=3840,
+        source_height=1080,
+    )
+    assert dual_payload["sourceCropEnabled"] is True
+    assert dual_payload["sourceCropRight"] == pytest.approx(0.50, abs=1e-4)
+
+    # On a 1920x1080 FaceCam Compound Clip, skip the 3840x1080 split crop so facecam stays centered
+    single_payload = compute_fusion_mask_payload(
+        obs_cam.params,
+        timeline_width=1920,
+        timeline_height=1080,
+        source_width=1920,
+        source_height=1080,
+    )
+    assert single_payload["sourceCropEnabled"] is False
+    assert single_payload["sourceCropLeft"] == pytest.approx(0.0, abs=1e-4)
+    assert single_payload["sourceCropRight"] == pytest.approx(0.0, abs=1e-4)
+
+    # Manual custom crop on a 1920x1080 clip must STILL be honored (preset_id == "custom")
+    custom_crop = FrameMaskParams(
+        preset_id="custom",
+        shape_type="rounded_rect",
+        source_crop_left=0.10,
+        source_crop_right=0.10,
+    )
+    custom_payload = compute_fusion_mask_payload(
+        custom_crop,
+        timeline_width=1920,
+        timeline_height=1080,
+        source_width=1920,
+        source_height=1080,
+    )
+    assert custom_payload["sourceCropEnabled"] is True
+    assert custom_payload["sourceCropLeft"] == pytest.approx(0.10, abs=1e-4)
+    assert custom_payload["sourceCropRight"] == pytest.approx(0.10, abs=1e-4)
+
+
+def test_base_fusion_comp_range_upgrade_and_stale_export_pruning(tmp_path) -> None:
+    """Regression: base comp uses 1M-frame range, upgrades stale 1000-frame templates, and prunes old temp exports."""
+    import os
+    import time
+
+    base_path = tmp_path / "silencecut_base.comp"
+    base_path.write_text("Composition { RenderRange = { 0, 1000 }, GlobalRange = { 0, 1000 } }", encoding="utf-8")
+
+    stale_tmp = tmp_path / "silencecut_export_tmp_fm_100_1.comp"
+    fresh_tmp = tmp_path / "silencecut_export_tmp_fm_999_2.comp"
+    stale_tmp.write_text("stale", encoding="utf-8")
+    fresh_tmp.write_text("fresh", encoding="utf-8")
+    old_mtime = time.time() - 1200.0
+    os.utime(stale_tmp, (old_mtime, old_mtime))
+
+    base_comp, export_comp = ensure_base_fusion_comp(tmp_path)
+    text = base_comp.read_text(encoding="utf-8")
+    assert "RenderRange = { 0, 1000000 }" in text
+    assert "GlobalRange = { 0, 1000000 }" in text
+    assert export_comp.name == "silencecut_export_tmp.comp"
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+
+
+def test_frame_mask_remove_passes_export_comp_path_and_lua_commits_persistence() -> None:
+    """Regression: remove route passes exportCompPath and Lua commits comps + enforces FM -> DZ topology."""
+    from pathlib import Path
+
+    with patch("app.api.frame_mask_routes.bridge_manager") as mock_bm:
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(
+            return_value={"status": "ok", "track_index": 2, "removed_clips": 1}
+        )
+        res = client.post("/api/frame-mask/remove", json={"track_index": 2})
+        assert res.status_code == 200
+        sent = mock_bm.execute_command.call_args.args[1]
+        assert sent["exportCompPath"].endswith("silencecut_export_tmp.comp")
+
+    lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
+    lua_src = lua_path.read_text(encoding="utf-8")
+    assert "_commit_fusion_comp = function(" in lua_src
+    assert "_get_best_fusion_comp = function(" in lua_src
+    assert "_make_unique_comp_path(" in lua_src
+    assert "_find_downstream_inputs = function(" in lua_src
+    assert "_find_frame_mask_tail(" in lua_src
+    # Non-destructive guard: never overwrite custom nodes with base_comp_path
+    assert "if not import_src and (not has_custom) and base_comp_path" in lua_src
+    # FM -> DZ golden topology invariant
+    assert 'local dz_tool = comp:FindTool("SilenceCut_DynamicZoom")' in lua_src
+    assert "target_downstream_in:ConnectTo(final_out)" in lua_src
+    # Post-build commit with verification & rollback
+    assert '"verify_missing:"' in lua_src
+    assert 'comp:Save()' in lua_src
+    # Resolve Fusion LuaJIT sandbox does not expose global `io`; never call bare io.open()
+    assert "local f_chk = io.open(" not in lua_src
+    assert "_safe_file_exists(" in lua_src
+    assert "_safe_remove_file(" in lua_src
+
+
 
