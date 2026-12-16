@@ -159,7 +159,11 @@ class FrameMaskApplyResponse(BaseModel):
 
 class FrameMaskRemoveRequest(BaseModel):
     track_index: int = Field(default=2, ge=1, le=16)
+    scope: TargetScope = Field(default="entire_track")
     clip_indices: list[int] = Field(default_factory=list)
+    use_mark_in_out: bool = Field(default=False)
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 class FrameMaskRemoveResponse(BaseModel):
