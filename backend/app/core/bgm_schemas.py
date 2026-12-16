@@ -139,6 +139,9 @@ class BgmTimelineMarker(BaseModel):
 
 
 class BgmPlanRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Request to plan a peak-synced BGM arrangement against voiceover and SFX."""
 
     job_id: str
@@ -170,6 +173,9 @@ class BgmPlanResponse(BaseModel):
 
 
 class BgmRenderRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Request to splice, duck, EQ, render, and optionally send BGM to Resolve Track A4."""
 
     job_id: str
@@ -280,6 +286,9 @@ class BgmEnginesResponse(BaseModel):
 
 
 class BgmDirectRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Request to build or validate a multi-scene BgmCueSheet from SRT/script or imported JSON."""
 
     job_id: str | None = None
@@ -325,6 +334,9 @@ class BgmGenerateSceneResponse(BaseModel):
 
 
 class BgmMultiCueRenderRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Request to generate missing cues, stitch, apply silence drops & ducking, and export to Track A4."""
 
     job_id: str
