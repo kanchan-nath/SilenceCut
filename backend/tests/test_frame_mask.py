@@ -785,7 +785,7 @@ def test_bug1_preview_cache_busting_headers_and_lua_mark_in_out_sync(tmp_path) -
     lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
     lua_src = lua_path.read_text(encoding="utf-8")
     fn_start = lua_src.index("local function handle_get_frame_mask_context")
-    fn_end = lua_src.index("local function _get_edit_transform", fn_start)
+    fn_end = lua_src.index("\nlocal function ", fn_start + 50)
     assert "_get_mark_in_out_info(" in lua_src[fn_start:fn_end]
 
     # Verify export_frame_mask_stills clears stale files before exporting
