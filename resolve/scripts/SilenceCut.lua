@@ -7009,12 +7009,19 @@ local function handle_get_screen_focus_context(payload)
       local c = _get_best_fusion_comp(it)
       if c and #_find_screen_focus_tools(c) > 0 then has_sf = true end
     end
+    local left_off = 0
+    local ok_lo, lo_val = pcall(function() return it:GetLeftOffset() end)
+    if ok_lo and type(lo_val) == "number" and lo_val > 0 then left_off = lo_val end
+    local src_fps = safe_num(props["FPS"], tl_fps)
+    if src_fps <= 0 then src_fps = tl_fps end
+    local source_start_sec = left_off / src_fps
     items[#items + 1] = {
       clip_index = idx - 1,
       name = safe_str(it:GetName(), "Clip " .. tostring(idx)),
       file_path = safe_str(props["File Path"], ""),
       tl_start = math.max(0.0, (s_frame - tl_start_frame) / tl_fps),
       tl_end = math.max(0.0, (e_frame - tl_start_frame) / tl_fps),
+      source_start_sec = source_start_sec,
       in_marked_range = in_range,
       has_screen_focus = has_sf,
     }
