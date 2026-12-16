@@ -42,7 +42,7 @@ from app.core.auto_images_schemas import (
 )
 from app.core.frame_mask_engine import ensure_base_fusion_comp
 from app.core.media_storage import get_project_media_dir
-from app.core.range_scope import filter_items_by_range, resolve_effective_range
+from app.core.range_scope import fetch_resolve_mark_in_out, filter_items_by_range, resolve_effective_range
 
 router = APIRouter(prefix="/api/auto-images", tags=["auto-images"])
 
@@ -288,7 +288,7 @@ async def apply_auto_images_to_resolve(payload: AutoImageApplyRequest) -> AutoIm
         snap_in, snap_out = None, None
         if payload.mark_in_sec is None or payload.mark_out_sec is None:
             try:
-                mk = await bridge_manager.execute_command("get_mark_in_out", {})
+                mk = await fetch_resolve_mark_in_out(bridge_manager)
                 if mk.get("has_mark_in_out"):
                     snap_in = mk.get("mark_in_sec")
                     snap_out = mk.get("mark_out_sec")
