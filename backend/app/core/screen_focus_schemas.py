@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 EmphasisMode = Literal["zoom_only", "spotlight_dim", "highlight_box"]
 FocusBoxShape = Literal["rect", "square", "circle"]
+TimingMode = Literal["auto_paced", "timestamp_pinned"]
 ScreenFocusSourceMode = Literal["timeline_clip", "attached_image"]
 SfxPresetId = Literal["soft_whoosh", "crisp_ui_whoosh", "cinematic_glide", "subtle_click_glide", "none"]
 EasingStyle = Literal["ease_in_out", "cinematic", "snappy"]
@@ -20,6 +21,8 @@ class FocusWaypoint(BaseModel):
     y: float = Field(default=0.35, ge=0.02, le=0.98)
     zoom: float = Field(default=2.2, ge=1.0, le=5.0)
     hold_sec: float = Field(default=0.35, ge=0.0, le=10.0)
+    # Optional exact timestamp (seconds from marked segment start) used in timestamp_pinned mode
+    time_sec: float | None = Field(default=None, ge=0.0, le=3600.0)
     # Optional per-waypoint visual emphasis & focus shape overrides (None = inherit global)
     box_width: float | None = Field(default=None, ge=0.05, le=0.95)
     box_height: float | None = Field(default=None, ge=0.05, le=0.95)
@@ -32,6 +35,7 @@ class ScreenFocusParams(BaseModel):
     """Full user configuration for Screen Zoom & Pan Focus animation."""
 
     preset_id: str = "gmail_left_to_right"
+    timing_mode: TimingMode = "auto_paced"
     waypoints: list[FocusWaypoint] = Field(
         default_factory=lambda: [
             FocusWaypoint(x=0.28, y=0.35, zoom=2.2, hold_sec=0.35),
@@ -87,6 +91,7 @@ class ScreenFocusClipInfo(BaseModel):
     file_path: str = ""
     tl_start: float
     tl_end: float
+    source_start_sec: float = 0.0
     duration_sec: float
     in_marked_range: bool = True
     has_screen_focus: bool = False
@@ -131,6 +136,24 @@ class ScreenFocusPreviewResponse(BaseModel):
     sample_time_sec: float
     clip_name: str
     preview_url: str
+
+
+class ScreenFocusVideoPreviewRequest(BaseModel):
+    track_index: int = Field(default=2, ge=1, le=16)
+    clip_index: int | None = None
+    use_mark_in_out: bool = True
+
+
+class ScreenFocusVideoPreviewResponse(BaseModel):
+    job_id: str
+    timeline_width: int
+    timeline_height: int
+    fps: float
+    duration_sec: float
+    segment_start_sec: float
+    segment_end_sec: float
+    clip_name: str
+    video_url: str
 
 
 class ScreenFocusApplyRequest(BaseModel):
