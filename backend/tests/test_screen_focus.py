@@ -395,3 +395,179 @@ def test_lua_screen_focus_supports_per_waypoint_emphasis_and_shape_animation() -
     assert "kfs.width_keyframes" in sf_block
     assert "kfs.height_keyframes" in sf_block
     assert "kfs.corner_radius_keyframes" in sf_block
+
+
+def test_timestamp_pinned_keyframes_respect_exact_waypoint_times() -> None:
+    """In timestamp_pinned mode, zoom/pan/emphasis arrive at each waypoint's exact time_sec."""
+    params = ScreenFocusParams(
+        timing_mode="timestamp_pinned",
+        waypoints=[
+            FocusWaypoint(
+                x=0.25,
+                y=0.30,
+                zoom=2.2,
+                hold_sec=0.5,
+                time_sec=2.0,
+                box_shape="rect",
+                box_width=0.40,
+                box_height=0.18,
+                emphasis_mode="spotlight_dim",
+            ),
+            FocusWaypoint(
+                x=0.75,
+                y=0.60,
+                zoom=2.5,
+                hold_sec=0.5,
+                time_sec=5.5,
+                box_shape="circle",
+                box_width=0.28,
+                box_height=0.28,
+                emphasis_mode="highlight_box",
+            ),
+        ],
+        zoom_in_sec=0.5,
+        zoom_out_sec=0.5,
+        emphasis_mode="spotlight_dim",
+        dim_opacity=0.62,
+        highlight_opacity=0.95,
+    )
+    plan = build_screen_focus_keyframes(
+        params, clip_duration_sec=10.0, fps=24.0, timeline_width=1920, timeline_height=1080
+    )
+
+    size_by_frame = {k["frame"]: k["value"] for k in plan["size_keyframes"]}
+    spot_by_frame = {k["frame"]: k["value"] for k in plan["spotlight_keyframes"]}
+    hl_by_frame = {k["frame"]: k["value"] for k in plan["highlight_keyframes"]}
+    cr_by_frame = {k["frame"]: k["value"] for k in plan["corner_radius_keyframes"]}
+
+    # Starts unzoomed at frame 0 and stays unzoomed until 1.5s (frame 36)
+    assert size_by_frame[0] == pytest.approx(1.0, abs=1e-4)
+    assert size_by_frame[36] == pytest.approx(1.0, abs=1e-4)
+    # Arrives at WP1 at 2.0s (frame 48) with zoom 2.2, spotlight 0.62, highlight 0
+    assert size_by_frame[48] == pytest.approx(2.2, abs=1e-4)
+    assert spot_by_frame[48] == pytest.approx(0.62, abs=1e-4)
+    assert hl_by_frame[48] == pytest.approx(0.0, abs=1e-4)
+    # Arrives at WP2 at 5.5s (frame 132) with zoom 2.5, highlight 0.95, circle corner_radius 1.0
+    assert size_by_frame[132] == pytest.approx(2.5, abs=1e-4)
+    assert spot_by_frame[132] == pytest.approx(0.0, abs=1e-4)
+    assert hl_by_frame[132] == pytest.approx(0.95, abs=1e-4)
+    assert cr_by_frame[132] == pytest.approx(1.0, abs=1e-4)
+    # Zooms out to 1.0x at 6.5s (frame 156) and stays 1.0x at clip end (frame 240)
+    assert size_by_frame[156] == pytest.approx(1.0, abs=1e-4)
+    assert size_by_frame[240] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_preview_video_endpoint_extracts_video_only_segment_and_streams_mp4(tmp_path) -> None:
+    """POST /api/screen-focus/preview-video slices the marked video segment with NO audio and streams video/mp4."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not installed")
+
+    # Create a tiny 2.5s synthetic video WITH an audio track to verify audio is stripped (-an)
+    src_mp4 = tmp_path / "source_clip.mp4"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24:duration=2.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_mp4),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(
+            return_value={
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 0.5,
+                "has_mark_in_out": True,
+                "mark_in_sec": 0.2,
+                "mark_out_sec": 1.5,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "ScreenRec.mp4",
+                        "file_path": str(src_mp4),
+                        "tl_start": 0.0,
+                        "tl_end": 2.0,
+                        "source_start_sec": 0.3,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        )
+
+        res = client.post(
+            "/api/screen-focus/preview-video",
+            json={"track_index": 2, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert ".mp4?v=" in body["video_url"]
+        assert body["duration_sec"] == pytest.approx(1.3, abs=0.1)
+        assert body["clip_name"] == "ScreenRec.mp4"
+
+        stream_path = body["video_url"].split("?")[0]
+        vid_res = client.get(stream_path)
+        assert vid_res.status_code == 200
+        assert "video/mp4" in vid_res.headers.get("content-type", "")
+        assert "no-store" in vid_res.headers.get("cache-control", "").lower()
+
+        # Verify output MP4 has zero audio streams (video-only)
+        ffprobe_bin = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+        if Path(ffprobe_bin).exists():
+            out_file = tmp_path / "previews" / Path(stream_path).name
+            probe = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=index",
+                    "-of",
+                    "csv=p=0",
+                    str(out_file),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert probe.stdout.strip() == ""
+
+
+def test_lua_screen_focus_context_exposes_source_start_sec() -> None:
+    """handle_get_screen_focus_context in SilenceCut.lua must expose source_start_sec via GetLeftOffset."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    ctx_start = lua_src.index("local function handle_get_screen_focus_context")
+    ctx_end = lua_src.index("local function handle_apply_screen_focus", ctx_start)
+    ctx_block = lua_src[ctx_start:ctx_end]
+    assert "GetLeftOffset" in ctx_block
+    assert "source_start_sec" in ctx_block
