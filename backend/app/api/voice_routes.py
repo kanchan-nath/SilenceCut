@@ -323,13 +323,15 @@ async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessRespo
         else 0.0
     )
     duration_frames = max(1, int(round(result.duration_sec * payload.timeline_fps)))
+    in_place_original = payload.track_index == payload.source_audio_track
     resolve_payload = {
         "binName": payload.bin_name,
         "timelineFps": payload.timeline_fps,
         "sourceTrackIndex": payload.source_audio_track,
         "trackIndex": payload.track_index,
         "replaceExisting": payload.replace_existing,
-        "muteOriginalTrack": payload.mute_original_track,
+        "replaceOriginalInPlace": in_place_original,
+        "muteOriginalTrack": False if in_place_original else payload.mute_original_track,
         "filePath": result.output_wav_path,
         "offsetSec": offset_sec,
         "durationFrames": duration_frames,
