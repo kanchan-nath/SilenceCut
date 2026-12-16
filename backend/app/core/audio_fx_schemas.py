@@ -77,6 +77,9 @@ class AudioFxClipsResponse(BaseModel):
     timeline_fps: float = 24.0
     track_index: int = 1
     audio_track_count: int = 1
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     clips: list[TimelineAudioClipInfo] = Field(default_factory=list)
 
 
@@ -94,6 +97,9 @@ class AudioFxProcessRequest(BaseModel):
     target_audio_track: int = Field(default=6, ge=2, le=16)
     bin_name: str = "SilenceCut_AudioFX"
     mute_original_clips: bool = False
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     replace_existing: bool = True
     dispatch_to_resolve: bool = False
     timeline_fps: float = Field(default=24.0, gt=0.0, le=120.0)
