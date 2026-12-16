@@ -33,6 +33,12 @@ import {
   type ImageAnimPresetInfo,
   type ImageAnimSfxCatalogResponse,
 } from "../imageAnimApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface ImageAnimPanelProps {
   bridgeConnected: boolean;
@@ -218,6 +224,7 @@ export function ImageAnimPanel({
   const [previewJobId, setPreviewJobId] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [undoAvailable, setUndoAvailable] = useState(false);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
 
   const previewNodeRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -330,7 +337,7 @@ export function ImageAnimPanel({
     async (autoFetchPreview = true) => {
       onError(null);
       try {
-        const nextCtx = await fetchImageAnimContext();
+        const nextCtx = await fetchImageAnimContext(toRangePayload(range));
         setCtx(nextCtx);
         setUndoAvailable(nextCtx.undo_available);
         const picked = nextCtx.active_clip ?? nextCtx.clips[0] ?? null;
@@ -489,6 +496,7 @@ export function ImageAnimPanel({
         sfx_enabled: params.sfx_enabled,
         sfx_gain_offset_db: params.sfx_gain_offset_db,
         audio_track_index: params.audio_track_index,
+        ...toRangePayload(range),
       });
       onSuccess(res.message);
       onApplied?.();
@@ -511,6 +519,7 @@ export function ImageAnimPanel({
       const res = await removeImageAnimBatch({
         track_index: batchTrackIndex,
         audio_track_index: params.audio_track_index,
+        ...toRangePayload(range),
       });
       onSuccess(res.message);
       await handleRefreshContext(false);
@@ -577,6 +586,12 @@ export function ImageAnimPanel({
 
   return (
     <div className="space-y-4">
+      <MarkInOutRangeBar
+        value={range}
+        onChange={setRange}
+        label="Image Animation Timeline Range Scope"
+        hint="Full Track animates all clips on the selected track; toggle Mark In / Out to apply or remove animations only inside your range."
+      />
       {/* Mode Switcher + Target Bar */}
       <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
