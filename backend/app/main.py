@@ -18,6 +18,7 @@ from app.api.cleanup_routes import router as cleanup_router
 from app.api.dynamic_zoom_routes import router as dynamic_zoom_router
 from app.api.facecam_routes import router as facecam_router
 from app.api.frame_mask_routes import router as frame_mask_router
+from app.api.screen_focus_routes import router as screen_focus_router
 from app.api.image_anim_routes import router as image_anim_router
 from app.api.markings_routes import router as markings_router
 from app.api.motion_routes import router as motion_router
@@ -61,6 +62,7 @@ app.include_router(transitions_router)
 app.include_router(facecam_router)
 app.include_router(dynamic_zoom_router)
 app.include_router(frame_mask_router)
+app.include_router(screen_focus_router)
 app.include_router(image_anim_router)
 app.include_router(auto_images_router)
 app.include_router(bridge_router)
