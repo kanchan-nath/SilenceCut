@@ -11,6 +11,7 @@ from app.config import REPO_ROOT
 from app.core.facecam_analyzer import PRESET_MAP
 from app.core.facecam_schemas import (
     ComputedCdl,
+    FacecamCropRegion,
     FacecamOverrides,
     LightingTelemetry,
 )
