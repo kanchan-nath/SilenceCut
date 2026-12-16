@@ -42,6 +42,7 @@ from app.core.auto_images_schemas import (
 )
 from app.core.frame_mask_engine import ensure_base_fusion_comp
 from app.core.media_storage import get_project_media_dir
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 
 router = APIRouter(prefix="/api/auto-images", tags=["auto-images"])
 
@@ -192,8 +193,15 @@ async def upload_images(files: list[UploadFile] = File(...)) -> AutoImageFolderS
 @router.post("/match", response_model=AutoImageMatchResponse)
 async def match_manifest_to_images(payload: AutoImageMatchRequest) -> AutoImageMatchResponse:
     """Match parsed image manifest entries against local image assets (capped <=5s, clamped overlaps)."""
+    clips = list(payload.clips)
+    if payload.use_mark_in_out:
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        clips = filter_items_by_range(clips, r_in, r_out, start_key="start_sec", end_key="start_sec", mode="start_in_range")
     return match_auto_images(
-        payload.clips,
+        clips,
         payload.images,
         allow_order_fallback=payload.allow_order_fallback,
         max_duration_sec=payload.max_duration_sec,
@@ -269,22 +277,42 @@ def _prekey_batch(
 @router.post("/apply", response_model=AutoImageApplyResponse)
 async def apply_auto_images_to_resolve(payload: AutoImageApplyRequest) -> AutoImageApplyResponse:
     """Import matched images into Resolve MediaPool and place them at exact timestamps on the chosen video track."""
-    missing = [c.file_path for c in payload.clips if not Path(c.file_path).is_file()]
-    if missing:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Missing local image file(s): {', '.join(Path(m).name for m in missing[:3])}",
-        )
-
     if not bridge_manager.is_connected():
         raise HTTPException(
             status_code=503,
             detail="DaVinci Resolve bridge is not connected. Launch Workspace > Scripts > SilenceCut first.",
         )
 
+    r_in, r_out = None, None
+    if payload.use_mark_in_out:
+        snap_in, snap_out = None, None
+        if payload.mark_in_sec is None or payload.mark_out_sec is None:
+            try:
+                mk = await bridge_manager.execute_command("get_mark_in_out", {})
+                if mk.get("has_mark_in_out"):
+                    snap_in = mk.get("mark_in_sec")
+                    snap_out = mk.get("mark_out_sec")
+            except (BridgeUnavailableError, BridgeExecutionError):
+                pass
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    target_clips = list(payload.clips)
+    if r_in is not None and r_out is not None:
+        target_clips = filter_items_by_range(target_clips, r_in, r_out, start_key="start_sec", end_key="start_sec", mode="start_in_range")
+
+    missing = [c.file_path for c in target_clips if not Path(c.file_path).is_file()]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Missing local image file(s): {', '.join(Path(m).name for m in missing[:3])}",
+        )
+
     norm_hex = normalize_chroma_hex(payload.chroma_key_hex)
     rgb = parse_hex_rgb(norm_hex)
-    sorted_clips = sorted(payload.clips, key=lambda c: (c.start_sec, c.id))
+    sorted_clips = sorted(target_clips, key=lambda c: (c.start_sec, c.id))
 
     prekeyed_map: dict[str, Path] = {}
     if payload.green_screen_mode == "prekey_png":
@@ -335,6 +363,9 @@ async def apply_auto_images_to_resolve(payload: AutoImageApplyRequest) -> AutoIm
         "videoTrackIndex": payload.video_track_index,
         "addMarkers": payload.add_markers,
         "replaceExisting": payload.replace_existing,
+        "useMarkInOut": payload.use_mark_in_out,
+        "markInSec": r_in,
+        "markOutSec": r_out,
         "greenScreenMode": payload.green_screen_mode,
         "applyDeltaKeyer": payload.green_screen_mode == "resolve_deltakeyer",
         "chromaKeyHex": norm_hex,
