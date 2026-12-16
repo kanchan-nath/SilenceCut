@@ -7045,6 +7045,149 @@ local function handle_get_screen_focus_context(payload)
   }
 end
 
+local function handle_export_screen_focus_video_preview(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local p = type(payload) == "table" and payload or {}
+  local track_idx = math.max(1, math.floor(safe_num(p.trackIndex, 2)))
+  local output_dir = safe_str(p.outputDir, "")
+  local custom_name = safe_str(p.customName, "sf_preview")
+  if #output_dir == 0 then error("Missing outputDir for video preview render.") end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_end_frame = safe_num(tl:GetEndFrame(), tl_start_frame + math.floor(tl_fps * 5))
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+
+  local in_sec = safe_num(p.markInSec, 0.0)
+  local out_sec = safe_num(p.markOutSec, in_sec + 2.0)
+  local mark_in = math.max(tl_start_frame, tl_start_frame + math.floor(in_sec * tl_fps + 0.5))
+  local mark_out = math.min(tl_end_frame, tl_start_frame + math.floor(out_sec * tl_fps + 0.5))
+  if mark_out <= mark_in then
+    mark_out = math.min(tl_end_frame, mark_in + math.max(6, math.floor(tl_fps)))
+  end
+
+  local out_w, out_h = 1280, 720
+  if tl_height > tl_width then
+    out_w, out_h = 720, 1280
+  end
+
+  local orig_page = nil
+  pcall(function() orig_page = resolve:GetCurrentPage() end)
+
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local orig_enabled = {}
+  for i = 1, v_count do
+    local ok_e, en = pcall(function() return tl:GetIsTrackEnabled("video", i) end)
+    orig_enabled[i] = (not ok_e) or (en ~= false)
+  end
+
+  local pid = nil
+  local rendered_path = ""
+  local render_err = nil
+
+  local ok_run, run_err = pcall(function()
+    -- Solo the selected track so compound clips / multi-image tracks render cleanly
+    for i = 1, v_count do
+      pcall(function() tl:SetTrackEnable("video", i, i == track_idx) end)
+    end
+
+    local ext = "mp4"
+    local ok_fmt, fmt_res = pcall(function()
+      return proj:SetCurrentRenderFormatAndCodec("mp4", "H264")
+    end)
+    if not (ok_fmt and fmt_res == true) then
+      local ok_qt, qt_res = pcall(function()
+        return proj:SetCurrentRenderFormatAndCodec("QuickTime", "H264")
+      end)
+      if ok_qt and qt_res == true then
+        ext = "mov"
+      end
+    end
+
+    local settings = {
+      SelectAllFrames = false,
+      MarkIn = mark_in,
+      MarkOut = mark_out,
+      TargetDir = output_dir,
+      CustomName = custom_name,
+      ExportVideo = true,
+      ExportAudio = false,
+      FormatWidth = out_w,
+      FormatHeight = out_h,
+    }
+    local ok_set, set_res = pcall(function() return proj:SetRenderSettings(settings) end)
+    if not (ok_set and set_res == true) then
+      error("Resolve SetRenderSettings failed for Screen Focus video preview.")
+    end
+
+    local ok_add, job_id = pcall(function() return proj:AddRenderJob() end)
+    if not ok_add or job_id == nil or tostring(job_id) == "" then
+      error("Resolve AddRenderJob returned empty job ID.")
+    end
+    pid = tostring(job_id)
+
+    local ok_start, start_res = pcall(function() return proj:StartRendering(pid) end)
+    if not (ok_start and start_res == true) then
+      error("Resolve StartRendering failed for Screen Focus video preview.")
+    end
+
+    local guard = 0
+    while guard < 600 do
+      local ok_prog, in_prog = pcall(function() return proj:IsRenderingInProgress() end)
+      if not ok_prog or in_prog ~= true then
+        break
+      end
+      wait_sec(0.2)
+      guard = guard + 1
+    end
+
+    local ok_st, st = pcall(function() return proj:GetRenderJobStatus(pid) end)
+    if ok_st and type(st) == "table" then
+      local job_status = safe_str(st["JobStatus"], "")
+      if job_status == "Failed" or job_status == "Cancelled" then
+        error("Resolve video preview render " .. job_status .. ": " .. safe_str(st["Error"], "unknown error"))
+      end
+    end
+
+    local cand_mp4 = output_dir .. "/" .. custom_name .. ".mp4"
+    local cand_mov = output_dir .. "/" .. custom_name .. ".mov"
+    if _safe_file_exists(cand_mp4) then
+      rendered_path = cand_mp4
+    elseif _safe_file_exists(cand_mov) then
+      rendered_path = cand_mov
+    else
+      rendered_path = output_dir .. "/" .. custom_name .. "." .. ext
+    end
+  end)
+
+  if pid and #pid > 0 then
+    pcall(function() proj:DeleteRenderJob(pid) end)
+  end
+  for i = 1, v_count do
+    pcall(function() tl:SetTrackEnable("video", i, orig_enabled[i]) end)
+  end
+  if orig_page and #tostring(orig_page) > 0 then
+    pcall(function() resolve:OpenPage(orig_page) end)
+  end
+
+  if not ok_run then
+    render_err = tostring(run_err)
+    error(render_err)
+  end
+
+  return {
+    rendered = true,
+    video_path = rendered_path,
+    track_index = track_idx,
+  }
+end
+
 local function handle_apply_screen_focus(payload)
   local pm, proj, mp, tl = get_context()
   if not proj or not tl then
@@ -7622,6 +7765,8 @@ local function _run_action(action, payload)
     return handle_restore_frame_mask_comp(payload)
   elseif action == "get_screen_focus_context" then
     return handle_get_screen_focus_context(payload)
+  elseif action == "export_screen_focus_video_preview" then
+    return handle_export_screen_focus_video_preview(payload)
   elseif action == "apply_screen_focus" then
     return handle_apply_screen_focus(payload)
   elseif action == "remove_screen_focus" then
