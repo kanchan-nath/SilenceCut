@@ -62,6 +62,44 @@ def test_resolve_mark_in_out_endpoint_disconnected_and_connected():
     assert body["audio_track_count"] == 6
 
 
+def test_resolve_mark_in_out_falls_back_to_speed_context_on_older_lua_bridge():
+    from app.bridge.manager import BridgeExecutionError
+
+    _register_bridge()
+    client = TestClient(app)
+
+    async def fake_exec(action, payload=None, **kwargs):
+        if action == "get_mark_in_out":
+            raise BridgeExecutionError(
+                ".../SilenceCut.lua:6655: Unsupported bridge action: get_mark_in_out"
+            )
+        if action == "get_speed_context":
+            return {
+                "project_name": "LongFormProject",
+                "timeline_name": "LongVideo_20m",
+                "timeline_fps": 24.0,
+                "video_track_count": 3,
+                "audio_track_count": 5,
+                "has_mark_in_out": True,
+                "mark_in_sec": 45.0,
+                "mark_out_sec": 105.5,
+            }
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with patch.object(bridge_manager, "execute_command", new=AsyncMock(side_effect=fake_exec)):
+        resp = client.get("/api/resolve/mark-in-out")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["connected"] is True
+    assert body["has_mark_in_out"] is True
+    assert body["mark_in_sec"] == 45.0
+    assert body["mark_out_sec"] == 105.5
+    assert body["mark_duration_sec"] == 60.5
+    assert body["video_track_count"] == 3
+    assert body["audio_track_count"] == 5
+
+
 def test_close_gaps_forwards_track_and_mark_in_out():
     _register_bridge()
     client = TestClient(app)
