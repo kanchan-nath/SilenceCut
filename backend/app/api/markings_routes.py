@@ -22,6 +22,7 @@ from app.core.markings_engine import (
     render_marking_mov,
 )
 from app.core.media_storage import get_shared_media_dir
+from app.core.range_scope import filter_cuts_to_range, resolve_effective_range
 from app.core.markings_schemas import (
     MarkingRenderRequest,
     MarkingRenderResponse,
@@ -63,6 +64,7 @@ async def get_resolve_playhead() -> PlayheadInfoResponse:
             timecode="01:00:00:00",
         )
 
+    has_mark = bool(data.get("has_mark_in_out"))
     return PlayheadInfoResponse(
         connected=True,
         timeline_name=str(data.get("timeline_name") or ""),
@@ -71,6 +73,9 @@ async def get_resolve_playhead() -> PlayheadInfoResponse:
         timecode=str(data.get("timecode") or "01:00:00:00"),
         video_track_count=max(1, int(data.get("video_track_count") or 1)),
         audio_track_count=max(1, int(data.get("audio_track_count") or 1)),
+        has_mark_in_out=has_mark,
+        mark_in_sec=float(data["mark_in_sec"]) if has_mark and data.get("mark_in_sec") is not None else None,
+        mark_out_sec=float(data["mark_out_sec"]) if has_mark and data.get("mark_out_sec") is not None else None,
     )
 
 
@@ -141,10 +146,40 @@ async def render_and_optionally_dispatch_marking(
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    placements_out = [
-        {"offsetSec": float(p.offset_sec), "label": p.label}
-        for p in payload.placements
-    ]
+    r_in, r_out = None, None
+    if payload.use_mark_in_out:
+        snap_in, snap_out = None, None
+        if (payload.mark_in_sec is None or payload.mark_out_sec is None) and bridge_manager.is_connected():
+            try:
+                mk = await bridge_manager.execute_command("get_mark_in_out", {})
+                if mk.get("has_mark_in_out"):
+                    snap_in = mk.get("mark_in_sec")
+                    snap_out = mk.get("mark_out_sec")
+            except (BridgeUnavailableError, BridgeExecutionError):
+                pass
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    target_placements = list(payload.placements)
+    if r_in is not None and r_out is not None:
+        if target_placements:
+            target_placements = filter_cuts_to_range(target_placements, r_in, r_out, time_key="offset_sec")
+        else:
+            placements_out = [{"offsetSec": float(r_in), "label": f"Mark In ({r_in:.1f}s)"}]
+            target_placements = []
+        if target_placements:
+            placements_out = [
+                {"offsetSec": float(p.offset_sec), "label": p.label}
+                for p in target_placements
+            ]
+    else:
+        placements_out = [
+            {"offsetSec": float(p.offset_sec), "label": p.label}
+            for p in target_placements
+        ]
+
     resolve_payload = {
         "binName": payload.bin_name,
         "timelineFps": payload.timeline_fps,
