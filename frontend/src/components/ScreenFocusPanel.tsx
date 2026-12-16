@@ -24,6 +24,7 @@ import {
   removeScreenFocus,
   uploadScreenFocusImage,
   type EmphasisMode,
+  type FocusBoxShape,
   type FocusWaypoint,
   type ScreenFocusContextResponse,
   type ScreenFocusParams,
@@ -79,6 +80,40 @@ function smoothstep(u: number): number {
   return t * t * (3 - 2 * t);
 }
 
+function resolveWaypointVisual(
+  wp: FocusWaypoint,
+  params: ScreenFocusParams,
+  tlW: number,
+  tlH: number
+) {
+  const mode: EmphasisMode = wp.emphasis_mode ?? params.emphasis_mode;
+  const shape: FocusBoxShape = wp.box_shape ?? "rect";
+  const rawW = wp.box_width ?? params.focus_box_width;
+  const rawH = wp.box_height ?? params.focus_box_height;
+  const aspect = Math.max(1, tlW) / Math.max(1, tlH);
+
+  let w: number;
+  let h: number;
+  if (shape === "square" || shape === "circle") {
+    if (aspect >= 1) {
+      h = clamp(rawH, 0.05, 0.95);
+      w = clamp(h / aspect, 0.05, 0.95);
+    } else {
+      w = clamp(rawW, 0.05, 0.95);
+      h = clamp(w * aspect, 0.05, 0.95);
+    }
+  } else {
+    w = clamp(rawW, 0.05, 0.95);
+    h = clamp(rawH, 0.05, 0.95);
+  }
+
+  const cornerRadius =
+    shape === "circle" ? 1.0 : clamp(wp.box_corner_radius ?? params.focus_box_corner_radius, 0, 1);
+  const spotAlpha = mode === "spotlight_dim" ? clamp(params.dim_opacity, 0.05, 0.95) : 0;
+  const hlAlpha = mode === "highlight_box" ? clamp(params.highlight_opacity, 0.1, 1.0) : 0;
+  return { mode, shape, w, h, cornerRadius, spotAlpha, hlAlpha };
+}
+
 export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPanelProps) {
   const [focusPresets, setFocusPresets] = useState<ScreenFocusPresetInfo[]>([]);
   const [sfxPresets, setSfxPresets] = useState<ScreenFocusSfxPresetInfo[]>([]);
@@ -113,8 +148,21 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
     zoom: number;
     fx: number;
     fy: number;
-    emphasis: number;
-  }>({ zoom: 1, fx: 0.5, fy: 0.5, emphasis: 0 });
+    boxW: number;
+    boxH: number;
+    cornerRadius: number;
+    spotAlpha: number;
+    hlAlpha: number;
+  }>({
+    zoom: 1,
+    fx: 0.5,
+    fy: 0.5,
+    boxW: 0.34,
+    boxH: 0.18,
+    cornerRadius: 0.08,
+    spotAlpha: 0,
+    hlAlpha: 0,
+  });
   const rafRef = useRef<number | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -297,7 +345,7 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
     void audio.play().catch(() => {});
   };
 
-  // Interactive Live Animation Preview right inside the browser
+  // Interactive Live Animation Preview right inside the browser (with per-waypoint shape & emphasis morphing)
   const playPreviewAnimation = () => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     const wps = params.waypoints;
@@ -306,57 +354,82 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
     setPlaying(true);
     playSfxSample(params.sfx_preset);
 
+    const previewW = ctx?.timeline_width ?? 1920;
+    const previewH = ctx?.timeline_height ?? 1080;
     const tIn = Math.max(0.15, params.zoom_in_sec);
     const tOut = Math.max(0.15, params.zoom_out_sec);
     const segPan = wps.length > 1 ? Math.max(0.2, params.pan_sec) / (wps.length - 1) : 0;
 
+    interface FramePose {
+      z: number;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      cr: number;
+      sa: number;
+      ha: number;
+    }
     interface Segment {
       t0: number;
       t1: number;
-      from: { z: number; x: number; y: number; e: number };
-      to: { z: number; x: number; y: number; e: number };
+      from: FramePose;
+      to: FramePose;
     }
+    const resolved = wps.map((wp) => resolveWaypointVisual(wp, params, previewW, previewH));
+    const poseAt = (i: number): FramePose => ({
+      z: wps[i].zoom,
+      x: wps[i].x,
+      y: wps[i].y,
+      w: resolved[i].w,
+      h: resolved[i].h,
+      cr: resolved[i].cornerRadius,
+      sa: resolved[i].spotAlpha,
+      ha: resolved[i].hlAlpha,
+    });
+
     const segs: Segment[] = [];
     let cursor = 0;
 
     // 1. Zoom In to wp[0]
+    const p0 = poseAt(0);
     segs.push({
       t0: cursor,
       t1: cursor + tIn,
-      from: { z: 1, x: wps[0].x, y: wps[0].y, e: 0 },
-      to: { z: wps[0].zoom, x: wps[0].x, y: wps[0].y, e: 1 },
+      from: { ...p0, z: 1, sa: 0, ha: 0 },
+      to: p0,
     });
     cursor += tIn;
 
     for (let i = 0; i < wps.length; i++) {
-      const wp = wps[i];
-      if (wp.hold_sec > 0.02) {
+      const pi = poseAt(i);
+      if (wps[i].hold_sec > 0.02) {
         segs.push({
           t0: cursor,
-          t1: cursor + wp.hold_sec,
-          from: { z: wp.zoom, x: wp.x, y: wp.y, e: 1 },
-          to: { z: wp.zoom, x: wp.x, y: wp.y, e: 1 },
+          t1: cursor + wps[i].hold_sec,
+          from: pi,
+          to: pi,
         });
-        cursor += wp.hold_sec;
+        cursor += wps[i].hold_sec;
       }
       if (i < wps.length - 1) {
-        const nxt = wps[i + 1];
+        const pNext = poseAt(i + 1);
         segs.push({
           t0: cursor,
           t1: cursor + segPan,
-          from: { z: wp.zoom, x: wp.x, y: wp.y, e: 1 },
-          to: { z: nxt.zoom, x: nxt.x, y: nxt.y, e: 1 },
+          from: pi,
+          to: pNext,
         });
         cursor += segPan;
       }
     }
 
-    const last = wps[wps.length - 1];
+    const pLast = poseAt(wps.length - 1);
     segs.push({
       t0: cursor,
       t1: cursor + tOut,
-      from: { z: last.zoom, x: last.x, y: last.y, e: 1 },
-      to: { z: 1, x: last.x, y: last.y, e: 0 },
+      from: pLast,
+      to: { ...pLast, z: 1, sa: 0, ha: 0 },
     });
     const totalSec = cursor + tOut;
     const tStart = performance.now();
@@ -364,7 +437,16 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
     const tick = (now: number) => {
       const elapsed = (now - tStart) / 1000;
       if (elapsed >= totalSec) {
-        setAnimState({ zoom: 1, fx: 0.5, fy: 0.5, emphasis: 0 });
+        setAnimState({
+          zoom: 1,
+          fx: 0.5,
+          fy: 0.5,
+          boxW: p0.w,
+          boxH: p0.h,
+          cornerRadius: p0.cr,
+          spotAlpha: 0,
+          hlAlpha: 0,
+        });
         setPlaying(false);
         return;
       }
@@ -374,7 +456,11 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
         zoom: seg.from.z + (seg.to.z - seg.from.z) * u,
         fx: seg.from.x + (seg.to.x - seg.from.x) * u,
         fy: seg.from.y + (seg.to.y - seg.from.y) * u,
-        emphasis: seg.from.e + (seg.to.e - seg.from.e) * u,
+        boxW: seg.from.w + (seg.to.w - seg.from.w) * u,
+        boxH: seg.from.h + (seg.to.h - seg.from.h) * u,
+        cornerRadius: seg.from.cr + (seg.to.cr - seg.from.cr) * u,
+        spotAlpha: seg.from.sa + (seg.to.sa - seg.from.sa) * u,
+        hlAlpha: seg.from.ha + (seg.to.ha - seg.from.ha) * u,
       });
       rafRef.current = requestAnimationFrame(tick);
     };
@@ -460,6 +546,13 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
   const tyPct = playing ? clamp((0.5 - animState.fy) * animState.zoom * 100, -maxShift, maxShift) : 0;
 
   const activeWp = params.waypoints[activeWpIdx] ?? params.waypoints[0];
+  const activeVisual = resolveWaypointVisual(activeWp, params, tlW, tlH);
+  const liveBoxW = playing ? animState.boxW : activeVisual.w;
+  const liveBoxH = playing ? animState.boxH : activeVisual.h;
+  const liveCornerRadius = playing ? animState.cornerRadius : activeVisual.cornerRadius;
+  const liveSpotAlpha = playing ? animState.spotAlpha : activeVisual.spotAlpha;
+  const liveHlAlpha = playing ? animState.hlAlpha : activeVisual.hlAlpha;
+  const liveBorderRadiusCss = liveCornerRadius >= 0.99 ? "9999px" : `${Math.round(liveCornerRadius * 28)}px`;
 
   return (
     <div className="space-y-4">
@@ -641,42 +734,37 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
                   </div>
                 )}
 
-                {/* Emphasis Overlay Preview (Spotlight Dim or Highlight Box) */}
-                {params.emphasis_mode === "spotlight_dim" && (
-                  <div
-                    className="pointer-events-none absolute inset-0"
-                    style={{
-                      opacity: playing ? animState.emphasis : 0.75,
-                    }}
-                  >
+                {/* Emphasis Overlay Preview (Per-Waypoint Spotlight Dim & Highlight Box with Live Shape Morphing) */}
+                {liveSpotAlpha > 0.005 && (
+                  <div className="pointer-events-none absolute inset-0">
                     <div
                       style={{
                         position: "absolute",
                         left: `${(playing ? animState.fx : activeWp.x) * 100}%`,
                         top: `${(playing ? animState.fy : activeWp.y) * 100}%`,
-                        width: `${params.focus_box_width * 100}%`,
-                        height: `${params.focus_box_height * 100}%`,
+                        width: `${liveBoxW * 100}%`,
+                        height: `${liveBoxH * 100}%`,
                         transform: "translate(-50%, -50%)",
-                        borderRadius: `${Math.round(params.focus_box_corner_radius * 28)}px`,
-                        boxShadow: `0 0 0 9999px rgba(0, 0, 0, ${params.dim_opacity})`,
+                        borderRadius: liveBorderRadiusCss,
+                        boxShadow: `0 0 0 9999px rgba(0, 0, 0, ${liveSpotAlpha.toFixed(3)})`,
                         border: "1px dashed rgba(245,158,11,0.6)",
                       }}
                     />
                   </div>
                 )}
 
-                {params.emphasis_mode === "highlight_box" && (
+                {liveHlAlpha > 0.005 && (
                   <div
                     className="pointer-events-none absolute"
                     style={{
                       left: `${(playing ? animState.fx : activeWp.x) * 100}%`,
                       top: `${(playing ? animState.fy : activeWp.y) * 100}%`,
-                      width: `${params.focus_box_width * 100}%`,
-                      height: `${params.focus_box_height * 100}%`,
+                      width: `${liveBoxW * 100}%`,
+                      height: `${liveBoxH * 100}%`,
                       transform: "translate(-50%, -50%)",
-                      borderRadius: `${Math.round(params.focus_box_corner_radius * 28)}px`,
+                      borderRadius: liveBorderRadiusCss,
                       border: `${Math.max(2, params.highlight_border_px * 0.6)}px solid ${params.highlight_color}`,
-                      opacity: playing ? animState.emphasis * params.highlight_opacity : params.highlight_opacity,
+                      opacity: liveHlAlpha,
                       boxShadow: `0 0 14px ${params.highlight_color}66`,
                     }}
                   />
@@ -819,6 +907,143 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
                           />
                         </label>
                       </div>
+
+                      {/* Per-Waypoint Emphasis Mode & Shape Override */}
+                      {(() => {
+                        const wpShape: FocusBoxShape = wp.box_shape ?? "rect";
+                        const wpMode: EmphasisMode = wp.emphasis_mode ?? params.emphasis_mode;
+                        const wpW = wp.box_width ?? params.focus_box_width;
+                        const wpH = wp.box_height ?? params.focus_box_height;
+                        const isUniform = wpShape === "square" || wpShape === "circle";
+                        return (
+                          <div
+                            className="mt-2 space-y-1.5 border-t border-zinc-800/80 pt-2"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[10px] text-zinc-400">Emphasis</span>
+                              <div className="flex items-center gap-1">
+                                {(
+                                  [
+                                    { id: null, label: "Auto" },
+                                    { id: "zoom_only", label: "Zoom" },
+                                    { id: "spotlight_dim", label: "Spot" },
+                                    { id: "highlight_box", label: "Box" },
+                                  ] as { id: EmphasisMode | null; label: string }[]
+                                ).map((opt) => (
+                                  <button
+                                    key={opt.label}
+                                    type="button"
+                                    onClick={() => updateWaypoint(idx, { emphasis_mode: opt.id })}
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                      (wp.emphasis_mode ?? null) === opt.id
+                                        ? "bg-amber-500/25 text-amber-200 border border-amber-400/70"
+                                        : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {wpMode !== "zoom_only" && (
+                              <>
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[10px] text-zinc-400">Shape</span>
+                                  <div className="flex items-center gap-1">
+                                    {(
+                                      [
+                                        { id: "rect", label: "Rect" },
+                                        { id: "square", label: "Square" },
+                                        { id: "circle", label: "Circle" },
+                                      ] as { id: FocusBoxShape; label: string }[]
+                                    ).map((s) => (
+                                      <button
+                                        key={s.id}
+                                        type="button"
+                                        onClick={() =>
+                                          updateWaypoint(idx, {
+                                            box_shape: s.id,
+                                            ...(s.id === "square" || s.id === "circle"
+                                              ? { box_width: wpH, box_height: wpH }
+                                              : {}),
+                                          })
+                                        }
+                                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                          wpShape === s.id
+                                            ? "bg-sky-500/25 text-sky-200 border border-sky-400/70"
+                                            : "bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200"
+                                        }`}
+                                      >
+                                        {s.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                {isUniform ? (
+                                  <label className="block space-y-0.5">
+                                    <div className="flex justify-between text-[10px] text-zinc-400">
+                                      <span>{wpShape === "circle" ? "Circle Size" : "Square Size"}</span>
+                                      <span className="font-mono text-sky-300">{Math.round(wpH * 100)}%</span>
+                                    </div>
+                                    <input
+                                      type="range"
+                                      min={0.08}
+                                      max={0.85}
+                                      step={0.01}
+                                      value={wpH}
+                                      onChange={(e) => {
+                                        const sz = Number(e.target.value);
+                                        updateWaypoint(idx, { box_width: sz, box_height: sz });
+                                      }}
+                                      className="w-full accent-sky-500"
+                                    />
+                                  </label>
+                                ) : (
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <label className="space-y-0.5">
+                                      <div className="flex justify-between text-[10px] text-zinc-400">
+                                        <span>Width</span>
+                                        <span className="font-mono text-sky-300">{Math.round(wpW * 100)}%</span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={0.08}
+                                        max={0.9}
+                                        step={0.01}
+                                        value={wpW}
+                                        onChange={(e) =>
+                                          updateWaypoint(idx, { box_width: Number(e.target.value) })
+                                        }
+                                        className="w-full accent-sky-500"
+                                      />
+                                    </label>
+                                    <label className="space-y-0.5">
+                                      <div className="flex justify-between text-[10px] text-zinc-400">
+                                        <span>Height</span>
+                                        <span className="font-mono text-sky-300">{Math.round(wpH * 100)}%</span>
+                                      </div>
+                                      <input
+                                        type="range"
+                                        min={0.06}
+                                        max={0.9}
+                                        step={0.01}
+                                        value={wpH}
+                                        onChange={(e) =>
+                                          updateWaypoint(idx, { box_height: Number(e.target.value) })
+                                        }
+                                        className="w-full accent-sky-500"
+                                      />
+                                    </label>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
