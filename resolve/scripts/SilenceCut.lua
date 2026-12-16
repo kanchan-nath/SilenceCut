@@ -285,6 +285,117 @@ local function collect_media_lookup(mp, tl)
   return by_id, by_path
 end
 
+
+-- ---------------------------------------------------------------------------
+-- Shared Mark In/Out & Range Filtering Helpers
+-- ---------------------------------------------------------------------------
+local function _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+  local has_mark = false
+  local mark_in_frame = nil
+  local mark_out_frame = nil
+  local mark_in_sec = nil
+  local mark_out_sec = nil
+  local mark_dur_sec = nil
+
+  local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
+  if ok_io and type(marks) == "table" then
+    local vid_m = marks["video"] or marks["audio"]
+    if type(vid_m) == "table" and vid_m["in"] ~= nil and vid_m["out"] ~= nil then
+      local mi = safe_num(vid_m["in"], -1)
+      local mo = safe_num(vid_m["out"], -1)
+      if mi >= 0 and mo > mi then
+        has_mark = true
+        mark_in_frame = tl_start_frame + mi
+        mark_out_frame = tl_start_frame + mo
+        mark_in_sec = math.floor((mi / tl_fps) * 10000 + 0.5) / 10000.0
+        mark_out_sec = math.floor((mo / tl_fps) * 10000 + 0.5) / 10000.0
+        mark_dur_sec = math.floor(((mo - mi) / tl_fps) * 10000 + 0.5) / 10000.0
+      end
+    end
+  end
+
+  return {
+    has_mark_in_out = has_mark,
+    mark_in_frame = mark_in_frame,
+    mark_out_frame = mark_out_frame,
+    mark_in_sec = mark_in_sec,
+    mark_out_sec = mark_out_sec,
+    mark_duration_sec = mark_dur_sec,
+  }
+end
+
+local function _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
+  local p = type(payload) == "table" and payload or {}
+  local use_mark = (p.useMarkInOut == true) or (p.use_mark_in_out == true) or (p.scope == "marked_range")
+  if not use_mark then
+    return false, nil, nil, nil, nil
+  end
+  local mi_sec = p.markInSec
+  if mi_sec == nil then mi_sec = p.mark_in_sec end
+  local mo_sec = p.markOutSec
+  if mo_sec == nil then mo_sec = p.mark_out_sec end
+  if mi_sec ~= nil and mo_sec ~= nil then
+    local mi_num = math.max(0.0, safe_num(mi_sec, 0.0))
+    local mo_num = safe_num(mo_sec, 0.0)
+    if mo_num > mi_num then
+      local rf_in = tl_start_frame + math.floor(mi_num * tl_fps + 0.5)
+      local rf_out = tl_start_frame + math.floor(mo_num * tl_fps + 0.5)
+      return true, rf_in, rf_out, mi_num, mo_num
+    end
+  end
+  local info = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+  if info.has_mark_in_out then
+    return true, info.mark_in_frame, info.mark_out_frame, info.mark_in_sec, info.mark_out_sec
+  end
+  return false, nil, nil, nil, nil
+end
+
+local function _item_overlaps_frame_range(item, range_start_f, range_end_f)
+  if not range_start_f or not range_end_f then return true end
+  local sf = safe_num(item:GetStart(), 0)
+  local ef = safe_num(item:GetEnd(), 0)
+  return (ef > range_start_f) and (sf < range_end_f)
+end
+
+local function handle_get_mark_in_out(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_end_frame = safe_num(tl:GetEndFrame(), tl_start_frame)
+  local duration_sec = math.max(0.0, (tl_end_frame - tl_start_frame) / tl_fps)
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+
+  local playhead_sec = 0.0
+  local ok_tc, tc = pcall(function() return tl:GetCurrentTimecode() end)
+  if ok_tc and type(tc) == "string" then
+    local h, m, s, f = tc:match("(%d+):(%d+):(%d+)[:;](%d+)")
+    if h then
+      local r_fps = math.max(1, math.floor(tl_fps + 0.5))
+      local cur_f = ((tonumber(h) * 3600) + (tonumber(m) * 60) + tonumber(s)) * r_fps + tonumber(f)
+      playhead_sec = math.max(0.0, (cur_f - tl_start_frame) / tl_fps)
+    end
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start_frame,
+    duration_sec = math.floor(duration_sec * 10000 + 0.5) / 10000.0,
+    video_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1))),
+    audio_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1))),
+    has_mark_in_out = mio.has_mark_in_out,
+    mark_in_sec = mio.mark_in_sec,
+    mark_out_sec = mio.mark_out_sec,
+    mark_duration_sec = mio.mark_duration_sec,
+    playhead_sec = math.floor(playhead_sec * 10000 + 0.5) / 10000.0,
+  }
+end
+
 local function handle_get_timeline_snapshot(payload)
   local _, proj, _, tl = get_context()
   if not proj then error("No active Resolve project.") end
@@ -363,6 +474,7 @@ local function handle_get_timeline_snapshot(payload)
     end
   end
 
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
   return {
     project_name = safe_str(proj:GetName(), ""),
     timeline_name = safe_str(tl:GetName(), ""),
@@ -371,6 +483,9 @@ local function handle_get_timeline_snapshot(payload)
     track_index = track_idx,
     video_track_count = video_track_count,
     audio_track_count = audio_track_count,
+    has_mark_in_out = mio.has_mark_in_out,
+    mark_in_sec = mio.mark_in_sec,
+    mark_out_sec = mio.mark_out_sec,
     items = items,
     audio_items = audio_items,
   }
@@ -869,14 +984,16 @@ local function handle_apply_bgm(payload)
     cur_a_tracks = cur_a_tracks + 1
   end
 
-  -- Optionally clear previous SilenceCut BGM clips on the target track for clean re-runs
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
+  -- Optionally clear previous SilenceCut BGM clips on the target track (scoped to range when active)
   local removed_prev = 0
   if payload.replaceExisting == true then
     local existing_items = tl:GetItemListInTrack("audio", track_idx) or {}
     local to_delete = {}
     for _, item in ipairs(existing_items) do
       local ok_n, nm = pcall(function() return item:GetName() end)
-      if ok_n and nm and tostring(nm):find("SilenceCut_BGM", 1, true) then
+      if ok_n and nm and tostring(nm):find("SilenceCut_BGM", 1, true)
+        and (not use_range or _item_overlaps_frame_range(item, range_start_f, range_end_f)) then
         to_delete[#to_delete + 1] = item
       end
     end
@@ -910,6 +1027,12 @@ local function handle_apply_bgm(payload)
   for _, vit in ipairs(v_items) do
     local ve = safe_num(vit:GetEnd(), 0)
     if ve > max_v1_end then max_v1_end = ve end
+  end
+  if use_range and range_end_f and range_end_f > rec_frame then
+    local max_range_frames = math.max(1, math.floor(range_end_f - rec_frame) - 1)
+    if end_frame > max_range_frames then
+      end_frame = max_range_frames
+    end
   end
   if max_v1_end > rec_frame then
     local max_allowed = math.max(1, math.floor(max_v1_end - rec_frame) - 1)
@@ -1110,6 +1233,7 @@ local function handle_get_audio_track_snapshot(payload)
     }
   end
 
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
   return {
     project_name = safe_str(proj:GetName(), ""),
     timeline_name = safe_str(tl:GetName(), ""),
@@ -1117,6 +1241,9 @@ local function handle_get_audio_track_snapshot(payload)
     timeline_start_frame = tl_start_frame,
     track_index = track_idx,
     audio_track_count = audio_track_count,
+    has_mark_in_out = mio.has_mark_in_out,
+    mark_in_sec = mio.mark_in_sec,
+    mark_out_sec = mio.mark_out_sec,
     items = items,
   }
 end
@@ -1141,6 +1268,7 @@ local function handle_get_playhead_info()
   local offset_frames = math.max(0, cur_frame - tl_start_frame)
   local playhead_sec = offset_frames / tl_fps
 
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
   return {
     timeline_name = safe_str(tl:GetName(), ""),
     timeline_fps = tl_fps,
@@ -1150,6 +1278,10 @@ local function handle_get_playhead_info()
     playhead_sec = playhead_sec,
     video_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1))),
     audio_track_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1))),
+    has_mark_in_out = mio.has_mark_in_out,
+    mark_in_sec = mio.mark_in_sec,
+    mark_out_sec = mio.mark_out_sec,
+    mark_duration_sec = mio.mark_duration_sec,
   }
 end
 
@@ -1350,14 +1482,21 @@ local function handle_apply_broll(payload)
     end
   end
 
-  -- Optionally clear existing clips on the target B-roll video track
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
+  -- Optionally clear existing clips on the target B-roll video track (scoped to range when active)
   local removed_prev = 0
   if payload.replaceExisting == true then
     local existing_v = tl:GetItemListInTrack("video", v_track_idx) or {}
-    if #existing_v > 0 then
-      local ok_del, deleted = pcall(function() return tl:DeleteClips(existing_v, false) end)
+    local to_del = {}
+    for _, item in ipairs(existing_v) do
+      if not use_range or _item_overlaps_frame_range(item, range_start_f, range_end_f) then
+        to_del[#to_del + 1] = item
+      end
+    end
+    if #to_del > 0 then
+      local ok_del, deleted = pcall(function() return tl:DeleteClips(to_del, false) end)
       if ok_del and deleted then
-        removed_prev = #existing_v
+        removed_prev = #to_del
       end
     end
   end
@@ -4009,11 +4148,21 @@ local function handle_remove_frame_mask(payload)
   local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
   local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
   local export_comp_path = safe_str(payload.exportCompPath, "")
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
   local v_items = tl:GetItemListInTrack("video", track_idx) or {}
   local target_set = {}
   if #clip_indices > 0 then
     for _, c_idx in ipairs(clip_indices) do
       target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  elseif use_range then
+    for idx, it in ipairs(v_items) do
+      if _item_overlaps_frame_range(it, range_start_f, range_end_f) then
+        target_set[idx] = true
+      end
     end
   else
     for idx = 1, #v_items do target_set[idx] = true end
@@ -5078,16 +5227,22 @@ local function handle_close_timeline_gaps(payload)
     error("Active project, MediaPool, or timeline unavailable.")
   end
 
+  local p = type(payload) == "table" and payload or {}
   local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
   if tl_fps <= 0 then tl_fps = 24.0 end
   local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
-  local v_items = tl:GetItemListInTrack("video", 1) or {}
+  local v_track_idx = math.max(1, math.floor(safe_num(p.videoTrackIndex or p.video_track_index, 1)))
+  local a_track_idx = math.max(1, math.floor(safe_num(p.audioTrackIndex or p.audio_track_index, 1)))
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, p, tl_fps, tl_start_frame)
+
+  local v_items = tl:GetItemListInTrack("video", v_track_idx) or {}
 
   if #v_items == 0 then
     return {
       project_name = safe_str(proj:GetName(), ""),
       timeline_name = safe_str(tl:GetName(), ""),
       timeline_fps = tl_fps,
+      video_track_index = v_track_idx,
       clips_total = 0,
       stacked_clips = 0,
       gaps_found = 0,
@@ -5097,16 +5252,35 @@ local function handle_close_timeline_gaps(payload)
     }
   end
 
-  -- Sort V1 items chronologically by timeline start frame
+  -- Sort target track items chronologically, optionally filtered to Mark In/Out range
   local ordered = {}
+  local items_to_delete = {}
   for idx, it in ipairs(v_items) do
-    ordered[#ordered + 1] = {
-      item = it,
-      tl_start = safe_num(it:GetStart(), tl_start_frame),
-      tl_end = safe_num(it:GetEnd(), tl_start_frame),
-      orig_idx = idx,
+    if (not use_range) or _item_overlaps_frame_range(it, range_start_f, range_end_f) then
+      ordered[#ordered + 1] = {
+        item = it,
+        tl_start = safe_num(it:GetStart(), tl_start_frame),
+        tl_end = safe_num(it:GetEnd(), tl_start_frame),
+        orig_idx = idx,
+      }
+      items_to_delete[#items_to_delete + 1] = it
+    end
+  end
+  if #ordered == 0 then
+    return {
+      project_name = safe_str(proj:GetName(), ""),
+      timeline_name = safe_str(tl:GetName(), ""),
+      timeline_fps = tl_fps,
+      video_track_index = v_track_idx,
+      clips_total = 0,
+      stacked_clips = 0,
+      gaps_found = 0,
+      removed_gap_frames = 0,
+      removed_gap_sec = 0.0,
+      already_clean = true,
     }
   end
+
   table.sort(ordered, function(a, b)
     if a.tl_start == b.tl_start then return a.orig_idx < b.orig_idx end
     return a.tl_start < b.tl_start
@@ -5116,14 +5290,16 @@ local function handle_close_timeline_gaps(payload)
   local subclips = {}
   local gaps_found = 0
   local total_gap_frames = 0
-  local prev_end = tl_start_frame
+  local anchor_start = use_range and ordered[1].tl_start or tl_start_frame
+  local prev_end = anchor_start
+  local write_cursor = anchor_start
 
   for i, entry in ipairs(ordered) do
     local it = entry.item
     local mpi = it:GetMediaPoolItem()
     if not mpi then
       error(
-        "Cannot close gaps safely: V1 clip #"
+        "Cannot close gaps safely: V" .. tostring(v_track_idx) .. " clip #"
           .. tostring(i)
           .. " ("
           .. safe_str(it:GetName(), "unnamed")
@@ -5140,24 +5316,31 @@ local function handle_close_timeline_gaps(payload)
 
     local src_sf = math.floor(safe_num(it:GetSourceStartFrame(), 0))
     local src_ef = math.floor(safe_num(it:GetSourceEndFrame(), 0))
+    local dur_f = math.max(1, math.floor(entry.tl_end - entry.tl_start + 0.5))
     if src_ef <= src_sf then
-      local dur_f = math.max(1, math.floor(entry.tl_end - entry.tl_start + 0.5))
       src_ef = src_sf + dur_f
     end
 
-    subclips[#subclips + 1] = {
+    local sc = {
       mediaPoolItem = mpi,
       startFrame = src_sf,
       endFrame = src_ef,
     }
+    if use_range or v_track_idx > 1 then
+      sc.trackIndex = v_track_idx
+      sc.recordFrame = math.floor(write_cursor + 0.5)
+    end
+    write_cursor = write_cursor + dur_f
+    subclips[#subclips + 1] = sc
   end
 
-  -- Fast path: timeline already has zero gaps
+  -- Fast path: target scope already has zero gaps
   if gaps_found == 0 then
     return {
       project_name = safe_str(proj:GetName(), ""),
       timeline_name = safe_str(tl:GetName(), ""),
       timeline_fps = tl_fps,
+      video_track_index = v_track_idx,
       clips_total = #ordered,
       stacked_clips = #ordered,
       gaps_found = 0,
@@ -5167,20 +5350,26 @@ local function handle_close_timeline_gaps(payload)
     }
   end
 
-  -- Clear V1 and any leftover A1 clips on the SAME timeline (non-ripple)
-  local ok_del_v, del_v_res = pcall(function() return tl:DeleteClips(v_items, false) end)
+  -- Clear target video clips (only in-range when Mark In/Out is active)
+  local ok_del_v, del_v_res = pcall(function() return tl:DeleteClips(items_to_delete, false) end)
   if not (ok_del_v and del_v_res) then
-    error("Failed to remove existing V1 clips before in-place restacking.")
+    error("Failed to remove existing V" .. tostring(v_track_idx) .. " clips before in-place restacking.")
   end
   wait_sec(0.03)
 
-  local rem_a1 = tl:GetItemListInTrack("audio", 1) or {}
-  if #rem_a1 > 0 then
-    pcall(function() tl:DeleteClips(rem_a1, false) end)
+  local rem_a = tl:GetItemListInTrack("audio", a_track_idx) or {}
+  local a_to_del = {}
+  for _, ait in ipairs(rem_a) do
+    if (not use_range) or _item_overlaps_frame_range(ait, range_start_f, range_end_f) then
+      a_to_del[#a_to_del + 1] = ait
+    end
+  end
+  if #a_to_del > 0 then
+    pcall(function() tl:DeleteClips(a_to_del, false) end)
     wait_sec(0.03)
   end
 
-  -- Re-append all kept clips tightly back-to-back on the SAME timeline (V1 + linked A1)
+  -- Re-append all kept clips tightly back-to-back
   local stacked_count = 0
   local chunk_size = 50
   for i = 1, #subclips, chunk_size do
@@ -5429,11 +5618,17 @@ local function handle_export_timeline_audio(payload)
   -- AutoSubs Issue #1061 fix: GetEndFrame() is exclusive; MarkOut must be end_frame - 1
   local mark_in = tl_start_frame
   local mark_out = tl_end_frame - 1
+  local use_range, range_start_f, range_end_f, range_in_sec, range_out_sec = _resolve_range_frames(tl, p, tl_fps, tl_start_frame)
+  if use_range and range_start_f and range_end_f then
+    mark_in = math.max(tl_start_frame, math.floor(range_start_f))
+    mark_out = math.min(tl_end_frame - 1, math.floor(range_end_f) - 1)
+  end
   if mark_out < mark_in then
-    error("Active timeline has no frames to export.")
+    error("Active timeline (or Mark In/Out range) has no frames to export.")
   end
 
-  local duration_sec = (tl_end_frame - tl_start_frame) / tl_fps
+  local export_offset_sec = math.max(0.0, (mark_in - tl_start_frame) / tl_fps)
+  local duration_sec = (mark_out - mark_in + 1) / tl_fps
   local prev_page = nil
   pcall(function() prev_page = r:GetCurrentPage() end)
 
@@ -5534,6 +5729,9 @@ local function handle_export_timeline_audio(payload)
     timeline_start_frame = tl_start_frame,
     timeline_end_frame = tl_end_frame,
     duration_sec = duration_sec,
+    export_offset_sec = math.floor(export_offset_sec * 10000 + 0.5) / 10000.0,
+    mark_in_sec = range_in_sec,
+    mark_out_sec = range_out_sec,
     output_dir = output_dir,
     custom_name = custom_name,
     wav_path = wav_path,
@@ -5913,6 +6111,9 @@ local function handle_get_image_anim_context(payload)
     audio_track_count = a_count,
     playhead_sec = playhead_sec,
     playhead_frame = math.max(0, cur_frame - tl_start_frame),
+    has_mark_in_out = _get_mark_in_out_info(tl, tl_fps, tl_start_frame).has_mark_in_out,
+    mark_in_sec = _get_mark_in_out_info(tl, tl_fps, tl_start_frame).mark_in_sec,
+    mark_out_sec = _get_mark_in_out_info(tl, tl_fps, tl_start_frame).mark_out_sec,
     active_clip = active_clip,
     clips = clips,
   }
@@ -6379,14 +6580,21 @@ local function handle_apply_auto_images(payload)
   end
   pcall(function() tl:SetTrackEnable("video", v_track_idx, true) end)
 
-  -- Optionally clear existing clips on the target video track
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
+  -- Optionally clear existing clips on the target video track (scoped to range when active)
   local removed_prev = 0
   if payload.replaceExisting == true then
     local existing_v = tl:GetItemListInTrack("video", v_track_idx) or {}
-    if #existing_v > 0 then
-      local ok_del, deleted = pcall(function() return tl:DeleteClips(existing_v, false) end)
+    local to_del = {}
+    for _, item in ipairs(existing_v) do
+      if not use_range or _item_overlaps_frame_range(item, range_start_f, range_end_f) then
+        to_del[#to_del + 1] = item
+      end
+    end
+    if #to_del > 0 then
+      local ok_del, deleted = pcall(function() return tl:DeleteClips(to_del, false) end)
       if ok_del and deleted then
-        removed_prev = #existing_v
+        removed_prev = #to_del
       end
     end
   end
@@ -6583,6 +6791,8 @@ local function _run_action(action, payload)
     return handle_get_all_audio_tracks_snapshot(payload)
   elseif action == "get_playhead_info" then
     return handle_get_playhead_info()
+  elseif action == "get_mark_in_out" then
+    return handle_get_mark_in_out(payload)
   elseif action == "get_speed_context" then
     return handle_get_speed_context(payload)
   elseif action == "export_timeline_audio" then
