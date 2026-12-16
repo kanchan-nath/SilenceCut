@@ -206,10 +206,10 @@ class VoiceProcessRequest(BaseModel):
     timeline_fps: float = Field(default=24.0, gt=0.0, le=120.0)
     timeline_start_frame: int = 0
     source_audio_track: int = Field(default=1, ge=1, le=12)
-    track_index: int = Field(default=2, ge=1, le=12)
+    track_index: int = Field(default=1, ge=1, le=12)
     bin_name: str = "SilenceCut_Voice"
     replace_existing: bool = True
-    mute_original_track: bool = True
+    mute_original_track: bool = False
     use_mark_in_out: bool = False
     mark_in_sec: float | None = None
     mark_out_sec: float | None = None
