@@ -50,6 +50,12 @@ import { DynamicZoomPanel } from "./components/DynamicZoomPanel";
 import { FacecamPanel } from "./components/FacecamPanel";
 import { FrameMaskPanel } from "./components/FrameMaskPanel";
 import { ImageAnimPanel } from "./components/ImageAnimPanel";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./components/MarkInOutRangeBar";
 import { MarkingsPanel } from "./components/MarkingsPanel";
 import { MotionGraphicsPanel } from "./components/MotionGraphicsPanel";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
@@ -176,6 +182,10 @@ export default function App() {
 
   // Silence state
   const [silenceParams, setSilenceParams] = useState<SilenceParams>(SHORTS_TIGHT_PARAMS);
+  const [silenceRange, setSilenceRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
+  const [preserveOutsideRange, setPreserveOutsideRange] = useState(true);
+  const [closeGapsVideoTrack, setCloseGapsVideoTrack] = useState(1);
+  const [closeGapsAudioTrack, setCloseGapsAudioTrack] = useState(1);
   const [analysis, setAnalysis] = useState<SilenceAnalyzeResponse | null>(null);
   const [newTimelineName, setNewTimelineName] = useState("");
   const [isAnalyzingSilence, setIsAnalyzingSilence] = useState(false);
@@ -209,6 +219,7 @@ export default function App() {
   const [transcribingStage, setTranscribingStage] = useState("Extracting audio...");
   const [selectedCueIdx, setSelectedCueIdx] = useState(0);
   const [trackIndex, setTrackIndex] = useState(2);
+  const [captionsRange, setCaptionsRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const srtInputRef = useRef<HTMLInputElement | null>(null);
 
   // Selective / Sparse SRT Word-Pop Captions state
@@ -455,6 +466,8 @@ export default function App() {
           asr_model_key: modelKey,
           language: language.trim() || null,
         },
+        ...toRangePayload(silenceRange),
+        preserve_outside_range: preserveOutsideRange,
       });
       setAnalysis(res);
       setNewTimelineName(`${res.timeline_name}_SilenceCut`);
@@ -500,9 +513,15 @@ export default function App() {
   const handleCloseGaps = async () => {
     setErrorMsg(null);
     setSuccessMsg(null);
-    setBusyLabel("Closing empty gaps on V1 + A1 in-place on the active timeline...");
+    setBusyLabel(
+      `Closing empty gaps on V${closeGapsVideoTrack} + A${closeGapsAudioTrack} in-place on the active timeline...`
+    );
     try {
-      const res = await closeTimelineGaps();
+      const res = await closeTimelineGaps({
+        video_track_index: closeGapsVideoTrack,
+        audio_track_index: closeGapsAudioTrack,
+        ...toRangePayload(silenceRange),
+      });
       if (res.already_clean) {
         setSuccessMsg(
           `Timeline "${res.timeline_name}" already has 0 gaps across ${res.clips_total} clip(s).`
@@ -561,6 +580,7 @@ export default function App() {
         low_power_mode: coolCloudSrtMode,
         chunking,
         accuracy: buildAccuracyParams(),
+        ...toRangePayload(captionsRange),
       });
       setWords(res.words);
       setCues(res.cues);
@@ -868,6 +888,7 @@ ZERO CLOUD COST`;
         sfx_track_index: sfxTrackIndex,
         sfx_style: sfxStyle,
         sfx_volume_db: sfxVolumeDb,
+        ...toRangePayload(captionsRange),
       });
       markStepDone("captions");
       const sfxPlaced = Number(res.placed_sfx_clips ?? 0);
@@ -1074,6 +1095,16 @@ ZERO CLOUD COST`;
 
         {/* TAB 1: SILENCE REMOVAL */}
         {tab === "silence" && (
+          <div className="space-y-4">
+          <MarkInOutRangeBar
+            value={silenceRange}
+            onChange={setSilenceRange}
+            label="Silence Removal & Close Gaps Scope"
+            hint="Full Track analyzes the entire timeline. Toggle Mark In / Out to cut silence inside a single selected clip range."
+            showPreserveOutsideToggle
+            preserveOutsideRange={preserveOutsideRange}
+            onPreserveOutsideChange={setPreserveOutsideRange}
+          />
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             {/* Controls Column */}
             <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
@@ -1443,28 +1474,55 @@ ZERO CLOUD COST`;
                 </button>
               </div>
 
-              {/* In-Place Gap Closer after manual take deletions (V1 + linked A1) */}
+              {/* In-Place Gap Closer after manual take deletions (V + linked A) */}
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
                 <div className="min-w-52 flex-1">
                   <div className="text-xs font-semibold text-sky-200">
-                    Close Gaps &amp; Stack Clips (Same Timeline · V1 + A1)
+                    Close Gaps &amp; Stack Clips (Same Timeline · V{closeGapsVideoTrack} + A{closeGapsAudioTrack})
                   </div>
                   <p className="mt-0.5 text-[11px] text-zinc-400">
-                    Deleted repeated or bad takes manually? Click to close all empty spaces and
-                    stack remaining V1 + A1 clips tightly back-to-back in-place.
+                    Deleted repeated or bad takes manually? Close empty spaces on the chosen track
+                    {silenceRange.useMarkInOut ? " inside Mark In / Out" : ""} in-place.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={!bridgeConnected || Boolean(busyLabel)}
-                  onClick={handleCloseGaps}
-                  className="inline-flex items-center gap-2 rounded-lg border border-sky-400/50 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
-                >
-                  <Zap className="h-3.5 w-3.5" />
-                  Close Gaps &amp; Stack Now
-                </button>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label className="flex items-center gap-1 text-zinc-400">
+                    V:
+                    <select
+                      value={closeGapsVideoTrack}
+                      onChange={(e) => setCloseGapsVideoTrack(Number(e.target.value))}
+                      className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-zinc-200"
+                    >
+                      {[1, 2, 3, 4, 5, 6].map((n) => (
+                        <option key={n} value={n}>V{n}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1 text-zinc-400">
+                    A:
+                    <select
+                      value={closeGapsAudioTrack}
+                      onChange={(e) => setCloseGapsAudioTrack(Number(e.target.value))}
+                      className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-zinc-200"
+                    >
+                      {[1, 2, 3, 4, 5, 6].map((n) => (
+                        <option key={n} value={n}>A{n}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={!bridgeConnected || Boolean(busyLabel)}
+                    onClick={handleCloseGaps}
+                    className="inline-flex items-center gap-2 rounded-lg border border-sky-400/50 bg-sky-500/15 px-4 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+                  >
+                    <Zap className="h-3.5 w-3.5" />
+                    Close Gaps &amp; Stack Now
+                  </button>
+                </div>
               </div>
             </section>
+          </div>
           </div>
         )}
 
@@ -1479,6 +1537,12 @@ ZERO CLOUD COST`;
         {/* TAB 3: POP-UP CAPTIONS */}
         {tab === "captions" && (
           <div className="space-y-4">
+            <MarkInOutRangeBar
+              value={captionsRange}
+              onChange={setCaptionsRange}
+              label="Captions Timeline Range Scope"
+              hint="Full Track transcribes & places all captions. Toggle Mark In / Out to transcribe & place only inside your selected range (absolute timeline timestamps preserved)."
+            />
             {/* Caption Workflow Mode Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3">
               <div className="flex flex-wrap items-center gap-2">
