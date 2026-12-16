@@ -123,6 +123,9 @@ export interface BgmPlanRequest {
   timeline_fps: number;
   timeline_start_frame: number;
   clamp_to_timeline?: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface BgmPlanResponse {
@@ -159,6 +162,9 @@ export interface BgmRenderRequest {
   clamp_to_timeline?: boolean;
   build_preview_mix: boolean;
   dispatch_to_resolve: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface BgmRenderResponse {
@@ -241,6 +247,9 @@ export interface BgmDirectRequest {
   preset?: BgmPreset;
   use_local_llm?: boolean;
   clamp_to_timeline?: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface BgmDirectResponse {
@@ -287,6 +296,9 @@ export interface BgmMultiCueRenderRequest {
   clamp_to_timeline?: boolean;
   build_preview_mix: boolean;
   dispatch_to_resolve: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface BgmMultiCueRenderResponse {
