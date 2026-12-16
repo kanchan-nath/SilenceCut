@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from app.bridge.manager import (
@@ -47,6 +47,7 @@ from app.core.image_anim_schemas import (
     ImageAnimUndoResponse,
 )
 from app.core.media_storage import find_job_media_file, get_project_media_dir
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 from app.core.sfx_library import (
     load_sfx_catalog,
     render_leveled_sfx_clip,
@@ -187,7 +188,11 @@ async def stream_sfx_preview(asset_id: str) -> FileResponse:
 
 
 @router.get("/context", response_model=ImageAnimContextResponse)
-async def get_image_anim_context() -> ImageAnimContextResponse:
+async def get_image_anim_context(
+    use_mark_in_out: bool = Query(default=False),
+    mark_in_sec: float | None = Query(default=None),
+    mark_out_sec: float | None = Query(default=None),
+) -> ImageAnimContextResponse:
     """Inspect active Resolve timeline, detect clip under playhead, and list all overlay clips."""
     if not bridge_manager.is_connected():
         return ImageAnimContextResponse(connected=False)
@@ -201,7 +206,19 @@ async def get_image_anim_context() -> ImageAnimContextResponse:
 
     tl_fps = float(snap.get("timeline_fps") or 24.0)
     timeline_name = str(snap.get("timeline_name") or "")
+    snap_has_mark = bool(snap.get("has_mark_in_out"))
+    snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+    try:
+        r_in, r_out = resolve_effective_range(
+            use_mark_in_out, mark_in_sec, mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     clips = [_parse_clip_info(raw, tl_fps) for raw in (snap.get("clips") or [])]
+    if r_in is not None and r_out is not None:
+        clips = filter_items_by_range(clips, r_in, r_out, start_key="tl_start", end_key="tl_end")
 
     active_clip: ImageAnimClipInfo | None = None
     if isinstance(snap.get("active_clip"), dict):
@@ -229,6 +246,9 @@ async def get_image_anim_context() -> ImageAnimContextResponse:
         audio_track_count=max(1, int(snap.get("audio_track_count") or 1)),
         playhead_sec=round(max(0.0, float(snap.get("playhead_sec") or 0.0)), 3),
         playhead_frame=int(snap.get("playhead_frame") or 0),
+        has_mark_in_out=snap_has_mark,
+        mark_in_sec=float(snap_mark_in) if snap_mark_in is not None else None,
+        mark_out_sec=float(snap_mark_out) if snap_mark_out is not None else None,
         active_clip=active_clip,
         clips=clips,
         undo_available=undo_avail,
@@ -590,14 +610,26 @@ async def undo_image_anim(payload: ImageAnimUndoRequest) -> ImageAnimUndoRespons
 async def apply_image_anim_batch(
     payload: ImageAnimBatchApplyRequest,
 ) -> ImageAnimBatchApplyResponse:
-    """Apply a rotating cycle of animation presets + auto-synced SFX to all clips on a video track."""
+    """Apply a rotating cycle of animation presets + auto-synced SFX to clips on a video track (or Mark In/Out)."""
     snap = await _fetch_resolve_context()
     tl_fps = float(snap.get("timeline_fps") or 24.0)
+    snap_has_mark = bool(snap.get("has_mark_in_out"))
+    snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out, payload.mark_in_sec, payload.mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     track_clips = [
         _parse_clip_info(raw, tl_fps)
         for raw in (snap.get("clips") or [])
         if int(raw.get("track_index") or 0) == payload.track_index
     ]
+    if r_in is not None and r_out is not None:
+        track_clips = filter_items_by_range(track_clips, r_in, r_out, start_key="tl_start", end_key="tl_end")
     track_clips.sort(key=lambda c: (c.tl_start_frame, c.clip_index))
 
     if not track_clips:
@@ -680,15 +712,27 @@ async def apply_image_anim_batch(
 async def remove_image_anim_batch(
     payload: ImageAnimBatchRemoveRequest,
 ) -> ImageAnimBatchRemoveResponse:
-    """Remove SilenceCut Image Animation + linked SFX from every clip on a video track."""
+    """Remove SilenceCut Image Animation + linked SFX from clips on a video track (or Mark In/Out)."""
     snap = await _fetch_resolve_context()
     tl_fps = float(snap.get("timeline_fps") or 24.0)
     timeline_name = str(snap.get("timeline_name") or "")
+    snap_has_mark = bool(snap.get("has_mark_in_out"))
+    snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out, payload.mark_in_sec, payload.mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     track_clips = [
         _parse_clip_info(raw, tl_fps)
         for raw in (snap.get("clips") or [])
         if int(raw.get("track_index") or 0) == payload.track_index
     ]
+    if r_in is not None and r_out is not None:
+        track_clips = filter_items_by_range(track_clips, r_in, r_out, start_key="tl_start", end_key="tl_end")
     track_clips.sort(key=lambda c: (c.tl_start_frame, c.clip_index))
 
     if not track_clips:
