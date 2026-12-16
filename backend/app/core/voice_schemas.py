@@ -172,9 +172,15 @@ class VoiceSourceResponse(BaseModel):
     clip_count: int = 1
     source_audio_track: int | None = None
     audio_track_count: int | None = None
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 class VoiceExtractRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     source_mode: Literal["resolve_timeline", "file"] = "resolve_timeline"
     file_path: str | None = None
     job_id: str | None = None
@@ -204,6 +210,9 @@ class VoiceProcessRequest(BaseModel):
     bin_name: str = "SilenceCut_Voice"
     replace_existing: bool = True
     mute_original_track: bool = True
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     dispatch_to_resolve: bool = False
 
 
