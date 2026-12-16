@@ -23,6 +23,7 @@ from app.core.broll_engine import (
     scan_broll_folder,
 )
 from app.core.media_storage import get_project_media_dir
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 from app.core.broll_schemas import (
     BrollApplyRequest,
     BrollApplyResponse,
@@ -181,8 +182,15 @@ async def upload_videos(files: list[UploadFile] = File(...)) -> BrollFolderScanR
 @router.post("/match", response_model=BrollMatchResponse)
 async def match_manifest_to_videos(payload: BrollMatchRequest) -> BrollMatchResponse:
     """Match parsed B-roll manifest entries against local video assets."""
+    clips = list(payload.clips)
+    if payload.use_mark_in_out:
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        clips = filter_items_by_range(clips, r_in, r_out, start_key="start_sec", end_key="end_sec", mode="start_in_range")
     return match_broll_clips(
-        payload.clips,
+        clips,
         payload.videos,
         allow_order_fallback=payload.allow_order_fallback,
         trim_to_end=payload.trim_to_end,
@@ -206,7 +214,27 @@ async def preview_local_video(path: str = Query(..., min_length=1)) -> FileRespo
 @router.post("/apply", response_model=BrollApplyResponse)
 async def apply_broll_to_resolve(payload: BrollApplyRequest) -> BrollApplyResponse:
     """Import matched B-roll clips into Resolve MediaPool and place them at exact timestamps."""
-    missing = [c.file_path for c in payload.clips if not Path(c.file_path).is_file()]
+    r_in, r_out = None, None
+    if payload.use_mark_in_out:
+        snap_in, snap_out = None, None
+        if (payload.mark_in_sec is None or payload.mark_out_sec is None) and bridge_manager.is_connected():
+            try:
+                mk = await bridge_manager.execute_command("get_mark_in_out", {})
+                if mk.get("has_mark_in_out"):
+                    snap_in = mk.get("mark_in_sec")
+                    snap_out = mk.get("mark_out_sec")
+            except (BridgeUnavailableError, BridgeExecutionError):
+                pass
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    target_clips = list(payload.clips)
+    if r_in is not None and r_out is not None:
+        target_clips = filter_items_by_range(target_clips, r_in, r_out, start_key="start_sec", end_key="start_sec", mode="start_in_range")
+
+    missing = [c.file_path for c in target_clips if not Path(c.file_path).is_file()]
     if missing:
         raise HTTPException(
             status_code=400,
@@ -227,7 +255,7 @@ async def apply_broll_to_resolve(payload: BrollApplyRequest) -> BrollApplyRespon
             "style": clip.style,
             "spokenCue": clip.spoken_cue,
         }
-        for clip in sorted(payload.clips, key=lambda c: (c.start_sec, c.id))
+        for clip in sorted(target_clips, key=lambda c: (c.start_sec, c.id))
     ]
 
     resolve_payload = {
@@ -238,6 +266,9 @@ async def apply_broll_to_resolve(payload: BrollApplyRequest) -> BrollApplyRespon
         "includeAudio": include_audio,
         "addMarkers": payload.add_markers,
         "replaceExisting": payload.replace_existing,
+        "useMarkInOut": payload.use_mark_in_out,
+        "markInSec": r_in,
+        "markOutSec": r_out,
         "clips": clips_out,
     }
 
