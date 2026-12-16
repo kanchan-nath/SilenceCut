@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import shutil
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -32,6 +35,8 @@ from app.core.screen_focus_schemas import (
     ScreenFocusRemoveRequest,
     ScreenFocusRemoveResponse,
     ScreenFocusUploadResponse,
+    ScreenFocusVideoPreviewRequest,
+    ScreenFocusVideoPreviewResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,6 +114,7 @@ async def get_screen_focus_context(
                 file_path=str(raw.get("file_path", "")),
                 tl_start=tl_start,
                 tl_end=tl_end,
+                source_start_sec=float(raw.get("source_start_sec", 0.0) or 0.0),
                 duration_sec=max(0.0, tl_end - tl_start),
                 in_marked_range=bool(raw.get("in_marked_range", True)),
                 has_screen_focus=bool(raw.get("has_screen_focus", False)),
@@ -254,6 +260,126 @@ async def extract_screen_focus_preview(req: ScreenFocusPreviewRequest) -> Screen
     )
 
 
+@router.post("/preview-video", response_model=ScreenFocusVideoPreviewResponse)
+async def extract_screen_focus_video_preview(
+    req: ScreenFocusVideoPreviewRequest,
+) -> ScreenFocusVideoPreviewResponse:
+    """Extract the exact marked clip segment as a fast, video-only (no audio) MP4 for scrubbing in SilenceCut."""
+    if not bridge_manager.is_connected():
+        raise HTTPException(status_code=503, detail="DaVinci Resolve bridge is not connected.")
+
+    try:
+        snap = await bridge_manager.execute_command(
+            "get_screen_focus_context",
+            {"track_index": req.track_index, "audio_track_index": 3},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Resolve bridge error: {exc}") from exc
+
+    tl_w = int(snap.get("timeline_width", 1920) or 1920)
+    tl_h = int(snap.get("timeline_height", 1080) or 1080)
+    fps = float(snap.get("timeline_fps", 24.0) or 24.0)
+    has_mark = bool(snap.get("has_mark_in_out", False))
+    mark_in = float(snap["mark_in_sec"]) if snap.get("mark_in_sec") is not None else None
+    mark_out = float(snap["mark_out_sec"]) if snap.get("mark_out_sec") is not None else None
+
+    raw_items: list[dict[str, Any]] = [c for c in (snap.get("items") or []) if isinstance(c, dict)]
+    if not raw_items:
+        raise HTTPException(status_code=404, detail=f"No video clips found on Track V{req.track_index}.")
+
+    chosen = None
+    if req.clip_index is not None:
+        chosen = next((c for c in raw_items if int(c.get("clip_index", -1)) == req.clip_index), None)
+    if chosen is None and req.use_mark_in_out and has_mark:
+        chosen = next((c for c in raw_items if bool(c.get("in_marked_range", False))), None)
+    if chosen is None:
+        chosen = raw_items[0]
+
+    src_path = Path(str(chosen.get("file_path", "")).strip())
+    if not str(src_path) or not src_path.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail="Selected clip has no local video file path on disk. Use Pull Live Frame for generators or compound clips.",
+        )
+
+    c_start = float(chosen.get("tl_start", 0.0))
+    c_end = float(chosen.get("tl_end", c_start + 1.0))
+    source_start = max(0.0, float(chosen.get("source_start_sec", 0.0) or 0.0))
+
+    if req.use_mark_in_out and has_mark and mark_in is not None and mark_out is not None and mark_out > mark_in:
+        eff_in = max(c_start, mark_in)
+        eff_out = min(c_end, mark_out)
+        if eff_out <= eff_in:
+            eff_in, eff_out = c_start, c_end
+    else:
+        eff_in, eff_out = c_start, c_end
+
+    seg_dur = max(0.25, eff_out - eff_in)
+    src_seek_sec = max(0.0, source_start + max(0.0, eff_in - c_start))
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        raise HTTPException(status_code=500, detail="ffmpeg is not installed on this Mac.")
+
+    previews_dir = _sf_media_dir() / "previews"
+    previews_dir.mkdir(parents=True, exist_ok=True)
+    job_id = uuid.uuid4().hex[:10]
+    vid_name = f"sf_vid_{job_id}.mp4"
+    out_path = previews_dir / vid_name
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-ss",
+        f"{src_seek_sec:.4f}",
+        "-i",
+        str(src_path),
+        "-t",
+        f"{seg_dur:.4f}",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "scale='min(1280,iw)':-2",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Video preview extraction failed: {exc}") from exc
+
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_tail = (proc.stderr or "")[-300:]
+        raise HTTPException(status_code=500, detail=f"FFmpeg video preview failed: {err_tail}")
+
+    cache_v = int(time.time() * 1000)
+    return ScreenFocusVideoPreviewResponse(
+        job_id=job_id,
+        timeline_width=tl_w,
+        timeline_height=tl_h,
+        fps=fps,
+        duration_sec=round(seg_dur, 3),
+        segment_start_sec=round(eff_in, 3),
+        segment_end_sec=round(eff_out, 3),
+        clip_name=str(chosen.get("name", f"Clip V{req.track_index}")),
+        video_url=f"/api/screen-focus/asset/previews/{vid_name}?v={cache_v}",
+    )
+
+
 @router.get("/asset/{folder}/{filename}")
 async def stream_screen_focus_asset(folder: str, filename: str) -> FileResponse:
     if folder not in ("uploads", "previews"):
@@ -263,7 +389,14 @@ async def stream_screen_focus_asset(folder: str, filename: str) -> FileResponse:
     if not target.is_file():
         raise HTTPException(status_code=404, detail="Screen Focus asset not found.")
     ext = target.suffix.lower()
-    mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+    if ext == ".mp4":
+        mime = "video/mp4"
+    elif ext == ".png":
+        mime = "image/png"
+    elif ext == ".webp":
+        mime = "image/webp"
+    else:
+        mime = "image/jpeg"
     return FileResponse(
         path=str(target),
         media_type=mime,
