@@ -7211,7 +7211,10 @@ local function handle_apply_screen_focus(payload)
         if not upstream_out then upstream_out = media_in:FindMainOutput(1) end
         local current_out = upstream_out
 
-        if emphasis_mode == "spotlight_dim" then
+        local has_spotlight = (payload.hasSpotlight == true) or (payload.hasSpotlight == nil and emphasis_mode == "spotlight_dim")
+        local has_highlight = (payload.hasHighlight == true) or (payload.hasHighlight == nil and emphasis_mode == "highlight_box")
+
+        if has_spotlight then
           local dim_bg = comp:AddTool("Background", -32768, -32768)
           local spot_mask = comp:AddTool("RectangleMask", -32768, -32768)
           local dim_merge = comp:AddTool("Merge", -32768, -32768)
@@ -7227,11 +7230,23 @@ local function handle_apply_screen_focus(payload)
             pcall(function() dim_bg:SetInput("TopLeftRed", 0.0) end)
             pcall(function() dim_bg:SetInput("TopLeftGreen", 0.0) end)
             pcall(function() dim_bg:SetInput("TopLeftBlue", 0.0) end)
-            _set_smooth_spline_keyframes(comp, dim_bg, "TopLeftAlpha", kfs.emphasis_keyframes, active_start)
+            _set_smooth_spline_keyframes(comp, dim_bg, "TopLeftAlpha", kfs.spotlight_keyframes or kfs.emphasis_keyframes, active_start)
 
-            pcall(function() spot_mask:SetInput("Width", focus_box_w) end)
-            pcall(function() spot_mask:SetInput("Height", focus_box_h) end)
-            pcall(function() spot_mask:SetInput("CornerRadius", focus_box_r) end)
+            if type(kfs.width_keyframes) == "table" and #kfs.width_keyframes > 0 then
+              _set_smooth_spline_keyframes(comp, spot_mask, "Width", kfs.width_keyframes, active_start)
+            else
+              pcall(function() spot_mask:SetInput("Width", focus_box_w) end)
+            end
+            if type(kfs.height_keyframes) == "table" and #kfs.height_keyframes > 0 then
+              _set_smooth_spline_keyframes(comp, spot_mask, "Height", kfs.height_keyframes, active_start)
+            else
+              pcall(function() spot_mask:SetInput("Height", focus_box_h) end)
+            end
+            if type(kfs.corner_radius_keyframes) == "table" and #kfs.corner_radius_keyframes > 0 then
+              _set_smooth_spline_keyframes(comp, spot_mask, "CornerRadius", kfs.corner_radius_keyframes, active_start)
+            else
+              pcall(function() spot_mask:SetInput("CornerRadius", focus_box_r) end)
+            end
             pcall(function() spot_mask:SetInput("SoftEdge", 0.014) end)
             pcall(function() spot_mask:SetInput("Invert", 1) end)
             _set_smooth_xy_keyframes(comp, spot_mask, "Center", kfs.focus_keyframes, active_start)
@@ -7243,7 +7258,9 @@ local function handle_apply_screen_focus(payload)
             if dm_mask then dm_mask:ConnectTo(spot_mask:FindMainOutput(1)) end
             current_out = dim_merge:FindMainOutput(1)
           end
-        elseif emphasis_mode == "highlight_box" then
+        end
+
+        if has_highlight then
           local b_bg = comp:AddTool("Background", -32768, -32768)
           local b_mask = comp:AddTool("RectangleMask", -32768, -32768)
           local b_merge = comp:AddTool("Merge", -32768, -32768)
@@ -7259,11 +7276,23 @@ local function handle_apply_screen_focus(payload)
             pcall(function() b_bg:SetInput("TopLeftRed", tonumber(highlight_rgb[1]) or 0.96) end)
             pcall(function() b_bg:SetInput("TopLeftGreen", tonumber(highlight_rgb[2]) or 0.62) end)
             pcall(function() b_bg:SetInput("TopLeftBlue", tonumber(highlight_rgb[3]) or 0.04) end)
-            _set_smooth_spline_keyframes(comp, b_bg, "TopLeftAlpha", kfs.emphasis_keyframes, active_start)
+            _set_smooth_spline_keyframes(comp, b_bg, "TopLeftAlpha", kfs.highlight_keyframes or kfs.emphasis_keyframes, active_start)
 
-            pcall(function() b_mask:SetInput("Width", focus_box_w) end)
-            pcall(function() b_mask:SetInput("Height", focus_box_h) end)
-            pcall(function() b_mask:SetInput("CornerRadius", focus_box_r) end)
+            if type(kfs.width_keyframes) == "table" and #kfs.width_keyframes > 0 then
+              _set_smooth_spline_keyframes(comp, b_mask, "Width", kfs.width_keyframes, active_start)
+            else
+              pcall(function() b_mask:SetInput("Width", focus_box_w) end)
+            end
+            if type(kfs.height_keyframes) == "table" and #kfs.height_keyframes > 0 then
+              _set_smooth_spline_keyframes(comp, b_mask, "Height", kfs.height_keyframes, active_start)
+            else
+              pcall(function() b_mask:SetInput("Height", focus_box_h) end)
+            end
+            if type(kfs.corner_radius_keyframes) == "table" and #kfs.corner_radius_keyframes > 0 then
+              _set_smooth_spline_keyframes(comp, b_mask, "CornerRadius", kfs.corner_radius_keyframes, active_start)
+            else
+              pcall(function() b_mask:SetInput("CornerRadius", focus_box_r) end)
+            end
             pcall(function() b_mask:SetInput("Solid", 0) end)
             pcall(function() b_mask:SetInput("BorderWidth", highlight_bw) end)
             pcall(function() b_mask:SetInput("SoftEdge", 0.001) end)
