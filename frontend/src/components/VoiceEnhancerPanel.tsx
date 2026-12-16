@@ -33,6 +33,12 @@ import {
   type VoiceSourceResponse,
 } from "../voiceApi";
 import { GraphicEq10Band } from "./GraphicEq10Band";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface VoiceEnhancerPanelProps {
   sourceMode: "resolve_timeline" | "file";
@@ -118,6 +124,7 @@ export function VoiceEnhancerPanel({
 
   // Source track & Resolve export controls
   const [sourceAudioTrack, setSourceAudioTrack] = useState<number>(1);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [detectedAudioTracks, setDetectedAudioTracks] = useState<number>(6);
   const [trackIndex, setTrackIndex] = useState<number>(2);
   const [muteOriginalTrack, setMuteOriginalTrack] = useState<boolean>(true);
@@ -228,6 +235,7 @@ export function VoiceEnhancerPanel({
         source_mode: sourceMode,
         file_path: sourceMode === "file" ? filePath.trim() : null,
         source_audio_track: sourceAudioTrack,
+        ...toRangePayload(range),
       });
       setSource(res);
       setResult(null);
@@ -288,6 +296,7 @@ export function VoiceEnhancerPanel({
           replace_existing: replaceExisting,
           mute_original_track: muteOriginalTrack,
           dispatch_to_resolve: false,
+          ...toRangePayload(range),
         });
         setResult(proc);
         setCacheBust(Date.now());
@@ -331,6 +340,7 @@ export function VoiceEnhancerPanel({
         replace_existing: replaceExisting,
         mute_original_track: muteOriginalTrack,
         dispatch_to_resolve: dispatchToResolve,
+        ...toRangePayload(range),
       });
       setResult(res);
       setCacheBust(Date.now());
@@ -389,6 +399,13 @@ export function VoiceEnhancerPanel({
             48 kHz · 24-bit
           </span>
         </div>
+
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track enhances the entire voice track; switch to Mark In / Out for a single clip range."
+        />
 
         {/* Source Track Selector & Loader */}
         <div className="space-y-2">
