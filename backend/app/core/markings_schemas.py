@@ -79,6 +79,9 @@ class MarkingRenderRequest(BaseModel):
     dispatch_to_resolve: bool = False
     video_track_index: int = Field(default=3, ge=1, le=12)
     audio_track_index: int = Field(default=3, ge=1, le=12)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     bin_name: str = "SilenceCut_Markings"
     timeline_fps: float = Field(default=24.0, gt=0.0, le=120.0)
 
@@ -130,3 +133,7 @@ class PlayheadInfoResponse(BaseModel):
     timecode: str = "01:00:00:00"
     video_track_count: int = 1
     audio_track_count: int = 1
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
+    mark_duration_sec: float | None = None
