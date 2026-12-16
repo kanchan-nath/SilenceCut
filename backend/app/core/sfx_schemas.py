@@ -110,6 +110,9 @@ class SfxCue(BaseModel):
 
 
 class SfxPlanRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Inputs for generating a synchronized, guardrail-filtered SFX plan."""
 
     words: list[WordTimestampInput] = Field(default_factory=list)
@@ -137,6 +140,9 @@ class SfxPlanResponse(BaseModel):
 
 
 class SfxRenderRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Render pre-leveled SFX WAVs for a job and build the Resolve bridge payload."""
 
     job_id: str = Field(min_length=1)
