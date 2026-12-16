@@ -22,6 +22,8 @@ export interface HealthResponse {
   status: string;
   service: string;
   version: string;
+  version_updated_at?: string;
+  version_summary?: string;
   busy: boolean;
   system: SystemHealth;
   bridge: BridgeStatus;
