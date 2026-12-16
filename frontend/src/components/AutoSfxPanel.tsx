@@ -141,7 +141,7 @@ export function AutoSfxPanel({
     if (!targetFile && sourceMode === "resolve_timeline" && bridgeConnected) {
       onBusyChange("Reading active Resolve timeline media path...");
       try {
-        const ctx = await fetchResolveSfxContext(toRangePayload(range));
+        const ctx = await fetchResolveSfxContext(1, toRangePayload(range));
         targetFile = ctx.file_paths[0] || "";
       } catch {
         // Handled below if still empty
@@ -203,7 +203,7 @@ export function AutoSfxPanel({
           cutBoundaries.push(Number(cursor.toFixed(3)));
         }
       } else if (sourceMode === "resolve_timeline" && bridgeConnected) {
-        const ctx = await fetchResolveSfxContext(toRangePayload(range));
+        const ctx = await fetchResolveSfxContext(1, toRangePayload(range));
         cutBoundaries = ctx.cut_boundaries_sec;
         speechIntervals = ctx.speech_intervals;
         if (typeof ctx.timeline_start_frame === "number") {
