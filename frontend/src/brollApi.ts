@@ -104,6 +104,9 @@ export interface BrollApplyRequest {
   timeline_fps: number;
   add_markers: boolean;
   replace_existing: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface BrollApplyResponse {
@@ -177,6 +180,9 @@ export function matchBrollPlan(payload: {
   trim_to_end: boolean;
   prevent_overlap: boolean;
   manual_overrides: Record<string, string>;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<BrollMatchResponse> {
   return requestJson<BrollMatchResponse>("/api/broll/match", {
     method: "POST",
