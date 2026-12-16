@@ -69,6 +69,7 @@ import {
   WorkflowStepper,
   type TabId,
 } from "./components/WorkflowStepper";
+import versionMeta from "../../version.json";
 import { applyCorrectedSrtToCues, exportCuesToSrt } from "./srtUtils";
 import type {
   AccuracyPipelineParams,
@@ -238,6 +239,7 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [showCleanModal, setShowCleanModal] = useState(false);
+  const [showVersionInfo, setShowVersionInfo] = useState(false);
 
   const healthPollInFlightRef = useRef(false);
 
@@ -1041,6 +1043,57 @@ ZERO CLOUD COST`;
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
+            {/* Top-Corner Version Badge (Green = UI & Backend synced, Yellow = Backend needs restart) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowVersionInfo((prev) => !prev)}
+                title={`SilenceCut v${versionMeta.version} (${versionMeta.updated_at}) — ${versionMeta.summary}`}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-xs font-semibold transition ${
+                  health?.version === versionMeta.version
+                    ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                    : "border-amber-400/50 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    health?.version === versionMeta.version
+                      ? "bg-emerald-400"
+                      : "animate-pulse bg-amber-400"
+                  }`}
+                />
+                v{versionMeta.version}
+              </button>
+              {showVersionInfo && (
+                <div className="absolute right-0 top-10 z-30 w-72 rounded-xl border border-zinc-800 bg-zinc-950/95 p-3 text-xs shadow-2xl backdrop-blur">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-white">
+                      SilenceCut v{versionMeta.version}
+                    </span>
+                    <span className="text-[11px] text-zinc-400">{versionMeta.updated_at}</span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-300">
+                    {versionMeta.summary}
+                  </p>
+                  <div className="mt-2 flex items-center justify-between border-t border-zinc-800 pt-2 text-[11px]">
+                    <span className="text-zinc-400">Backend API</span>
+                    <span
+                      className={`font-mono font-semibold ${
+                        health?.version === versionMeta.version
+                          ? "text-emerald-400"
+                          : "text-amber-300"
+                      }`}
+                    >
+                      {health
+                        ? health.version === versionMeta.version
+                          ? `v${health.version} (Synced)`
+                          : `v${health.version} (Restart needed)`
+                        : "Connecting..."}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -1063,11 +1116,11 @@ ZERO CLOUD COST`;
         />
 
         {/* Outdated Backend Guard */}
-        {health && health.version !== "2.2.0" && (
+        {health && health.version !== versionMeta.version && (
           <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-sm text-amber-200">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            Backend is still running v{health.version}. Restart the SilenceCut backend process to
-            enable v2.2.0 3-Stage Accuracy Pipeline &amp; Local AI Proofread.
+            Backend is still running v{health.version} while the UI is on v{versionMeta.version}.
+            Restart the SilenceCut backend process to activate the latest changes.
           </div>
         )}
 
