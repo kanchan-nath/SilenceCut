@@ -26,6 +26,12 @@ import {
   type SfxPlannerProvider,
   type VisualCue,
 } from "../sfxApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 import type { SilenceAnalyzeResponse, WordTiming } from "../types";
 
 interface AutoSfxPanelProps {
@@ -84,6 +90,7 @@ export function AutoSfxPanel({
   const [plannedCues, setPlannedCues] = useState<SfxCue[]>([]);
   const [providerUsed, setProviderUsed] = useState<string | null>(null);
   const [timelineStartFrame, setTimelineStartFrame] = useState<number>(() => Math.round(3600 * fps));
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [playingAssetId, setPlayingAssetId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -134,7 +141,7 @@ export function AutoSfxPanel({
     if (!targetFile && sourceMode === "resolve_timeline" && bridgeConnected) {
       onBusyChange("Reading active Resolve timeline media path...");
       try {
-        const ctx = await fetchResolveSfxContext();
+        const ctx = await fetchResolveSfxContext(toRangePayload(range));
         targetFile = ctx.file_paths[0] || "";
       } catch {
         // Handled below if still empty
@@ -196,7 +203,7 @@ export function AutoSfxPanel({
           cutBoundaries.push(Number(cursor.toFixed(3)));
         }
       } else if (sourceMode === "resolve_timeline" && bridgeConnected) {
-        const ctx = await fetchResolveSfxContext();
+        const ctx = await fetchResolveSfxContext(toRangePayload(range));
         cutBoundaries = ctx.cut_boundaries_sec;
         speechIntervals = ctx.speech_intervals;
         if (typeof ctx.timeline_start_frame === "number") {
@@ -230,6 +237,7 @@ export function AutoSfxPanel({
         global_gain_offset_db: globalGainOffsetDb,
         provider,
         model: null,
+        ...toRangePayload(range),
       });
 
       setPlannedCues(res.cues);
@@ -313,6 +321,7 @@ export function AutoSfxPanel({
         global_gain_offset_db: globalGainOffsetDb,
         bin_name: "SilenceCut_SFX",
         dispatch_to_resolve: dispatchToResolve,
+        ...toRangePayload(range),
       });
       setPlannedCues(res.cues);
       if (res.dispatched) {
@@ -354,6 +363,13 @@ export function AutoSfxPanel({
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* Left Controls Column */}
       <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track plans SFX across the whole timeline; toggle Mark In / Out to scope SFX to a range."
+        />
+
         {/* Library Status */}
         <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
           <div className="flex items-center justify-between">
