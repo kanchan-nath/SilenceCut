@@ -24,6 +24,12 @@ import {
   type BgmRenderResponse,
   type BgmUploadResponse,
 } from "../bgmApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 import { fetchResolveSfxContext } from "../sfxApi";
 import type { SilenceAnalyzeResponse } from "../types";
 import { BgmSceneDirectorPanel } from "./BgmSceneDirectorPanel";
@@ -146,6 +152,7 @@ export function AutoBgmPanel({
   onRefreshHealth,
 }: AutoBgmPanelProps) {
   const [bgmMode, setBgmMode] = useState<"director" | "single">("director");
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [uploaded, setUploaded] = useState<BgmUploadResponse | null>(null);
   const [plan, setPlan] = useState<BgmPlanResponse | null>(null);
   const [renderRes, setRenderRes] = useState<BgmRenderResponse | null>(null);
@@ -408,6 +415,7 @@ export function AutoBgmPanel({
         settings,
         timeline_fps: fps,
         timeline_start_frame: timelineStartFrame,
+        ...toRangePayload(range),
       });
       setPlan(res);
       setRenderRes(null);
@@ -446,6 +454,7 @@ export function AutoBgmPanel({
         bin_name: "SilenceCut_BGM",
         replace_existing: replaceExisting,
         add_markers: addMarkers,
+        ...toRangePayload(range),
         markers: plan.markers,
         build_preview_mix: true,
         dispatch_to_resolve: dispatchToResolve,
@@ -480,6 +489,12 @@ export function AutoBgmPanel({
 
   return (
     <div className="space-y-4">
+      <MarkInOutRangeBar
+        value={range}
+        onChange={setRange}
+        label="BGM Timeline Range Scope"
+        hint="Full Track scores the entire timeline; toggle Mark In / Out to score & place BGM only inside your selected range."
+      />
       {/* Mode Switcher: AI Scene Director vs Single Track Upload */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-2.5">
         <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-xs">
