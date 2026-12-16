@@ -110,6 +110,7 @@ class FrameMaskContextResponse(BaseModel):
     clips: list[FrameMaskClipInfo] = Field(default_factory=list)
     bg_clip_name: str | None = None
     bg_clip_file_path: str | None = None
+    auto_restored_clips: int = 0
 
 
 class FrameMaskPreviewRequest(BaseModel):
@@ -153,6 +154,7 @@ class FrameMaskApplyResponse(BaseModel):
     applied_clips: int
     skipped_clips: int
     scoped_to_mark_in_out: bool
+    project_saved: bool | None = None
     bridge_result: dict[str, Any] = Field(default_factory=dict)
     message: str
 
@@ -169,5 +171,6 @@ class FrameMaskRemoveRequest(BaseModel):
 class FrameMaskRemoveResponse(BaseModel):
     track_index: int
     removed_clips: int
+    project_saved: bool | None = None
     bridge_result: dict[str, Any] = Field(default_factory=dict)
     message: str
