@@ -99,6 +99,19 @@ def build_ffmpeg_facecam_filter_chain(
     return ",".join(filters)
 
 
+def _build_crop_and_scale_vf(
+    crop_region: FacecamCropRegion | None,
+    max_width: int = 960,
+) -> str:
+    scale_vf = f"scale='min({max_width},iw)':-2"
+    if crop_region is None:
+        return scale_vf
+    c = crop_region.clamped()
+    if c.is_full_frame():
+        return scale_vf
+    return f"crop=iw*{c.w:.5f}:ih*{c.h:.5f}:iw*{c.x:.5f}:ih*{c.y:.5f},{scale_vf}"
+
+
 def render_before_after_preview(
     video_path: Path,
     sample_sec: float,
@@ -106,8 +119,10 @@ def render_before_after_preview(
     enhanced_out: Path,
     filter_chain: str,
     max_width: int = 960,
+    crop_region: FacecamCropRegion | None = None,
+    full_raw_out: Path | None = None,
 ) -> tuple[Path, Path]:
-    """Render raw and enhanced JPEG preview frames at sample_sec (< 250ms)."""
+    """Render raw and enhanced JPEG preview frames at sample_sec (< 250ms), with optional ROI crop."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("ffmpeg not found in PATH.")
@@ -115,9 +130,10 @@ def render_before_after_preview(
         raise FileNotFoundError(f"Video file not found: {video_path}")
 
     raw_out.parent.mkdir(parents=True, exist_ok=True)
-    scale_vf = f"scale='min({max_width},iw)':-2"
+    full_scale_vf = f"scale='min({max_width},iw)':-2"
+    crop_scale_vf = _build_crop_and_scale_vf(crop_region, max_width=max_width)
 
-    # Raw frame
+    # Raw frame (cropped to selected FaceCam ROI when specified)
     res_raw = subprocess.run(
         [
             ffmpeg_bin,
@@ -132,7 +148,7 @@ def render_before_after_preview(
             "-frames:v",
             "1",
             "-vf",
-            scale_vf,
+            crop_scale_vf,
             "-q:v",
             "3",
             str(raw_out),
@@ -146,8 +162,42 @@ def render_before_after_preview(
     if res_raw.returncode != 0 or not raw_out.is_file():
         raise RuntimeError(f"Failed to render raw preview frame: {res_raw.stderr.strip()}")
 
-    # Enhanced frame (strip temporal hqdn3d on single-frame preview? hqdn3d works fine on 1 frame spatially!)
-    enh_vf = f"{scale_vf},{filter_chain}" if filter_chain else scale_vf
+    # Full uncropped raw frame for interactive FaceCam ROI drag-box UI
+    if full_raw_out is not None:
+        full_raw_out.parent.mkdir(parents=True, exist_ok=True)
+        if crop_region is None or crop_region.clamped().is_full_frame():
+            shutil.copyfile(raw_out, full_raw_out)
+        else:
+            res_full = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{max(0.0, sample_sec):.3f}",
+                    "-i",
+                    str(video_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    full_scale_vf,
+                    "-q:v",
+                    "3",
+                    str(full_raw_out),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if res_full.returncode != 0 or not full_raw_out.is_file():
+                shutil.copyfile(raw_out, full_raw_out)
+
+    # Enhanced frame (cropped to selected FaceCam ROI + 3D LUT / filter chain)
+    enh_vf = f"{crop_scale_vf},{filter_chain}" if filter_chain else crop_scale_vf
     res_enh = subprocess.run(
         [
             ffmpeg_bin,
@@ -175,6 +225,113 @@ def render_before_after_preview(
     )
     if res_enh.returncode != 0 or not enhanced_out.is_file():
         raise RuntimeError(f"Failed to render enhanced preview frame: {res_enh.stderr.strip()}")
+
+    return raw_out, enhanced_out
+
+
+def render_before_after_preview_from_still(
+    still_path: Path,
+    raw_out: Path,
+    enhanced_out: Path,
+    filter_chain: str,
+    max_width: int = 960,
+    crop_region: FacecamCropRegion | None = None,
+    full_raw_out: Path | None = None,
+) -> tuple[Path, Path]:
+    """Render raw & enhanced JPEG previews from an exported Resolve live still (Compound Clips / Frame & Mask)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found in PATH.")
+    if not still_path.is_file():
+        raise FileNotFoundError(f"Still image not found: {still_path}")
+
+    raw_out.parent.mkdir(parents=True, exist_ok=True)
+    full_scale_vf = f"scale='min({max_width},iw)':-2"
+    crop_scale_vf = _build_crop_and_scale_vf(crop_region, max_width=max_width)
+
+    res_raw = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(still_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            crop_scale_vf,
+            "-q:v",
+            "3",
+            str(raw_out),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res_raw.returncode != 0 or not raw_out.is_file():
+        raise RuntimeError(f"Failed to render raw still preview: {res_raw.stderr.strip()}")
+
+    if full_raw_out is not None:
+        full_raw_out.parent.mkdir(parents=True, exist_ok=True)
+        if crop_region is None or crop_region.clamped().is_full_frame():
+            shutil.copyfile(raw_out, full_raw_out)
+        else:
+            res_full = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(still_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    full_scale_vf,
+                    "-q:v",
+                    "3",
+                    str(full_raw_out),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if res_full.returncode != 0 or not full_raw_out.is_file():
+                shutil.copyfile(raw_out, full_raw_out)
+
+    enh_vf = f"{crop_scale_vf},{filter_chain}" if filter_chain else crop_scale_vf
+    res_enh = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(still_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            enh_vf,
+            "-q:v",
+            "3",
+            str(enhanced_out),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res_enh.returncode != 0 or not enhanced_out.is_file():
+        raise RuntimeError(f"Failed to render enhanced still preview: {res_enh.stderr.strip()}")
 
     return raw_out, enhanced_out
 
