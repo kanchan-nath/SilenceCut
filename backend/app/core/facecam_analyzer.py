@@ -199,21 +199,76 @@ def load_still_frames_rgb(
     image_paths: Sequence[Path],
     target_width: int = 480,
 ) -> list[np.ndarray]:
-    """Load Resolve-exported PNG/JPEG stills into float32 [0, 1] RGB arrays."""
-    from PIL import Image
+    """Load Resolve-exported PNG/JPEG stills into float32 [0, 1] RGB arrays via FFmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg not found in PATH.")
+    ffprobe_bin = shutil.which("ffprobe")
 
     frames: list[np.ndarray] = []
     for p in image_paths:
         if not p.is_file():
             continue
-        with Image.open(p) as img:
-            rgb_img = img.convert("RGB")
-            iw, ih = rgb_img.size
-            if iw > target_width and iw > 0:
-                nh = max(32, int(round((ih / iw) * target_width)) // 2 * 2)
-                rgb_img = rgb_img.resize((target_width, nh), Image.Resampling.BILINEAR)
-            arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
-            frames.append(arr)
+        w_out = target_width
+        h_out = max(64, int(round(target_width * 9 / 16)) // 2 * 2)
+        if ffprobe_bin:
+            probe = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=width,height",
+                    "-of",
+                    "csv=p=0:s=x",
+                    str(p),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            raw_dim = (probe.stdout or "").strip().splitlines()
+            if raw_dim and "x" in raw_dim[0]:
+                try:
+                    src_w, src_h = [int(x) for x in raw_dim[0].split("x")[:2]]
+                    if src_w > 0 and src_h > 0:
+                        w_out = min(target_width, src_w)
+                        w_out = max(32, w_out // 2 * 2)
+                        h_out = max(32, int(round((src_h / src_w) * w_out)) // 2 * 2)
+                except ValueError:
+                    pass
+
+        expected_bytes = w_out * h_out * 3
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                str(p),
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={w_out}:{h_out}:flags=bilinear",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "pipe:1",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=12,
+            check=False,
+        )
+        if proc.returncode == 0 and len(proc.stdout) >= expected_bytes:
+            arr = np.frombuffer(proc.stdout[:expected_bytes], dtype=np.uint8).reshape((h_out, w_out, 3))
+            frames.append(arr.astype(np.float32) / 255.0)
     if not frames:
         raise RuntimeError("Could not load any exported Resolve still frames for facecam analysis.")
     return frames
