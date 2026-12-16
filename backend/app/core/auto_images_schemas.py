@@ -103,6 +103,9 @@ class AutoImageMatchRequest(BaseModel):
         default_factory=dict,
         description="Optional map of str(clip.id) -> image.file_path",
     )
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 class AutoImageMatchResponse(BaseModel):
