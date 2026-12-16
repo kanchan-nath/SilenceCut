@@ -46,6 +46,7 @@ from app.core.bgm_schemas import (
     BgmUploadResponse,
 )
 from app.core.media_storage import find_job_media_file, get_project_media_dir
+from app.core.range_scope import resolve_effective_range
 
 router = APIRouter(prefix="/api/bgm", tags=["bgm"])
 
@@ -66,14 +67,14 @@ def _get_or_analyze(bgm_id: str, raw_wav_path: str) -> BgmAnalysisResult:
     return analysis
 
 
-async def _resolve_timeline_bounds() -> tuple[float | None, list[dict[str, float]], list[float]]:
-    """Query active Resolve timeline V1 end duration, speech intervals, and cut boundaries."""
+async def _resolve_timeline_bounds() -> tuple[float | None, list[dict[str, float]], list[float], float | None, float | None]:
+    """Query active Resolve timeline V1 end duration, speech intervals, cut boundaries, and Mark In/Out."""
     if not bridge_manager.is_connected():
-        return None, [], []
+        return None, [], [], None, None
     try:
         snapshot = await bridge_manager.execute_command("get_timeline_snapshot", {}, timeout_sec=10.0)
     except (BridgeUnavailableError, BridgeExecutionError):
-        return None, [], []
+        return None, [], [], None, None
 
     items = snapshot.get("items") or []
     max_end = 0.0
@@ -88,7 +89,21 @@ async def _resolve_timeline_bounds() -> tuple[float | None, list[dict[str, float
             speech.append({"start_sec": round(tl_start, 3), "end_sec": round(tl_end, 3)})
         if idx < len(items) - 1 and tl_end > 0.2:
             cuts.append(round(tl_end, 3))
-    return (round(max_end, 4) if max_end > 0.5 else None), speech, cuts
+    has_mark = bool(snapshot.get("has_mark_in_out"))
+    snap_in = float(snapshot["mark_in_sec"]) if has_mark and snapshot.get("mark_in_sec") is not None else None
+    snap_out = float(snapshot["mark_out_sec"]) if has_mark and snapshot.get("mark_out_sec") is not None else None
+    return (round(max_end, 4) if max_end > 0.5 else None), speech, cuts, snap_in, snap_out
+
+
+def _shift_intervals_to_range(intervals: list, r_in: float, r_out: float) -> list:
+    from app.core.sfx_schemas import TimeInterval
+    shifted = []
+    for iv in intervals:
+        s = max(float(iv.start_sec), r_in)
+        e = min(float(iv.end_sec), r_out)
+        if e > s:
+            shifted.append(TimeInterval(start_sec=round(s - r_in, 3), end_sec=round(e - r_in, 3)))
+    return shifted
 
 
 async def _dispatch_bgm_to_resolve(
@@ -190,16 +205,17 @@ async def upload_bgm_track(
 
 @router.post("/plan", response_model=BgmPlanResponse)
 async def create_bgm_plan(payload: BgmPlanRequest) -> BgmPlanResponse:
-    """Generate a peak-synced, bar-quantized BGM arrangement clamped to the exact video timeline."""
+    """Generate a peak-synced, bar-quantized BGM arrangement clamped to the exact video timeline or Mark In/Out range."""
     analysis = _get_or_analyze(payload.bgm_id, payload.raw_wav_path)
 
     effective_duration = payload.timeline_duration_sec
     speech_intervals = list(payload.speech_intervals)
     sfx_timestamps = list(payload.sfx_timestamps_sec)
+    snap_in, snap_out = None, None
 
-    if payload.clamp_to_timeline and bridge_manager.is_connected():
-        tl_dur, tl_speech, tl_cuts = await _resolve_timeline_bounds()
-        if tl_dur is not None:
+    if (payload.clamp_to_timeline or payload.use_mark_in_out) and bridge_manager.is_connected():
+        tl_dur, tl_speech, tl_cuts, snap_in, snap_out = await _resolve_timeline_bounds()
+        if payload.clamp_to_timeline and tl_dur is not None:
             effective_duration = tl_dur
         if not speech_intervals and tl_speech:
             from app.core.sfx_schemas import TimeInterval
@@ -207,6 +223,18 @@ async def create_bgm_plan(payload: BgmPlanRequest) -> BgmPlanResponse:
             speech_intervals = [TimeInterval(**iv) for iv in tl_speech]
         if not sfx_timestamps and tl_cuts:
             sfx_timestamps = tl_cuts
+
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if r_in is not None and r_out is not None:
+        effective_duration = round(r_out - r_in, 4)
+        speech_intervals = _shift_intervals_to_range(speech_intervals, r_in, r_out)
+        sfx_timestamps = [round(t - r_in, 3) for t in sfx_timestamps if r_in <= t <= r_out]
 
     segments, sync_anchors, energy_tl, duck_curve, markers = plan_bgm_arrangement(
         analysis=analysis,
@@ -237,10 +265,11 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
     effective_duration = payload.timeline_duration_sec
     speech_intervals = list(payload.speech_intervals)
     sfx_timestamps = list(payload.sfx_timestamps_sec)
+    snap_in, snap_out = None, None
 
-    if payload.clamp_to_timeline and bridge_manager.is_connected():
-        tl_dur, tl_speech, tl_cuts = await _resolve_timeline_bounds()
-        if tl_dur is not None:
+    if (payload.clamp_to_timeline or payload.use_mark_in_out) and bridge_manager.is_connected():
+        tl_dur, tl_speech, tl_cuts, snap_in, snap_out = await _resolve_timeline_bounds()
+        if payload.clamp_to_timeline and tl_dur is not None:
             effective_duration = min(effective_duration, tl_dur) if effective_duration > tl_dur else tl_dur
         if not speech_intervals and tl_speech:
             from app.core.sfx_schemas import TimeInterval
@@ -248,6 +277,20 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
             speech_intervals = [TimeInterval(**iv) for iv in tl_speech]
         if not sfx_timestamps and tl_cuts:
             sfx_timestamps = tl_cuts
+
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    offset_sec = 0.0
+    if r_in is not None and r_out is not None:
+        effective_duration = round(r_out - r_in, 4)
+        offset_sec = r_in
+        speech_intervals = _shift_intervals_to_range(speech_intervals, r_in, r_out)
+        sfx_timestamps = [round(t - r_in, 3) for t in sfx_timestamps if r_in <= t <= r_out]
 
     bgm_dir = get_project_media_dir("bgm", payload.job_id)
     try:
@@ -277,10 +320,13 @@ async def render_bgm_job(payload: BgmRenderRequest) -> BgmRenderResponse:
         "replaceExisting": payload.replace_existing,
         "addMarkers": payload.add_markers,
         "filePath": str(result["rendered_bgm_path"]),
-        "offsetSec": 0.0,
+        "offsetSec": offset_sec,
         "durationFrames": duration_frames,
         "durationMs": int(round(duration_sec * 1000.0)),
         "markers": [m.model_dump() for m in payload.markers] if payload.add_markers else [],
+        "useMarkInOut": payload.use_mark_in_out,
+        "markInSec": r_in,
+        "markOutSec": r_out,
     }
 
     dispatched = False
@@ -330,11 +376,18 @@ async def direct_bgm_cues(payload: BgmDirectRequest) -> BgmDirectResponse:
     """Parse an imported bgm_cue_sheet.json or auto-direct scenes & silence drops from SRT + script."""
     resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
     effective_duration = payload.timeline_duration_sec
+    snap_in, snap_out = None, None
 
-    if payload.clamp_to_timeline and bridge_manager.is_connected():
-        tl_dur, _, _ = await _resolve_timeline_bounds()
-        if tl_dur is not None:
+    if (payload.clamp_to_timeline or payload.use_mark_in_out) and bridge_manager.is_connected():
+        tl_dur, _, _, snap_in, snap_out = await _resolve_timeline_bounds()
+        if payload.clamp_to_timeline and tl_dur is not None:
             effective_duration = tl_dur
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         if payload.cue_sheet_json and payload.cue_sheet_json.strip():
@@ -362,6 +415,17 @@ async def direct_bgm_cues(payload: BgmDirectRequest) -> BgmDirectResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     cue_sheet = BgmCueSheet(**raw_sheet)
+    if r_in is not None and r_out is not None:
+        filtered_scenes = []
+        for sc in cue_sheet.scenes:
+            s = max(sc.start_sec, r_in)
+            e = min(sc.end_sec, r_out)
+            if e > s:
+                filtered_scenes.append(sc.model_copy(update={"start_sec": round(s, 3), "end_sec": round(e, 3)}))
+        filtered_drops = [
+            d for d in cue_sheet.silence_drops if d.end_sec > r_in and d.start_sec < r_out
+        ]
+        cue_sheet = cue_sheet.model_copy(update={"scenes": filtered_scenes, "silence_drops": filtered_drops})
     return BgmDirectResponse(
         job_id=resolved_job_id,
         cue_sheet=cue_sheet,
@@ -421,10 +485,11 @@ async def render_multicue_bgm_job(payload: BgmMultiCueRenderRequest) -> BgmMulti
     effective_duration = payload.cue_sheet.timeline_duration_sec
     speech_intervals = list(payload.speech_intervals)
     sfx_timestamps = list(payload.sfx_timestamps_sec)
+    snap_in, snap_out = None, None
 
-    if payload.clamp_to_timeline and bridge_manager.is_connected():
-        tl_dur, tl_speech, tl_cuts = await _resolve_timeline_bounds()
-        if tl_dur is not None:
+    if (payload.clamp_to_timeline or payload.use_mark_in_out) and bridge_manager.is_connected():
+        tl_dur, tl_speech, tl_cuts, snap_in, snap_out = await _resolve_timeline_bounds()
+        if payload.clamp_to_timeline and tl_dur is not None:
             effective_duration = tl_dur
         if not speech_intervals and tl_speech:
             from app.core.sfx_schemas import TimeInterval
@@ -433,12 +498,42 @@ async def render_multicue_bgm_job(payload: BgmMultiCueRenderRequest) -> BgmMulti
         if not sfx_timestamps and tl_cuts:
             sfx_timestamps = tl_cuts
 
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out, payload.mark_in_sec, payload.mark_out_sec, snap_in, snap_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    offset_sec = 0.0
+    target_scenes = list(payload.cue_sheet.scenes)
+    target_drops = list(payload.cue_sheet.silence_drops)
+    if r_in is not None and r_out is not None:
+        effective_duration = round(r_out - r_in, 4)
+        offset_sec = r_in
+        speech_intervals = _shift_intervals_to_range(speech_intervals, r_in, r_out)
+        sfx_timestamps = [round(t - r_in, 3) for t in sfx_timestamps if r_in <= t <= r_out]
+        shifted_scenes = []
+        for sc in target_scenes:
+            s = max(sc.start_sec, r_in)
+            e = min(sc.end_sec, r_out)
+            if e > s:
+                shifted_scenes.append(sc.model_copy(update={"start_sec": round(s - r_in, 3), "end_sec": round(e - r_in, 3)}))
+        target_scenes = shifted_scenes
+        shifted_drops = []
+        for dr in target_drops:
+            s = max(dr.start_sec, r_in)
+            e = min(dr.end_sec, r_out)
+            if e > s:
+                shifted_drops.append(dr.model_copy(update={"start_sec": round(s - r_in, 3), "end_sec": round(e - r_in, 3)}))
+        target_drops = shifted_drops
+
     bgm_dir = get_project_media_dir("bgm", payload.job_id)
     scenes_dir = bgm_dir / "scenes"
     backend_used = payload.backend
 
     ready_scenes = []
-    for scene in payload.cue_sheet.scenes:
+    for scene in target_scenes:
         if scene.audio_path and Path(scene.audio_path).is_file():
             ready_scenes.append(scene)
             continue
@@ -460,7 +555,7 @@ async def render_multicue_bgm_job(payload: BgmMultiCueRenderRequest) -> BgmMulti
     try:
         result = render_multicue_bgm(
             scenes=ready_scenes,
-            silence_drops=payload.cue_sheet.silence_drops,
+            silence_drops=target_drops,
             out_dir=bgm_dir,
             timeline_duration_sec=effective_duration,
             speech_intervals=speech_intervals,
@@ -486,10 +581,13 @@ async def render_multicue_bgm_job(payload: BgmMultiCueRenderRequest) -> BgmMulti
         "replaceExisting": payload.replace_existing,
         "addMarkers": payload.add_markers,
         "filePath": str(result["rendered_bgm_path"]),
-        "offsetSec": 0.0,
+        "offsetSec": offset_sec,
         "durationFrames": duration_frames,
         "durationMs": int(round(duration_sec * 1000.0)),
         "markers": [m.model_dump() for m in markers] if payload.add_markers else [],
+        "useMarkInOut": payload.use_mark_in_out,
+        "markInSec": r_in,
+        "markOutSec": r_out,
     }
 
     dispatched = False
