@@ -77,6 +77,9 @@ export interface AudioFxProcessRequest {
   replace_existing: boolean;
   dispatch_to_resolve: boolean;
   timeline_fps: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface AudioFxRenderedClipResult {
@@ -128,8 +131,17 @@ export function fetchAudioFxPresets(): Promise<AudioFxPresetInfo[]> {
   return requestJson<AudioFxPresetInfo[]>("/api/audio-fx/presets");
 }
 
-export function fetchResolveAudioClips(trackIndex = 1): Promise<AudioFxClipsResponse> {
-  return requestJson<AudioFxClipsResponse>(`/api/audio-fx/clips?track_index=${trackIndex}`);
+export function fetchResolveAudioClips(
+  trackIndex = 1,
+  range?: { use_mark_in_out?: boolean; mark_in_sec?: number | null; mark_out_sec?: number | null }
+): Promise<AudioFxClipsResponse> {
+  const params = new URLSearchParams({ track_index: String(trackIndex) });
+  if (range?.use_mark_in_out) {
+    params.set("use_mark_in_out", "true");
+    if (range.mark_in_sec != null) params.set("mark_in_sec", String(range.mark_in_sec));
+    if (range.mark_out_sec != null) params.set("mark_out_sec", String(range.mark_out_sec));
+  }
+  return requestJson<AudioFxClipsResponse>(`/api/audio-fx/clips?${params.toString()}`);
 }
 
 export function processAudioFx(payload: AudioFxProcessRequest): Promise<AudioFxProcessResponse> {
