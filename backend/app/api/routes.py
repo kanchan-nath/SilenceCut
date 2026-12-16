@@ -49,7 +49,7 @@ from app.core.ffmpeg_io import (
 )
 from app.core.media_storage import get_persistent_media_root, get_project_media_dir
 from app.core.proofread import run_accuracy_stage3
-from app.core.range_scope import resolve_effective_range
+from app.core.range_scope import fetch_resolve_mark_in_out, resolve_effective_range
 from app.core.selective_srt import (
     parse_selective_srt,
     write_caption_pop_sfx_wav,
@@ -225,7 +225,7 @@ async def get_resolve_mark_in_out() -> MarkInOutResponse:
     if not bridge_manager.is_connected():
         return MarkInOutResponse(connected=False)
     try:
-        raw = await bridge_manager.execute_command("get_mark_in_out", {}, timeout_sec=15.0)
+        raw = await fetch_resolve_mark_in_out(bridge_manager, timeout_sec=15.0)
     except BridgeUnavailableError:
         return MarkInOutResponse(connected=False)
     except BridgeExecutionError as exc:
@@ -1171,7 +1171,7 @@ async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
         snap_in = snap_out = None
         if req.mark_in_sec is None or req.mark_out_sec is None:
             try:
-                mio = await bridge_manager.execute_command("get_mark_in_out", {}, timeout_sec=15.0)
+                mio = await fetch_resolve_mark_in_out(bridge_manager, timeout_sec=15.0)
                 snap_in = mio.get("mark_in_sec")
                 snap_out = mio.get("mark_out_sec")
             except (BridgeUnavailableError, BridgeExecutionError):
