@@ -25,6 +25,12 @@ import {
   type BgmMultiCueRenderResponse,
   type BgmSceneCue,
 } from "../bgmApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface BgmSceneDirectorPanelProps {
   fps: number;
@@ -84,6 +90,7 @@ export function BgmSceneDirectorPanel({
   const [engines, setEngines] = useState<BgmEngineInfo[]>([]);
   const [backend, setBackend] = useState<BgmBackendId>("procedural_bed");
   const [inputMode, setInputMode] = useState<"srt" | "json">("srt");
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [srtText, setSrtText] = useState("");
   const [scriptText, setScriptText] = useState("");
   const [cueJsonText, setCueJsonText] = useState("");
@@ -124,6 +131,7 @@ export function BgmSceneDirectorPanel({
         preset: settings.preset,
         use_local_llm: useLocalLlm,
         clamp_to_timeline: bridgeConnected,
+        ...toRangePayload(range),
       });
       setJobId(res.job_id);
       setCueSheet(res.cue_sheet);
@@ -232,6 +240,7 @@ export function BgmSceneDirectorPanel({
         replace_existing: replaceExisting,
         add_markers: addMarkers,
         clamp_to_timeline: bridgeConnected,
+        ...toRangePayload(range),
         build_preview_mix: true,
         dispatch_to_resolve: dispatchToResolve,
       });
@@ -252,6 +261,13 @@ export function BgmSceneDirectorPanel({
 
   return (
     <div className="space-y-4">
+      <MarkInOutRangeBar
+        value={range}
+        onChange={setRange}
+        compact
+        label="Scene Director Range Scope"
+        hint="Full Track directs BGM across the entire timeline; toggle Mark In / Out to restrict scenes to your range."
+      />
       {/* Free Local Engine Selector */}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
         <div className="mb-2.5 flex items-center justify-between">
