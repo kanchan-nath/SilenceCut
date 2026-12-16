@@ -28,6 +28,7 @@ from app.core.audio_master_schemas import (
     AudioMasterScanResponse,
 )
 from app.core.media_storage import find_job_media_file
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 
 router = APIRouter(prefix="/api/audio-master", tags=["audio-master"])
 
@@ -58,9 +59,32 @@ async def scan_timeline_audio(req: AudioMasterScanRequest) -> AudioMasterScanRes
     except BridgeExecutionError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    snap_has_mark = bool(snapshot.get("has_mark_in_out"))
+    snap_mark_in = snapshot.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snapshot.get("mark_out_sec") if snap_has_mark else None
+    try:
+        r_in, r_out = resolve_effective_range(
+            req.use_mark_in_out, req.mark_in_sec, req.mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    effective_snapshot = snapshot
+    if r_in is not None and r_out is not None:
+        filtered_tracks = []
+        for tr in snapshot.get("tracks") or []:
+            tr_copy = dict(tr)
+            tr_items = tr.get("items") or []
+            tr_copy["items"] = filter_items_by_range(
+                tr_items, r_in, r_out, start_key="tl_start", end_key="tl_end"
+            )
+            filtered_tracks.append(tr_copy)
+        effective_snapshot = dict(snapshot)
+        effective_snapshot["tracks"] = filtered_tracks
+
     tracks, total_dur, total_clips, measured_clips, vo_anchor_lufs = await asyncio.to_thread(
         analyze_tracks_from_snapshot,
-        snapshot,
+        effective_snapshot,
         req.settings,
         req.include_disabled_tracks,
     )
@@ -74,6 +98,9 @@ async def scan_timeline_audio(req: AudioMasterScanRequest) -> AudioMasterScanRes
         total_clips=total_clips,
         measured_clips=measured_clips,
         vo_anchor_lufs=vo_anchor_lufs,
+        has_mark_in_out=snap_has_mark,
+        mark_in_sec=float(snap_mark_in) if snap_mark_in is not None else None,
+        mark_out_sec=float(snap_mark_out) if snap_mark_out is not None else None,
         tracks=tracks,
         settings=req.settings,
     )
@@ -188,6 +215,9 @@ async def apply_audio_master_to_resolve(req: AudioMasterApplyRequest) -> AudioMa
                 "sourceTrackIndices": req.source_track_indices,
                 "replaceExisting": req.replace_existing,
                 "timelineFps": req.timeline_fps,
+                "useMarkInOut": req.use_mark_in_out,
+                "markInSec": req.mark_in_sec,
+                "markOutSec": req.mark_out_sec,
             },
             timeout_sec=300.0,
         )
