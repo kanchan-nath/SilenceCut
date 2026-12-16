@@ -16,7 +16,7 @@ from app.bridge.manager import (
     bridge_manager,
 )
 from app.core.media_storage import find_job_media_file
-from app.core.range_scope import filter_items_by_range, resolve_effective_range
+from app.core.range_scope import fetch_resolve_mark_in_out, filter_items_by_range, resolve_effective_range
 from app.core.motion_presets import (
     generate_plan_js,
     get_aspect_dimensions,
@@ -104,7 +104,7 @@ async def _resolve_motion_range(
     snap_in, snap_out = None, None
     if (mark_in_sec is None or mark_out_sec is None) and bridge_manager.is_connected():
         try:
-            mk = await bridge_manager.execute_command("get_mark_in_out", {})
+            mk = await fetch_resolve_mark_in_out(bridge_manager)
             if mk.get("has_mark_in_out"):
                 snap_in = mk.get("mark_in_sec")
                 snap_out = mk.get("mark_out_sec")
