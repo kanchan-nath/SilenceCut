@@ -29,6 +29,12 @@ import {
   type AutoImageMatchResponse,
   type GreenScreenMode,
 } from "../autoImagesApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface AutoImagesPanelProps {
   fps: number;
@@ -111,6 +117,7 @@ export function AutoImagesPanel({
   const [matchResult, setMatchResult] = useState<AutoImageMatchResponse | null>(null);
 
   const [videoTrackIndex, setVideoTrackIndex] = useState(3);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [binName, setBinName] = useState("SilenceCut_Images");
   const [addMarkers, setAddMarkers] = useState(true);
   const [replaceExisting, setReplaceExisting] = useState(false);
@@ -145,13 +152,14 @@ export function AutoImagesPanel({
           max_duration_sec: 5.0,
           prevent_overlap: overlapClamp,
           manual_overrides: overrides,
+          ...toRangePayload(range),
         });
         setMatchResult(res);
       } catch (err) {
         onError(err instanceof Error ? err.message : String(err));
       }
     },
-    [onError]
+    [onError, range]
   );
 
   useEffect(() => {
@@ -310,6 +318,7 @@ export function AutoImagesPanel({
         chroma_key_hex: chromaKeyHex,
         key_similarity: keySimilarity,
         key_blend: keyBlend,
+        ...toRangePayload(range),
       });
 
       const br = res.bridge_result ?? {};
@@ -342,6 +351,12 @@ export function AutoImagesPanel({
 
   return (
     <div className="space-y-5">
+      <MarkInOutRangeBar
+        value={range}
+        onChange={setRange}
+        label="Auto Images Timeline Range Scope"
+        hint="Full Track matches & places all image cues; toggle Mark In / Out to filter to absolute timestamps in your range."
+      />
       {/* Top 2-column setup: Step 1 (JSON Manifest) + Step 2 (Images Folder) */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* STEP 1: JSON MANIFEST */}
