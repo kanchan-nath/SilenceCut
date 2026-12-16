@@ -78,9 +78,29 @@ class TimelineSnapshot(BaseModel):
     project_name: str
     timeline_name: str
     timeline_fps: float = Field(gt=0.0)
+    track_index: int = 1
+    video_track_count: int = 1
     audio_track_count: int = 0
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     items: list[TimelineClipItem] = Field(default_factory=list)
     audio_items: list[TimelineAudioClipItem] = Field(default_factory=list)
+
+
+class MarkInOutResponse(BaseModel):
+    connected: bool = True
+    project_name: str = ""
+    timeline_name: str = ""
+    timeline_fps: float = 24.0
+    duration_sec: float = 0.0
+    video_track_count: int = 1
+    audio_track_count: int = 1
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
+    mark_duration_sec: float | None = None
+    playhead_sec: float = 0.0
 
 
 class TimelineTranscribeRequest(BaseModel):
@@ -125,6 +145,11 @@ class SilenceAnalyzeRequest(BaseModel):
     source_mode: Literal["resolve_timeline", "file"] = "resolve_timeline"
     file_path: str | None = None
     fps: float = Field(default=24.0, gt=0.0)
+    track_index: int = Field(default=1, ge=1, le=16)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
+    preserve_outside_range: bool = True
     params: SilenceParams = Field(default_factory=SilenceParams)
 
 
@@ -145,6 +170,10 @@ class SilenceAnalyzeResponse(BaseModel):
     breaths_removed_count: int = 0
     fillers_removed_count: int = 0
     words: list[WordTiming] = Field(default_factory=list)
+    scoped_to_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
+    preserve_outside_range: bool = True
 
 
 class SilenceApplyRequest(BaseModel):
@@ -152,6 +181,14 @@ class SilenceApplyRequest(BaseModel):
     timeline_fps: float = Field(default=24.0, gt=0.0)
     kept_segments: list[KeptSegment]
     crossfade_frames: int = Field(default=0, ge=0, le=24)
+
+
+class CloseGapsRequest(BaseModel):
+    video_track_index: int = Field(default=1, ge=1, le=16)
+    audio_track_index: int = Field(default=1, ge=1, le=16)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +285,10 @@ class CaptionTranscribeRequest(BaseModel):
     language: str | None = None
     fps: float = Field(default=24.0, gt=0.0)
     low_power_mode: bool = False
+    audio_track_index: int = Field(default=0, ge=0, le=16)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     chunking: ChunkingParams = Field(default_factory=ChunkingParams)
     accuracy: AccuracyPipelineParams = Field(default_factory=AccuracyPipelineParams)
 
@@ -319,6 +360,9 @@ class CaptionApplyRequest(BaseModel):
     sfx_track_index: int = Field(default=3, ge=2, le=12)
     sfx_style: CaptionSfxStyle = "soft_pop"
     sfx_volume_db: float = Field(default=-12.0, ge=-30.0, le=0.0)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 # ---------------------------------------------------------------------------
