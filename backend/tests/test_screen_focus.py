@@ -1,0 +1,261 @@
+"""Unit tests for the SilenceCut Screen Zoom & Pan Focus Animator (Feature 1)."""
+
+from __future__ import annotations
+
+import wave
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.screen_focus_engine import (
+    SCREEN_FOCUS_SFX_PRESETS,
+    build_screen_focus_keyframes,
+    ensure_screen_focus_sfx_files,
+)
+from app.core.screen_focus_schemas import FocusWaypoint, ScreenFocusParams
+from app.main import app
+
+client = TestClient(app)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LUA_PATH = REPO_ROOT / "resolve" / "scripts" / "SilenceCut.lua"
+
+
+def test_presets_endpoint_returns_focus_and_sfx_presets() -> None:
+    res = client.get("/api/screen-focus/presets")
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["focus_presets"]) >= 3
+    sfx_ids = {s["id"] for s in body["sfx_presets"]}
+    assert {"soft_whoosh", "crisp_ui_whoosh", "cinematic_glide", "subtle_click_glide", "none"}.issubset(
+        sfx_ids
+    )
+
+
+def test_two_point_default_path_keyframes_and_y_inversion() -> None:
+    """2-point path (Start -> End) produces Zoom In, Pan, and Zoom Out keyframes with Fusion Y inversion."""
+    params = ScreenFocusParams(
+        waypoints=[
+            FocusWaypoint(x=0.25, y=0.30, zoom=2.2, hold_sec=0.35),
+            FocusWaypoint(x=0.75, y=0.30, zoom=2.2, hold_sec=0.35),
+        ],
+        zoom_in_sec=0.5,
+        pan_sec=1.2,
+        zoom_out_sec=0.5,
+        emphasis_mode="spotlight_dim",
+        dim_opacity=0.62,
+        focus_box_width=0.34,
+        focus_box_height=0.18,
+    )
+    plan = build_screen_focus_keyframes(params, clip_duration_sec=4.0, fps=24.0)
+
+    assert len(plan["size_keyframes"]) >= 4
+    assert len(plan["center_keyframes"]) >= 4
+    # First keyframe starts unzoomed at 1.0x centered at (0.5, 0.5)
+    assert plan["size_keyframes"][0]["value"] == pytest.approx(1.0, abs=1e-4)
+    assert plan["center_keyframes"][0]["x"] == pytest.approx(0.5, abs=1e-4)
+    assert plan["center_keyframes"][0]["y"] == pytest.approx(0.5, abs=1e-4)
+    # Peak zoom matches waypoint 1 (2.2x)
+    assert plan["size_keyframes"][1]["value"] == pytest.approx(2.2, abs=1e-4)
+    # UI y=0.30 -> Fusion y=0.70
+    assert plan["focus_keyframes"][1]["x"] == pytest.approx(0.25, abs=1e-4)
+    assert plan["focus_keyframes"][1]["y"] == pytest.approx(0.70, abs=1e-4)
+    # Ends smoothly back at 1.0x
+    assert plan["size_keyframes"][-1]["value"] == pytest.approx(1.0, abs=1e-4)
+    # Emphasis opacity ramps in and out cleanly
+    assert plan["emphasis_keyframes"][0]["value"] == pytest.approx(0.0, abs=1e-4)
+    assert max(k["value"] for k in plan["emphasis_keyframes"]) == pytest.approx(0.62, abs=1e-4)
+    assert plan["emphasis_keyframes"][-1]["value"] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_multi_waypoint_path_generates_intermediate_stops() -> None:
+    """Adding extra waypoints (3+ points) produces ordered segments across all waypoints."""
+    params = ScreenFocusParams(
+        waypoints=[
+            FocusWaypoint(x=0.20, y=0.25, zoom=2.0, hold_sec=0.2),
+            FocusWaypoint(x=0.50, y=0.25, zoom=2.4, hold_sec=0.2),
+            FocusWaypoint(x=0.80, y=0.60, zoom=2.1, hold_sec=0.2),
+        ],
+        zoom_in_sec=0.4,
+        pan_sec=1.6,
+        zoom_out_sec=0.4,
+        emphasis_mode="highlight_box",
+    )
+    plan = build_screen_focus_keyframes(params, clip_duration_sec=5.0, fps=30.0)
+    # Must visit all 3 waypoints' x coordinates in order
+    xs = [round(k["x"], 2) for k in plan["focus_keyframes"]]
+    assert 0.20 in xs
+    assert 0.50 in xs
+    assert 0.80 in xs
+    assert xs.index(0.20) < xs.index(0.50) < xs.index(0.80)
+
+
+def test_synthesized_sfx_files_are_valid_48khz_stereo_wav_and_synced(tmp_path) -> None:
+    """Built-in smooth whoosh & UI SFX presets generate valid 48kHz stereo WAV files with synced cues."""
+    sfx_dir = tmp_path / "sfx"
+    for preset in SCREEN_FOCUS_SFX_PRESETS:
+        if preset.id == "none":
+            continue
+        cues = ensure_screen_focus_sfx_files(
+            sfx_dir,
+            preset_id=preset.id,
+            zoom_in_sec=0.5,
+            pan_sec=1.2,
+            zoom_out_sec=0.5,
+            total_duration_sec=3.0,
+            volume_db=-6.0,
+            muted=False,
+        )
+        assert len(cues) == 3  # zoom_in, pan, zoom_out
+        for cue in cues:
+            wav_path = Path(cue["file_path"])
+            assert wav_path.is_file()
+            with wave.open(str(wav_path), "rb") as wf:
+                assert wf.getnchannels() == 2
+                assert wf.getframerate() == 48000
+                assert wf.getnframes() > 4800  # > 100ms
+
+    # Muted or preset='none' yields zero audio cues
+    assert (
+        ensure_screen_focus_sfx_files(
+            sfx_dir,
+            preset_id="soft_whoosh",
+            zoom_in_sec=0.5,
+            pan_sec=1.2,
+            zoom_out_sec=0.5,
+            total_duration_sec=3.0,
+            volume_db=-6.0,
+            muted=True,
+        )
+        == []
+    )
+    assert (
+        ensure_screen_focus_sfx_files(
+            sfx_dir,
+            preset_id="none",
+            zoom_in_sec=0.5,
+            pan_sec=1.2,
+            zoom_out_sec=0.5,
+            total_duration_sec=3.0,
+            volume_db=-6.0,
+            muted=False,
+        )
+        == []
+    )
+
+
+def test_upload_image_and_serve_with_no_store_headers(tmp_path) -> None:
+    """Uploading a macOS screenshot stores it cleanly and serves it with Cache-Control: no-store."""
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x02"
+        b"\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x14IDATx\x9cc\xf8\xcf\xc0\xc0\x00\x00\x00\x00\xff\xff\x03\x00\x05\x00\x01"
+        b"\x8d\xb5\x1e\xd4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    with patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path):
+        res = client.post(
+            "/api/screen-focus/upload-image",
+            files={"file": ("gmail_screenshot.png", png_bytes, "image/png")},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["file_name"].endswith(".png")
+        assert Path(body["file_path"]).is_file()
+        assert "?v=" in body["preview_url"]
+
+        stream_path = body["preview_url"].split("?")[0]
+        img_res = client.get(stream_path)
+        assert img_res.status_code == 200
+        assert "no-store" in img_res.headers.get("cache-control", "").lower()
+
+
+def test_apply_and_remove_screen_focus_routes_with_mocked_bridge(tmp_path) -> None:
+    """Apply and Remove endpoints dispatch cleanly to Resolve bridge for both clip and attached image modes."""
+    img_file = tmp_path / "gmail.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.status.return_value = {"timeline_fps": 24.0}
+        mock_bm.execute_command = AsyncMock(
+            return_value={
+                "status": "ok",
+                "timeline_name": "MainEdit",
+                "track_index": 2,
+                "audio_track_index": 3,
+                "applied_clips": 1,
+                "sfx_clips_added": 3,
+                "project_saved": True,
+            }
+        )
+
+        res = client.post(
+            "/api/screen-focus/apply",
+            json={
+                "source_mode": "attached_image",
+                "attached_image_path": str(img_file),
+                "track_index": 2,
+                "audio_track_index": 3,
+                "use_mark_in_out": True,
+                "duration_sec": 3.5,
+                "params": {
+                    "emphasis_mode": "highlight_box",
+                    "sfx_preset": "soft_whoosh",
+                    "sfx_volume_db": -6.0,
+                    "sfx_muted": False,
+                },
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["applied_clips"] == 1
+        assert body["sfx_clips_added"] == 3
+        assert mock_bm.execute_command.call_args.args[0] == "apply_screen_focus"
+        sent = mock_bm.execute_command.call_args.args[1]
+        assert sent["sourceMode"] == "attached_image"
+        assert sent["attachedImagePath"] == str(img_file)
+        assert sent["emphasisMode"] == "highlight_box"
+        assert len(sent["sfxCues"]) == 3
+
+        # Undo / Remove
+        mock_bm.execute_command = AsyncMock(
+            return_value={
+                "status": "ok",
+                "track_index": 2,
+                "removed_clips": 1,
+                "removed_sfx_clips": 3,
+                "project_saved": True,
+            }
+        )
+        rm_res = client.post(
+            "/api/screen-focus/remove",
+            json={"track_index": 2, "audio_track_index": 3, "use_mark_in_out": True},
+        )
+        assert rm_res.status_code == 200
+        assert rm_res.json()["removed_clips"] == 1
+        assert rm_res.json()["removed_sfx_clips"] == 3
+
+
+def test_lua_screen_focus_handlers_quality_and_persistence() -> None:
+    """SilenceCut.lua must expose Screen Focus handlers with Depth=4, Lanczos filtering, and _commit_fusion_comp."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    assert "local function handle_get_screen_focus_context" in lua_src
+    assert "local function handle_apply_screen_focus" in lua_src
+    assert "local function handle_remove_screen_focus" in lua_src
+    assert 'action == "get_screen_focus_context"' in lua_src
+    assert 'action == "apply_screen_focus"' in lua_src
+    assert 'action == "remove_screen_focus"' in lua_src
+    assert "apply_screen_focus = true" in lua_src
+    assert "remove_screen_focus = true" in lua_src
+
+    sf_start = lua_src.index("local function handle_apply_screen_focus")
+    sf_end = lua_src.index("local function handle_remove_screen_focus", sf_start)
+    sf_block = lua_src[sf_start:sf_end]
+    assert 'SetInput("FilterMethod", "Lanczos")' in sf_block
+    assert 'SetInput("Depth", 4)' in sf_block
+    assert "_commit_fusion_comp(" in sf_block
+    assert "SilenceCut_SF_ZoomXF" in sf_block
