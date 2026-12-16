@@ -29,6 +29,7 @@ from app.api.transitions_routes import router as transitions_router
 from app.api.voice_routes import router as voice_router
 from app.bridge.routes import router as bridge_router
 from app.core.ffmpeg_io import cleanup_stale_temp_dirs
+from app.version import APP_VERSION
 
 FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 FRONTEND_ASSETS_DIR = FRONTEND_DIR / "assets"
@@ -43,7 +44,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="SilenceCut Local Engine",
-    version="2.0.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -83,7 +84,7 @@ async def root():
     return JSONResponse(
         {
             "service": "SilenceCut",
-            "version": "2.0.0",
+            "version": APP_VERSION,
             "status": "running",
             "health_url": "/api/health",
         }
