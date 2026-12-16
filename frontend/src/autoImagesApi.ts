@@ -102,6 +102,9 @@ export interface AutoImageApplyRequest {
   chroma_key_hex: string;
   key_similarity: number;
   key_blend: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface AutoImageApplyResponse {
@@ -179,6 +182,9 @@ export function matchAutoImagesPlan(payload: {
   max_duration_sec: number;
   prevent_overlap: boolean;
   manual_overrides: Record<string, string>;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<AutoImageMatchResponse> {
   return requestJson<AutoImageMatchResponse>("/api/auto-images/match", {
     method: "POST",
