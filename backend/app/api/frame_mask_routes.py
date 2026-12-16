@@ -407,7 +407,11 @@ async def remove_frame_mask(payload: FrameMaskRemoveRequest) -> FrameMaskRemoveR
 
     bridge_payload = {
         "trackIndex": payload.track_index,
+        "scope": payload.scope,
         "clipIndices": payload.clip_indices,
+        "useMarkInOut": bool(payload.use_mark_in_out or payload.scope == "marked_range"),
+        "markInSec": payload.mark_in_sec,
+        "markOutSec": payload.mark_out_sec,
         "exportCompPath": str(export_comp_path),
     }
     try:
