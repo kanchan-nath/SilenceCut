@@ -1087,6 +1087,9 @@ local function handle_apply_bgm(payload)
   }
 end
 
+local _append_audio_wav_safe
+local _delete_timeline_items_robust
+
 local function handle_apply_voice(payload)
   local _, proj, mp, tl = get_context()
   if not proj or not mp or not tl then
@@ -1100,8 +1103,11 @@ local function handle_apply_voice(payload)
   if #bin_name == 0 then bin_name = "SilenceCut_Voice" end
 
   local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), safe_num(payload.timelineFps, 24.0))
+  if tl_fps <= 0 then tl_fps = 24.0 end
   local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
-  local track_idx = math.max(2, math.floor(safe_num(payload.trackIndex, 2)))
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 1)))
+  local source_track_idx = math.max(1, math.floor(safe_num(payload.sourceTrackIndex, track_idx)))
+  local in_place_original = (payload.replaceOriginalInPlace == true) or (track_idx == source_track_idx)
 
   local prev_folder = nil
   pcall(function() prev_folder = mp:GetCurrentFolder() end)
@@ -1119,24 +1125,18 @@ local function handle_apply_voice(payload)
     cur_a_tracks = cur_a_tracks + 1
   end
 
-  local removed_prev = 0
-  if payload.replaceExisting == true then
-    local existing_items = tl:GetItemListInTrack("audio", track_idx) or {}
-    local to_delete = {}
-    for _, item in ipairs(existing_items) do
-      local ok_n, nm = pcall(function() return item:GetName() end)
-      if ok_n and nm and tostring(nm):find("SilenceCut_Voice", 1, true) then
-        to_delete[#to_delete + 1] = item
-      end
-    end
-    if #to_delete > 0 then
-      local ok_del, deleted = pcall(function() return tl:DeleteClips(to_delete, false) end)
-      if ok_del and deleted then
-        removed_prev = #to_delete
-      end
-    end
+  -- Unlock target track temporarily if locked, and ensure it is enabled
+  local was_locked = false
+  local ok_lk, lk_val = pcall(function() return tl:GetIsTrackLocked("audio", track_idx) end)
+  if ok_lk and lk_val == true then
+    was_locked = true
+    pcall(function() tl:SetTrackLock("audio", track_idx, false) end)
   end
+  pcall(function() tl:SetTrackEnable("audio", track_idx, true) end)
 
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
+
+  -- Import enhanced WAV first so we never delete original clips if import fails
   local imported = mp:ImportMedia({ file_path }) or {}
   local mpi = imported[1]
   if not mpi then
@@ -1144,34 +1144,64 @@ local function handle_apply_voice(payload)
     mpi = by_path[file_path]
   end
   if not mpi then
+    if was_locked then pcall(function() tl:SetTrackLock("audio", track_idx, true) end) end
     if prev_folder then pcall(function() mp:SetCurrentFolder(prev_folder) end) end
     error("Failed to import enhanced voice WAV into MediaPool: " .. file_path)
   end
 
-  local offset_sec = math.max(0.0, safe_num(payload.offsetSec, 0.0))
-  local rec_frame = tl_start_frame + math.floor(offset_sec * tl_fps + 0.5)
-  local end_frame = _get_audio_clip_end_frame(mpi, payload, tl_fps)
-
-  local clip_info = {
-    mediaPoolItem = mpi,
-    mediaType = 2,
-    trackIndex = track_idx,
-    recordFrame = rec_frame,
-    startFrame = 0,
-    endFrame = end_frame,
-  }
-  local ok_app, items = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
-  local placed = (ok_app and type(items) == "table" and items[1]) and 1 or 0
-
-  local source_track_idx = math.max(1, math.floor(safe_num(payload.sourceTrackIndex, 1)))
-  local muted_source = false
-  if placed > 0 and payload.muteOriginalTrack == true and track_idx ~= source_track_idx then
-    local ok_m, res_m = pcall(function() return tl:SetTrackEnable("audio", source_track_idx, false) end)
-    if ok_m and res_m then
-      muted_source = true
+  local removed_prev = 0
+  if in_place_original or payload.replaceExisting == true then
+    local existing_items = tl:GetItemListInTrack("audio", track_idx) or {}
+    local to_delete = {}
+    for _, item in ipairs(existing_items) do
+      local overlaps = (not use_range) or _item_overlaps_frame_range(item, range_start_f, range_end_f)
+      if in_place_original then
+        if overlaps then
+          -- CRITICAL: Unlink audio from V1+ video clips BEFORE deleting/overwriting so video stays 100% untouched
+          local ok_l, linked = pcall(function() return item:GetLinkedItems() end)
+          if ok_l and type(linked) == "table" and #linked > 1 then
+            pcall(function() tl:SetClipsLinked(linked, false) end)
+          end
+          local sf = safe_num(item:GetStart(), 0)
+          local ef = safe_num(item:GetEnd(), 0)
+          local ok_n, nm = pcall(function() return item:GetName() end)
+          local is_prev_sc = ok_n and nm and tostring(nm):find("SilenceCut_Voice", 1, true)
+          if (not use_range) or is_prev_sc or (sf >= range_start_f - 1 and ef <= range_end_f + 1) then
+            to_delete[#to_delete + 1] = item
+          end
+        end
+      else
+        local ok_n, nm = pcall(function() return item:GetName() end)
+        if ok_n and nm and tostring(nm):find("SilenceCut_Voice", 1, true) and overlaps then
+          to_delete[#to_delete + 1] = item
+        end
+      end
+    end
+    if #to_delete > 0 then
+      local before_cnt, after_cnt = _delete_timeline_items_robust(tl, track_idx, to_delete)
+      removed_prev = math.max(0, before_cnt - after_cnt)
     end
   end
 
+  local offset_sec = math.max(0.0, safe_num(payload.offsetSec, 0.0))
+  local rec_frame = tl_start_frame + math.floor(offset_sec * tl_fps + 0.5)
+  local placed_item = _append_audio_wav_safe(mp, mpi, track_idx, rec_frame, payload, tl_fps)
+  local placed = placed_item and 1 or 0
+
+  local muted_source = false
+  if placed > 0 then
+    pcall(function() tl:SetTrackEnable("audio", track_idx, true) end)
+    if (not in_place_original) and payload.muteOriginalTrack == true and track_idx ~= source_track_idx then
+      local ok_m, res_m = pcall(function() return tl:SetTrackEnable("audio", source_track_idx, false) end)
+      if ok_m and res_m then
+        muted_source = true
+      end
+    end
+  end
+
+  if was_locked then
+    pcall(function() tl:SetTrackLock("audio", track_idx, true) end)
+  end
   if prev_folder then
     pcall(function() mp:SetCurrentFolder(prev_folder) end)
   end
@@ -1185,6 +1215,7 @@ local function handle_apply_voice(payload)
     bin_name = bin_name,
     source_track_index = source_track_idx,
     track_index = track_idx,
+    replaced_in_place = in_place_original,
     placed_clips = placed,
     removed_previous = removed_prev,
     muted_original_track = muted_source,
@@ -4539,7 +4570,7 @@ local function handle_get_all_audio_tracks_snapshot(payload)
   }
 end
 
-local function _append_audio_wav_safe(mp, mpi, track_idx, rec_frame, clip, tl_fps)
+_append_audio_wav_safe = function(mp, mpi, track_idx, rec_frame, clip, tl_fps)
   local end_frame = _get_audio_clip_end_frame(mpi, clip, tl_fps)
   local mpi_frames = 0
   local mpi_ch = ""
@@ -4609,7 +4640,7 @@ local function _append_audio_wav_safe(mp, mpi, track_idx, rec_frame, clip, tl_fp
   return nil, diag
 end
 
-local function _delete_timeline_items_robust(tl, track_idx, to_delete)
+_delete_timeline_items_robust = function(tl, track_idx, to_delete)
   if not tl or not to_delete or #to_delete == 0 then
     return 0, 0, true
   end
