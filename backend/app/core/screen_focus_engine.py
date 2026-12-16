@@ -179,18 +179,59 @@ def _compute_camera_center_for_focus(fx: float, fy: float, zoom: float) -> tuple
     return round(cx, 5), round(cy, 5)
 
 
+def _resolve_waypoint_emphasis_and_box(
+    wp: FocusWaypoint,
+    params: ScreenFocusParams,
+    timeline_width: int,
+    timeline_height: int,
+) -> tuple[float, float, float, float, float]:
+    """Resolve effective (width, height, corner_radius, spotlight_alpha, highlight_alpha) for a waypoint.
+
+    Applies timeline aspect-ratio correction for 'square' and 'circle' shapes so they render as true
+    1:1 squares or perfect circles in DaVinci Fusion's normalized RectangleMask coordinates.
+    """
+    mode = wp.emphasis_mode or params.emphasis_mode
+    shape = wp.box_shape or "rect"
+    raw_w = wp.box_width if wp.box_width is not None else params.focus_box_width
+    raw_h = wp.box_height if wp.box_height is not None else params.focus_box_height
+    aspect = float(max(1, timeline_width)) / float(max(1, timeline_height))
+
+    if shape in ("square", "circle"):
+        if aspect >= 1.0:
+            eff_h = _clamp(raw_h, 0.05, 0.95)
+            eff_w = _clamp(eff_h / aspect, 0.05, 0.95)
+        else:
+            eff_w = _clamp(raw_w, 0.05, 0.95)
+            eff_h = _clamp(eff_w * aspect, 0.05, 0.95)
+    else:
+        eff_w = _clamp(raw_w, 0.05, 0.95)
+        eff_h = _clamp(raw_h, 0.05, 0.95)
+
+    if shape == "circle":
+        eff_cr = 1.0
+    else:
+        raw_cr = wp.box_corner_radius if wp.box_corner_radius is not None else params.focus_box_corner_radius
+        eff_cr = _clamp(raw_cr, 0.0, 1.0)
+
+    spot_val = _clamp(params.dim_opacity, 0.05, 0.95) if mode == "spotlight_dim" else 0.0
+    hl_val = _clamp(params.highlight_opacity, 0.1, 1.0) if mode == "highlight_box" else 0.0
+    return round(eff_w, 5), round(eff_h, 5), round(eff_cr, 5), round(spot_val, 5), round(hl_val, 5)
+
+
 def build_screen_focus_keyframes(
     params: ScreenFocusParams,
     clip_duration_sec: float,
     fps: float = 24.0,
+    timeline_width: int = 1920,
+    timeline_height: int = 1080,
 ) -> dict[str, Any]:
-    """Build frame-offset keyframes for Zoom, Center, Focus Box, and Emphasis Opacity.
+    """Build frame-offset keyframes for Zoom, Center, Focus Box geometry (W/H/CornerRadius), and Emphasis.
 
     Timeline structure (all frame offsets relative to clip/segment start frame 0):
       [0]                    -> 1.0x unzoomed, center (0.5, 0.5), emphasis 0
       [t_in]                 -> waypoint[0] (zoomed in, focused on start point)
       [t_in + hold_0]        -> hold at waypoint[0]
-      ... smooth pan across waypoints[1..N-1] with optional holds ...
+      ... smooth pan & shape/emphasis morph across waypoints[1..N-1] with optional holds ...
       [t_out_start]          -> last waypoint hold end
       [total_frames]         -> 1.0x unzoomed, center (0.5, 0.5), emphasis 0
     """
@@ -224,23 +265,35 @@ def build_screen_focus_keyframes(
 
     end_frame = max(4, to_frame(total_sec))
 
-    # Build timeline stops: (frame, ui_x, ui_y, zoom, emphasis_active)
     first_wp = waypoints[0]
     first_fx = _clamp(first_wp.x, 0.02, 0.98)
     first_fy = _clamp(1.0 - first_wp.y, 0.02, 0.98)
+    first_w, first_h, first_cr, _, _ = _resolve_waypoint_emphasis_and_box(
+        first_wp, params, timeline_width, timeline_height
+    )
 
     size_kfs: list[dict[str, Any]] = []
     center_kfs: list[dict[str, Any]] = []
     focus_kfs: list[dict[str, Any]] = []
+    width_kfs: list[dict[str, Any]] = []
+    height_kfs: list[dict[str, Any]] = []
+    cr_kfs: list[dict[str, Any]] = []
+    spotlight_kfs: list[dict[str, Any]] = []
+    highlight_kfs: list[dict[str, Any]] = []
     emphasis_kfs: list[dict[str, Any]] = []
 
-    emphasis_peak = (
-        params.dim_opacity
-        if params.emphasis_mode == "spotlight_dim"
-        else (params.highlight_opacity if params.emphasis_mode == "highlight_box" else 0.0)
-    )
-
-    def push_kf(frame: int, fx: float, fy: float, zoom: float, emp_val: float, unzoomed: bool = False) -> None:
+    def push_kf(
+        frame: int,
+        fx: float,
+        fy: float,
+        zoom: float,
+        box_w: float,
+        box_h: float,
+        box_cr: float,
+        spot_val: float,
+        hl_val: float,
+        unzoomed: bool = False,
+    ) -> None:
         if unzoomed:
             cx, cy = 0.5, 0.5
         else:
@@ -251,10 +304,15 @@ def build_screen_focus_keyframes(
         size_kfs.append({"frame": frame, "value": round(zoom, 5)})
         center_kfs.append({"frame": frame, "x": cx, "y": cy})
         focus_kfs.append({"frame": frame, "x": round(fx, 5), "y": round(fy, 5)})
-        emphasis_kfs.append({"frame": frame, "value": round(emp_val, 5)})
+        width_kfs.append({"frame": frame, "value": round(box_w, 5)})
+        height_kfs.append({"frame": frame, "value": round(box_h, 5)})
+        cr_kfs.append({"frame": frame, "value": round(box_cr, 5)})
+        spotlight_kfs.append({"frame": frame, "value": round(spot_val, 5)})
+        highlight_kfs.append({"frame": frame, "value": round(hl_val, 5)})
+        emphasis_kfs.append({"frame": frame, "value": round(max(spot_val, hl_val), 5)})
 
-    # Frame 0: Start unzoomed
-    push_kf(0, first_fx, first_fy, 1.0, 0.0, unzoomed=True)
+    # Frame 0: Start unzoomed, emphasis 0, seeded with first waypoint's box geometry
+    push_kf(0, first_fx, first_fy, 1.0, first_w, first_h, first_cr, 0.0, 0.0, unzoomed=True)
 
     # Visit every waypoint
     cursor_sec = t_zoom_in
@@ -265,14 +323,17 @@ def build_screen_focus_keyframes(
         fx = _clamp(wp.x, 0.02, 0.98)
         fy = _clamp(1.0 - wp.y, 0.02, 0.98)
         z = _clamp(wp.zoom, 1.0, 5.0)
+        bw, bh, bcr, sv, hv = _resolve_waypoint_emphasis_and_box(
+            wp, params, timeline_width, timeline_height
+        )
         arrive_f = to_frame(cursor_sec)
-        push_kf(arrive_f, fx, fy, z, emphasis_peak)
+        push_kf(arrive_f, fx, fy, z, bw, bh, bcr, sv, hv)
 
         if holds[i] > 0.04:
             cursor_sec += holds[i]
             hold_f = to_frame(cursor_sec)
             if hold_f > arrive_f:
-                push_kf(hold_f, fx, fy, z, emphasis_peak)
+                push_kf(hold_f, fx, fy, z, bw, bh, bcr, sv, hv)
 
         if i < len(waypoints) - 1:
             cursor_sec += seg_pan_sec
@@ -281,8 +342,11 @@ def build_screen_focus_keyframes(
     last_wp = waypoints[-1]
     last_fx = _clamp(last_wp.x, 0.02, 0.98)
     last_fy = _clamp(1.0 - last_wp.y, 0.02, 0.98)
+    last_w, last_h, last_cr, _, _ = _resolve_waypoint_emphasis_and_box(
+        last_wp, params, timeline_width, timeline_height
+    )
     out_frame = max(end_frame, size_kfs[-1]["frame"] + max(2, to_frame(t_zoom_out)))
-    push_kf(out_frame, last_fx, last_fy, 1.0, 0.0, unzoomed=True)
+    push_kf(out_frame, last_fx, last_fy, 1.0, last_w, last_h, last_cr, 0.0, 0.0, unzoomed=True)
 
     return {
         "total_frames": out_frame,
@@ -294,6 +358,11 @@ def build_screen_focus_keyframes(
         "size_keyframes": size_kfs,
         "center_keyframes": center_kfs,
         "focus_keyframes": focus_kfs,
+        "width_keyframes": width_kfs,
+        "height_keyframes": height_kfs,
+        "corner_radius_keyframes": cr_kfs,
+        "spotlight_keyframes": spotlight_kfs,
+        "highlight_keyframes": highlight_kfs,
         "emphasis_keyframes": emphasis_kfs,
     }
 
@@ -466,13 +535,23 @@ def build_screen_focus_lua_payload(
     timeline_height: int,
 ) -> dict[str, Any]:
     """Build the complete Fusion + emphasis payload for SilenceCut.lua."""
-    plan = build_screen_focus_keyframes(params, clip_duration_sec=clip_duration_sec, fps=fps)
+    plan = build_screen_focus_keyframes(
+        params,
+        clip_duration_sec=clip_duration_sec,
+        fps=fps,
+        timeline_width=timeline_width,
+        timeline_height=timeline_height,
+    )
     r, g, b = hex_to_rgb_floats(params.highlight_color)
     ref_dim = max(320, min(timeline_width, timeline_height))
     border_norm = _clamp(params.highlight_border_px / float(ref_dim), 0.0008, 0.04)
+    has_spotlight = any(k["value"] > 0.001 for k in plan.get("spotlight_keyframes", []))
+    has_highlight = any(k["value"] > 0.001 for k in plan.get("highlight_keyframes", []))
 
     return {
         "emphasisMode": params.emphasis_mode,
+        "hasSpotlight": has_spotlight,
+        "hasHighlight": has_highlight,
         "dimOpacity": round(_clamp(params.dim_opacity, 0.05, 0.95), 4),
         "focusBoxWidth": round(_clamp(params.focus_box_width, 0.05, 0.95), 4),
         "focusBoxHeight": round(_clamp(params.focus_box_height, 0.05, 0.95), 4),
