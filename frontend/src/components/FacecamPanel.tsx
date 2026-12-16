@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Camera,
   ChevronDown,
   ChevronUp,
   Cpu,
+  Crop,
   Eye,
   Layers,
   Palette,
   RefreshCw,
   RotateCcw,
+  ScanFace,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -22,6 +24,7 @@ import {
   fetchFacecamPresets,
   type FacecamAnalyzeResponse,
   type FacecamContextResponse,
+  type FacecamCropRegion,
   type FacecamMode,
   type FacecamOverrides,
   type FacecamPresetInfo,
@@ -59,6 +62,18 @@ const DEFAULT_OVERRIDES: FacecamOverrides = {
   pro_color: null,
 };
 
+const FULL_FRAME_CROP: FacecamCropRegion = { x: 0, y: 0, w: 1, h: 1 };
+
+const OBS_CROP_PRESETS: { key: string; label: string; region: FacecamCropRegion }[] = [
+  { key: "full", label: "Full Frame", region: { x: 0, y: 0, w: 1, h: 1 } },
+  { key: "left", label: "Left Half", region: { x: 0, y: 0, w: 0.5, h: 1 } },
+  { key: "right", label: "Right Half", region: { x: 0.5, y: 0, w: 0.5, h: 1 } },
+  { key: "tl", label: "Top-Left", region: { x: 0, y: 0, w: 0.5, h: 0.5 } },
+  { key: "tr", label: "Top-Right", region: { x: 0.5, y: 0, w: 0.5, h: 0.5 } },
+  { key: "bl", label: "Bottom-Left", region: { x: 0, y: 0.5, w: 0.5, h: 0.5 } },
+  { key: "br", label: "Bottom-Right", region: { x: 0.5, y: 0.5, w: 0.5, h: 0.5 } },
+];
+
 const HSL_BANDS: { key: HslBandKey; label: string; dotClass: string }[] = [
   { key: "red", label: "Red", dotClass: "bg-red-500" },
   { key: "orange", label: "Orange (Skin)", dotClass: "bg-orange-400" },
@@ -68,10 +83,36 @@ const HSL_BANDS: { key: HslBandKey; label: string; dotClass: string }[] = [
   { key: "blue", label: "Blue", dotClass: "bg-blue-500" },
 ];
 
+type DragHandle = "move" | "nw" | "ne" | "sw" | "se";
+
 function fmtSec(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = (sec % 60).toFixed(1).padStart(4, "0");
   return `${m}:${s}`;
+}
+
+function clampCrop(r: FacecamCropRegion): FacecamCropRegion {
+  const minSize = 0.08;
+  const w = Math.max(minSize, Math.min(1, r.w));
+  const h = Math.max(minSize, Math.min(1, r.h));
+  const x = Math.max(0, Math.min(1 - w, r.x));
+  const y = Math.max(0, Math.min(1 - h, r.y));
+  return {
+    x: Math.round(x * 1000) / 1000,
+    y: Math.round(y * 1000) / 1000,
+    w: Math.round(w * 1000) / 1000,
+    h: Math.round(h * 1000) / 1000,
+  };
+}
+
+function cropsMatch(a: FacecamCropRegion | null | undefined, b: FacecamCropRegion): boolean {
+  if (!a) return false;
+  return (
+    Math.abs(a.x - b.x) < 0.015 &&
+    Math.abs(a.y - b.y) < 0.015 &&
+    Math.abs(a.w - b.w) < 0.015 &&
+    Math.abs(a.h - b.h) < 0.015
+  );
 }
 
 export function FacecamPanel({
@@ -100,6 +141,17 @@ export function FacecamPanel({
   const [analysis, setAnalysis] = useState<FacecamAnalyzeResponse | null>(null);
   const [splitPercent, setSplitPercent] = useState(50);
 
+  // FaceCam ROI Crop state (non-destructive: analysis & preview only)
+  const [cropRegion, setCropRegion] = useState<FacecamCropRegion | null>(null);
+  const [previewView, setPreviewView] = useState<"split" | "crop">("split");
+  const cropStageRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{
+    handle: DragHandle;
+    startClientX: number;
+    startClientY: number;
+    startRect: FacecamCropRegion;
+  } | null>(null);
+
   const loadContext = useCallback(async (trackIdx: number) => {
     try {
       const data = await fetchFacecamContext(trackIdx);
@@ -118,6 +170,23 @@ export function FacecamPanel({
       loadContext(sourceTrack);
     }
   }, [sourceMode, bridgeConnected, sourceTrack, loadContext]);
+
+  const activeCrop: FacecamCropRegion =
+    cropRegion ?? analysis?.applied_crop_region ?? FULL_FRAME_CROP;
+
+  const cropNeedsReanalyze = Boolean(
+    analysis &&
+      cropRegion &&
+      analysis.applied_crop_region &&
+      !cropsMatch(analysis.applied_crop_region, cropRegion)
+  );
+
+  const compoundClipsCount = ctx ? ctx.clips.filter((c) => c.is_compound_clip).length : 0;
+  const frameMaskClipsCount = ctx ? ctx.clips.filter((c) => c.has_frame_mask).length : 0;
+  const isCompoundLocked = Boolean(
+    analysis?.is_compound_source ||
+      (sourceMode === "resolve_timeline" && compoundClipsCount > 0)
+  );
 
   const updateProColor = (updater: (prev: ProColorGrade) => ProColorGrade) => {
     setProDirty(true);
@@ -148,10 +217,91 @@ export function FacecamPanel({
     }));
   };
 
-  const handleAnalyze = async () => {
+  const handleCropPointerDown = (
+    e: React.PointerEvent,
+    handle: DragHandle
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startRect = clampCrop(activeCrop);
+    dragStateRef.current = {
+      handle,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startRect,
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const ds = dragStateRef.current;
+      const el = cropStageRef.current;
+      if (!ds || !el) return;
+      const bounds = el.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return;
+
+      const dx = (ev.clientX - ds.startClientX) / bounds.width;
+      const dy = (ev.clientY - ds.startClientY) / bounds.height;
+      const s = ds.startRect;
+      const minS = 0.08;
+
+      if (ds.handle === "move") {
+        setCropRegion(
+          clampCrop({
+            x: s.x + dx,
+            y: s.y + dy,
+            w: s.w,
+            h: s.h,
+          })
+        );
+        return;
+      }
+
+      let left = s.x;
+      let top = s.y;
+      let right = s.x + s.w;
+      let bottom = s.y + s.h;
+
+      if (ds.handle === "nw" || ds.handle === "sw") {
+        left = Math.max(0, Math.min(right - minS, s.x + dx));
+      }
+      if (ds.handle === "ne" || ds.handle === "se") {
+        right = Math.min(1, Math.max(left + minS, s.x + s.w + dx));
+      }
+      if (ds.handle === "nw" || ds.handle === "ne") {
+        top = Math.max(0, Math.min(bottom - minS, s.y + dy));
+      }
+      if (ds.handle === "sw" || ds.handle === "se") {
+        bottom = Math.min(1, Math.max(top + minS, s.y + s.h + dy));
+      }
+
+      setCropRegion(
+        clampCrop({
+          x: left,
+          y: top,
+          w: right - left,
+          h: bottom - top,
+        })
+      );
+    };
+
+    const onPointerUp = () => {
+      dragStateRef.current = null;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+  };
+
+  const handleAnalyze = async (overrideCrop?: FacecamCropRegion | null) => {
     onError(null);
     onSuccess(null);
-    onBusyChange("Sampling 5 frames, compiling 33×33×33 3D LUT & rendering Before/After preview...");
+    const cropToSend = overrideCrop !== undefined ? overrideCrop : cropRegion;
+    onBusyChange(
+      isCompoundLocked || frameMaskClipsCount > 0
+        ? "Exporting live Resolve stills (Compound Clip / Frame & Mask), analyzing FaceCam & compiling 3D LUT..."
+        : "Sampling 5 frames, compiling 33×33×33 3D LUT & rendering Before/After preview..."
+    );
     try {
       const res = await analyzeFacecam({
         source_mode: sourceMode,
@@ -159,11 +309,24 @@ export function FacecamPanel({
         track_index: sourceTrack,
         use_mark_in_out: useMarkInOut,
         overrides: buildEffectiveOverrides(),
+        crop_region: cropToSend,
         job_id: analysis?.job_id ?? null,
       });
       setAnalysis(res);
+      if (overrideCrop !== undefined) {
+        setCropRegion(res.applied_crop_region ?? overrideCrop);
+      } else if (cropRegion === null && res.applied_crop_region) {
+        setCropRegion(res.applied_crop_region);
+      }
+      setPreviewView("split");
+      const compoundNote = res.is_compound_source
+        ? " · Compound Clip (Mode A Color Page 3D LUT)"
+        : "";
+      const boxNote = res.detected_subject_box
+        ? " · Frame & Mask subject auto-detected"
+        : "";
       onSuccess(
-        `Analyzed ${res.duration_sec.toFixed(1)}s (${res.telemetry.lighting_class.replace(/_/g, " ")}) · 3D LUT compiled · Effective mode: ${
+        `Analyzed ${res.duration_sec.toFixed(1)}s (${res.telemetry.lighting_class.replace(/_/g, " ")})${compoundNote}${boxNote} · Effective mode: ${
           res.effective_mode === "resolve_color_page"
             ? "Mode A (Native Resolve Color Page 3D LUT)"
             : "Mode B (VideoToolbox 3D Denoise + 3D LUT + CAS)"
@@ -179,10 +342,11 @@ export function FacecamPanel({
   const handleApply = async () => {
     onError(null);
     onSuccess(null);
-    const effMode: FacecamMode =
-      overrides.mode === "auto"
-        ? analysis?.effective_mode ?? "resolve_color_page"
-        : overrides.mode;
+    const effMode: FacecamMode = isCompoundLocked
+      ? "resolve_color_page"
+      : overrides.mode === "auto"
+      ? analysis?.effective_mode ?? "resolve_color_page"
+      : overrides.mode;
 
     const scopeText =
       applyScope === "entire_track"
@@ -190,7 +354,7 @@ export function FacecamPanel({
         : `marked In/Out range on Track V${sourceTrack}`;
     onBusyChange(
       effMode === "resolve_color_page"
-        ? overrides.per_clip_auto
+        ? overrides.per_clip_auto && !isCompoundLocked
           ? `Analyzing clips & applying per-clip 3D LUTs to ${scopeText} on Resolve Color Page...`
           : `Compiling 33×33×33 3D LUT & applying to ${scopeText} on Resolve Color Page...`
         : `Rendering M2 VideoToolbox 3D Denoise + 3D LUT + CAS for ${scopeText} onto Track V${targetOverlayTrack}...`
@@ -206,6 +370,7 @@ export function FacecamPanel({
         apply_scope: applyScope,
         target_clip_indices: analysis?.target_clip_indices ?? [],
         overrides: buildEffectiveOverrides(),
+        crop_region: cropRegion,
         timeline_fps: ctx?.timeline_fps || fps,
       });
       onSuccess(res.message);
@@ -229,7 +394,7 @@ export function FacecamPanel({
 
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      {/* LEFT COLUMN: Quick Controls & Presets */}
+      {/* LEFT COLUMN: Quick Controls, OBS FaceCam Region & Presets */}
       <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 lg:col-span-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -249,7 +414,10 @@ export function FacecamPanel({
                 <span>Facecam Track:</span>
                 <select
                   value={sourceTrack}
-                  onChange={(e) => setSourceTrack(Number(e.target.value))}
+                  onChange={(e) => {
+                    setSourceTrack(Number(e.target.value));
+                    setCropRegion(null);
+                  }}
                   className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-zinc-100"
                 >
                   {trackOptions.map((t) => (
@@ -286,12 +454,82 @@ export function FacecamPanel({
               </span>
               <span className="font-mono text-amber-300">{inRangeClipsCount} clip(s)</span>
             </div>
+
+            {(compoundClipsCount > 0 || frameMaskClipsCount > 0) && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {compoundClipsCount > 0 && (
+                  <span className="rounded-full border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-200">
+                    {compoundClipsCount} Compound Clip{compoundClipsCount === 1 ? "" : "s"} · Mode A LUT
+                  </span>
+                )}
+                {frameMaskClipsCount > 0 && (
+                  <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-200">
+                    Frame &amp; Mask Active (Auto-Analyzed)
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
+        {/* OBS 3840x2160 FaceCam Region Presets (Analysis & Preview Only) */}
+        <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+              <Crop className="h-3.5 w-3.5 text-amber-400" />
+              FaceCam Region (OBS 4K / PiP)
+            </span>
+            <span className="font-mono text-[10px] text-amber-300">
+              {Math.round(activeCrop.w * 100)}%×{Math.round(activeCrop.h * 100)}%
+            </span>
+          </div>
+          <p className="text-[10px] leading-relaxed text-zinc-500">
+            Non-destructive: isolates lighting &amp; skin analysis + preview only. Resolve crop &amp;
+            Frame &amp; Mask stay untouched.
+          </p>
+
+          <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+            {OBS_CROP_PRESETS.map((preset) => {
+              const selected = cropsMatch(activeCrop, preset.region);
+              return (
+                <button
+                  key={preset.key}
+                  type="button"
+                  onClick={() => setCropRegion(preset.region)}
+                  className={`rounded-lg border px-2 py-1.5 text-center font-medium transition ${
+                    selected
+                      ? "border-amber-400 bg-amber-500/15 text-amber-100"
+                      : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+            {analysis?.detected_subject_box && (
+              <button
+                type="button"
+                onClick={() => setCropRegion(analysis.detected_subject_box ?? null)}
+                className={`col-span-2 inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 font-medium transition ${
+                  cropsMatch(activeCrop, analysis.detected_subject_box)
+                    ? "border-emerald-400 bg-emerald-500/15 text-emerald-100"
+                    : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                }`}
+              >
+                <ScanFace className="h-3.5 w-3.5" /> Auto-Fit Frame &amp; Mask
+              </button>
+            )}
+          </div>
+        </div>
+
         {/* Hybrid Engine Mode Selector */}
         <div className="space-y-1.5">
-          <div className="text-xs font-medium text-zinc-400">Enhancement Engine Mode</div>
+          <div className="flex items-center justify-between text-xs font-medium text-zinc-400">
+            <span>Enhancement Engine Mode</span>
+            {isCompoundLocked && (
+              <span className="text-[10px] text-sky-300">Compound Clip → Mode A</span>
+            )}
+          </div>
           <div className="grid grid-cols-3 gap-1.5 text-[11px]">
             {(
               [
@@ -299,21 +537,28 @@ export function FacecamPanel({
                 ["resolve_color_page", "Mode A: Color", "3D LUT · Metal"],
                 ["ffmpeg_lowlight", "Mode B: Polish", "Denoise + LUT"],
               ] as const
-            ).map(([key, title, sub]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setOverrides((o) => ({ ...o, mode: key }))}
-                className={`flex flex-col items-start rounded-lg border p-2 text-left transition ${
-                  overrides.mode === key
-                    ? "border-amber-400 bg-amber-500/15 text-amber-100"
-                    : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                }`}
-              >
-                <span className="font-semibold">{title}</span>
-                <span className="text-[10px] opacity-75">{sub}</span>
-              </button>
-            ))}
+            ).map(([key, title, sub]) => {
+              const disabled = isCompoundLocked && key === "ffmpeg_lowlight";
+              const active = isCompoundLocked
+                ? key === "resolve_color_page"
+                : overrides.mode === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => setOverrides((o) => ({ ...o, mode: key }))}
+                  className={`flex flex-col items-start rounded-lg border p-2 text-left transition ${
+                    active
+                      ? "border-amber-400 bg-amber-500/15 text-amber-100"
+                      : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                  } disabled:cursor-not-allowed disabled:opacity-35`}
+                >
+                  <span className="font-semibold">{title}</span>
+                  <span className="text-[10px] opacity-75">{sub}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -352,7 +597,7 @@ export function FacecamPanel({
             Auto-Adapt Exposure, WB &amp; Skin Tones
           </label>
 
-          {sourceMode === "resolve_timeline" && (
+          {sourceMode === "resolve_timeline" && !isCompoundLocked && (
             <label className="flex items-start gap-2 text-zinc-300">
               <input
                 type="checkbox"
@@ -517,7 +762,7 @@ export function FacecamPanel({
         <button
           type="button"
           disabled={Boolean(busyLabel)}
-          onClick={handleAnalyze}
+          onClick={() => handleAnalyze()}
           className="flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-50"
         >
           <Eye className="h-4 w-4" />
@@ -525,19 +770,47 @@ export function FacecamPanel({
         </button>
       </section>
 
-      {/* RIGHT COLUMN: Preview + Pro Color Page Suite + Telemetry + Apply */}
+      {/* RIGHT COLUMN: Preview + Interactive FaceCam Box + Pro Color Page Suite + Telemetry + Apply */}
       <section className="space-y-4 lg:col-span-8">
-        {/* Before / After Split-Slider Viewer */}
+        {/* Before / After Split-Slider & Interactive FaceCam Box Viewer */}
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <SlidersHorizontal className="h-4 w-4 text-amber-400" />
               <h3 className="text-sm font-semibold text-white">
-                Before / After Split Preview
+                {previewView === "crop"
+                  ? "Select FaceCam Box (Drag Corners or Move)"
+                  : "Before / After Split Preview"}
               </h3>
             </div>
+
             {analysis && (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewView("split")}
+                    className={`rounded-md px-2.5 py-1 font-medium transition ${
+                      previewView === "split"
+                        ? "bg-amber-500/20 text-amber-200"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    Before / After
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewView("crop")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                      previewView === "crop"
+                        ? "bg-amber-500/20 text-amber-200"
+                        : "text-zinc-400 hover:text-zinc-200"
+                    }`}
+                  >
+                    <Crop className="h-3 w-3" /> Select FaceCam Box
+                  </button>
+                </div>
+
                 {analysis.lut_path && (
                   <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
                     1:1 Resolve 3D LUT Match
@@ -554,13 +827,97 @@ export function FacecamPanel({
             <div className="flex h-64 flex-col items-center justify-center rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 px-6 text-center text-xs text-zinc-500">
               <Camera className="mb-2 h-8 w-8 text-zinc-600" />
               <p>
-                Mark <strong>In (I)</strong> and <strong>Out (O)</strong> on your facecam in DaVinci
-                Resolve, then click <strong>Analyze Lighting &amp; Preview 3D LUT</strong> to inspect
-                the live Before/After Color Page grade.
+                Pick your FaceCam track (regular clip or <strong>Frame &amp; Mask Compound Clip</strong>),
+                optionally pick an OBS preset on the left, then click{" "}
+                <strong>Analyze Lighting &amp; Preview 3D LUT</strong>.
               </p>
+            </div>
+          ) : previewView === "crop" ? (
+            <div className="space-y-3">
+              <div className="relative mx-auto flex max-h-[380px] w-full items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-black select-none">
+                <div ref={cropStageRef} className="relative inline-block max-h-[380px]">
+                  <img
+                    src={analysis.full_frame_preview_url || analysis.raw_preview_url}
+                    alt="Full Frame FaceCam Selector"
+                    draggable={false}
+                    className="block max-h-[380px] w-auto object-contain"
+                  />
+
+                  {/* Interactive FaceCam ROI Drag-Box */}
+                  <div
+                    onPointerDown={(e) => handleCropPointerDown(e, "move")}
+                    style={{
+                      left: `${activeCrop.x * 100}%`,
+                      top: `${activeCrop.y * 100}%`,
+                      width: `${activeCrop.w * 100}%`,
+                      height: `${activeCrop.h * 100}%`,
+                      boxShadow: "0 0 0 9999px rgba(0,0,0,0.55)",
+                    }}
+                    className="absolute cursor-move border-2 border-amber-400 bg-amber-400/5"
+                  >
+                    <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-amber-500 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-950">
+                      FaceCam ROI · {Math.round(activeCrop.w * 100)}%×{Math.round(activeCrop.h * 100)}%
+                    </span>
+
+                    {/* 4 Corner Resize Handles */}
+                    {(
+                      [
+                        ["nw", "-top-1.5 -left-1.5 cursor-nwse-resize"],
+                        ["ne", "-top-1.5 -right-1.5 cursor-nesw-resize"],
+                        ["sw", "-bottom-1.5 -left-1.5 cursor-nesw-resize"],
+                        ["se", "-bottom-1.5 -right-1.5 cursor-nwse-resize"],
+                      ] as const
+                    ).map(([handle, posClass]) => (
+                      <div
+                        key={handle}
+                        onPointerDown={(e) => handleCropPointerDown(e, handle)}
+                        className={`absolute h-3.5 w-3.5 rounded-sm border-2 border-zinc-950 bg-amber-400 shadow ${posClass}`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono text-[11px] text-zinc-400">
+                  X {Math.round(activeCrop.x * 100)}% · Y {Math.round(activeCrop.y * 100)}% · W{" "}
+                  {Math.round(activeCrop.w * 100)}% · H {Math.round(activeCrop.h * 100)}%
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCropRegion(FULL_FRAME_CROP)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                  >
+                    Reset Full Frame
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(busyLabel)}
+                    onClick={() => handleAnalyze(activeCrop)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                  >
+                    <Eye className="h-3.5 w-3.5" /> Re-Analyze This Box
+                  </button>
+                </div>
+              </div>
             </div>
           ) : (
             <div className="space-y-3">
+              {cropNeedsReanalyze && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  <span>FaceCam region updated — click Re-Analyze to update lighting &amp; preview.</span>
+                  <button
+                    type="button"
+                    disabled={Boolean(busyLabel)}
+                    onClick={() => handleAnalyze(activeCrop)}
+                    className="rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                  >
+                    Re-Analyze
+                  </button>
+                </div>
+              )}
+
               <div className="relative mx-auto flex max-h-[380px] w-full items-center justify-center overflow-hidden rounded-xl border border-zinc-800 bg-black select-none">
                 <img
                   src={analysis.enhanced_preview_url}
@@ -646,7 +1003,7 @@ export function FacecamPanel({
               <button
                 type="button"
                 disabled={Boolean(busyLabel)}
-                onClick={handleAnalyze}
+                onClick={() => handleAnalyze()}
                 className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
               >
                 <RefreshCw className="h-3 w-3" /> Update Preview
@@ -1125,7 +1482,9 @@ export function FacecamPanel({
                   {ctx?.clips.length ?? analysis?.total_track_clips ?? "all"} clips)
                 </span>
                 <span className="text-[10px] opacity-80">
-                  {overrides.per_clip_auto
+                  {isCompoundLocked
+                    ? `Applies 33³ 3D LUT natively to every Compound & regular clip on V${sourceTrack}`
+                    : overrides.per_clip_auto
                     ? `Adaptive per-clip 3D LUT on every clip across V${sourceTrack}`
                     : `Compile 33³ 3D LUT once, apply natively across V${sourceTrack}`}
                 </span>
@@ -1153,27 +1512,31 @@ export function FacecamPanel({
             <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
               <span className="inline-flex items-center gap-1.5 text-zinc-400">
                 <Cpu className="h-3.5 w-3.5 text-emerald-400" />
-                {overrides.mode === "ffmpeg_lowlight" ||
-                (overrides.mode === "auto" && analysis?.effective_mode === "ffmpeg_lowlight")
+                {!isCompoundLocked &&
+                (overrides.mode === "ffmpeg_lowlight" ||
+                  (overrides.mode === "auto" && analysis?.effective_mode === "ffmpeg_lowlight"))
                   ? "Mode B · Apple Silicon VideoToolbox (Denoise + 3D LUT + CAS)"
+                  : isCompoundLocked
+                  ? "Mode A · Native Resolve Color Page 3D LUT (Compound Clip & Frame & Mask Safe)"
                   : "Mode A · Native Resolve Color Page 3D LUT (Metal GPU)"}
               </span>
-              {(overrides.mode === "ffmpeg_lowlight" ||
-                (overrides.mode === "auto" && analysis?.effective_mode === "ffmpeg_lowlight")) && (
-                <label className="flex items-center gap-1.5 text-zinc-300">
-                  Overlay Track:
-                  <select
-                    value={targetOverlayTrack}
-                    onChange={(e) => setTargetOverlayTrack(Number(e.target.value))}
-                    className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
-                  >
-                    <option value={2}>V2</option>
-                    <option value={3}>V3</option>
-                    <option value={4}>V4</option>
-                    <option value={5}>V5</option>
-                  </select>
-                </label>
-              )}
+              {!isCompoundLocked &&
+                (overrides.mode === "ffmpeg_lowlight" ||
+                  (overrides.mode === "auto" && analysis?.effective_mode === "ffmpeg_lowlight")) && (
+                  <label className="flex items-center gap-1.5 text-zinc-300">
+                    Overlay Track:
+                    <select
+                      value={targetOverlayTrack}
+                      onChange={(e) => setTargetOverlayTrack(Number(e.target.value))}
+                      className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-100"
+                    >
+                      <option value={2}>V2</option>
+                      <option value={3}>V3</option>
+                      <option value={4}>V4</option>
+                      <option value={5}>V5</option>
+                    </select>
+                  </label>
+                )}
             </div>
 
             <button
