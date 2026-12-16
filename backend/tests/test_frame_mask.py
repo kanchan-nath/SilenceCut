@@ -596,4 +596,220 @@ def test_frame_mask_remove_passes_export_comp_path_and_lua_commits_persistence()
     assert "_safe_remove_file(" in lua_src
 
 
+# ── TDD Tests for Bugs 1, 2, and 3 ───────────────────────────────────────────
+
+
+def test_bug3_lua_commit_saves_loaded_comp_renames_and_supports_restore() -> None:
+    """Bug 3 (CRITICAL): Lua _commit_fusion_comp must save loaded_comp, rename back, and expose restore_frame_mask_comp."""
+    from pathlib import Path
+
+    lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
+    lua_src = lua_path.read_text(encoding="utf-8")
+
+    # After importing & loading, Lua must rename back to original name when supported AND call loaded_comp:Save()
+    assert "loaded_comp:Save()" in lua_src
+    assert "RenameFusionCompByName" in lua_src
+    # Must support saving a persistent .comp backup when persistCompDir is provided
+    assert "persistCompDir" in lua_src
+    # Must expose restore_frame_mask_comp bridge action to recover comps dropped by Resolve
+    assert "handle_restore_frame_mask_comp" in lua_src
+    assert 'action == "restore_frame_mask_comp"' in lua_src
+    # _save_current_project must return boolean status so callers know if pm:SaveProject() succeeded
+    assert "project_saved" in lua_src
+
+
+def test_bug3_vault_persists_applied_state_auto_restores_on_context_and_clears_on_remove(tmp_path) -> None:
+    """Bug 3 (CRITICAL): Applied Frame & Mask clips persist to disk, auto-restore if dropped, and clear on remove."""
+    from app.core.frame_mask_engine import (
+        load_applied_frame_mask_state,
+        remove_applied_frame_mask_records,
+        save_applied_frame_mask_records,
+    )
+
+    state_dir = tmp_path / "frame_mask"
+    # 1. Persist applied clip state
+    save_applied_frame_mask_records(
+        state_dir,
+        timeline_name="MainEdit",
+        track_index=2,
+        records=[
+            {
+                "clip_index": 0,
+                "name": "FaceCam",
+                "tl_start": 10.0,
+                "tl_end": 25.0,
+                "comp_path": str(state_dir / "comps" / "v2_c0.comp"),
+                "fusion_cfg": {"fusionMaskTool": "EllipseMask"},
+            }
+        ],
+    )
+    loaded = load_applied_frame_mask_state(state_dir)
+    assert loaded["timelines"]["MainEdit"]["tracks"]["2"][0]["name"] == "FaceCam"
+
+    # 2. Simulate reopening Resolve where clip lost its Frame & Mask (has_frame_mask=False)
+    comp_file = state_dir / "comps" / "v2_c0.comp"
+    comp_file.parent.mkdir(parents=True, exist_ok=True)
+    comp_file.write_text("Composition { Tools = ordered() {} }", encoding="utf-8")
+
+    context_calls = 0
+
+    async def fake_execute(action: str, payload: dict) -> dict:
+        nonlocal context_calls
+        if action == "get_frame_mask_context":
+            context_calls += 1
+            return {
+                "project_name": "DemoProj",
+                "timeline_name": "MainEdit",
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "track_index": 2,
+                "bg_track_index": 1,
+                "video_track_count": 3,
+                "playhead_sec": 12.0,
+                "has_mark_in_out": False,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "FaceCam",
+                        "tl_start": 10.0,
+                        "tl_end": 25.0,
+                        "has_fusion_comp": context_calls > 1,
+                        "has_frame_mask": context_calls > 1,
+                    }
+                ],
+            }
+        if action == "restore_frame_mask_comp":
+            assert payload["trackIndex"] == 2
+            assert payload["compPath"] == str(comp_file)
+            return {"status": "ok", "restored_clips": 1}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.frame_mask_routes.bridge_manager") as mock_bm,
+        patch("app.api.frame_mask_routes.get_project_media_dir", return_value=state_dir),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.get("/api/frame-mask/context?track_index=2&bg_track_index=1")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["auto_restored_clips"] == 1
+        assert body["clips"][0]["has_frame_mask"] is True
+
+    # 3. Explicit remove deletes persisted records and .comp backup
+    removed_n = remove_applied_frame_mask_records(
+        state_dir,
+        timeline_name="MainEdit",
+        track_index=2,
+        clip_indices=[0],
+    )
+    assert removed_n == 1
+    assert not comp_file.exists()
+    after_rm = load_applied_frame_mask_state(state_dir)
+    assert after_rm["timelines"]["MainEdit"]["tracks"].get("2", []) == []
+
+
+def test_bug1_preview_cache_busting_headers_and_lua_mark_in_out_sync(tmp_path) -> None:
+    """Bug 1: Preview URLs must carry cache-busting ?v= + Cache-Control: no-store, and Lua must use _get_mark_in_out_info."""
+    from pathlib import Path
+
+    context_snap = {
+        "timeline_fps": 24.0,
+        "timeline_width": 1920,
+        "timeline_height": 1080,
+        "playhead_sec": 42.0,
+        "has_mark_in_out": True,
+        "mark_in_sec": 40.0,
+        "mark_out_sec": 45.0,
+        "items": [
+            {
+                "clip_index": 0,
+                "name": "OldClip",
+                "file_path": "",
+                "tl_start": 5.0,
+                "tl_end": 12.0,
+                "in_marked_range": False,
+            },
+            {
+                "clip_index": 1,
+                "name": "NewMarkedClip",
+                "file_path": "",
+                "tl_start": 39.0,
+                "tl_end": 48.0,
+                "in_marked_range": True,
+            },
+        ],
+        "bg_clip": None,
+    }
+
+    async def fake_execute(action: str, payload: dict) -> dict:
+        if action == "get_frame_mask_context":
+            return context_snap
+        if action == "export_frame_mask_stills":
+            with open(payload["fgPath"], "wb") as fh:
+                fh.write(b"\xff\xd8\xff\xe0fresh-jpeg")
+            return {"fg_exported": True, "bg_exported": False}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.frame_mask_routes.bridge_manager") as mock_bm,
+        patch("app.api.frame_mask_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.post(
+            "/api/frame-mask/preview-frame",
+            json={
+                "track_index": 2,
+                "bg_track_index": 1,
+                "use_mark_in_out": True,
+                "include_background": False,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["fg_clip_name"] == "NewMarkedClip"
+        assert "?v=" in body["fg_preview_url"]
+
+        # Stream endpoint must send Cache-Control: no-store
+        stream_path = body["fg_preview_url"].split("?")[0]
+        with patch("app.api.frame_mask_routes.find_job_media_file", return_value=next(tmp_path.glob("fg_*.jpg"))):
+            img_res = client.get(stream_path)
+            assert img_res.status_code == 200
+            assert "no-store" in img_res.headers.get("cache-control", "").lower()
+
+    # Verify Lua Frame & Mask uses unified _get_mark_in_out_info (checks both video & audio marks)
+    lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
+    lua_src = lua_path.read_text(encoding="utf-8")
+    fn_start = lua_src.index("local function handle_get_frame_mask_context")
+    fn_end = lua_src.index("local function _get_edit_transform", fn_start)
+    assert "_get_mark_in_out_info(" in lua_src[fn_start:fn_end]
+
+    # Verify export_frame_mask_stills clears stale files before exporting
+    stills_start = lua_src.index("local function handle_export_frame_mask_stills")
+    stills_end = lua_src.index("local function ", stills_start + 50)
+    assert "_safe_remove_file(" in lua_src[stills_start:stills_end]
+
+
+def test_bug2_lua_frame_mask_preserves_32bit_depth_and_lanczos_filter() -> None:
+    """Bug 2: Frame & Mask Fusion nodes must use Depth=4 (32-bit float) and FilterMethod='Lanczos'."""
+    from pathlib import Path
+
+    lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
+    lua_src = lua_path.read_text(encoding="utf-8")
+    fm_start = lua_src.index("local function handle_apply_frame_mask")
+    fm_end = lua_src.index("local function handle_remove_frame_mask", fm_start)
+    fm_block = lua_src[fm_start:fm_end]
+
+    assert 'clear_bg:SetInput("Depth", 4)' in fm_block
+    assert 'border_bg:SetInput("Depth", 4)' in fm_block
+    assert 'inner_xf:SetInput("FilterMethod", "Lanczos")' in fm_block
+    assert 'cutout:SetInput("FilterMethod", "Lanczos")' in fm_block
+    assert 'place_xf:SetInput("FilterMethod", "Lanczos")' in fm_block
+
+
+
 
