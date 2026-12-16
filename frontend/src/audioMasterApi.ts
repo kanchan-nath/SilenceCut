@@ -205,7 +205,8 @@ export async function fetchAudioMasterPresets(): Promise<AudioMasterPresetInfo[]
 
 export async function scanAudioMasterTimeline(
   settings: AudioMasterMixSettings,
-  includeDisabledTracks = true
+  includeDisabledTracks = true,
+  range?: { use_mark_in_out?: boolean; mark_in_sec?: number | null; mark_out_sec?: number | null }
 ): Promise<AudioMasterScanResponse> {
   const res = await fetch("/api/audio-master/scan", {
     method: "POST",
@@ -213,6 +214,7 @@ export async function scanAudioMasterTimeline(
     body: JSON.stringify({
       settings,
       include_disabled_tracks: includeDisabledTracks,
+      ...(range ?? {}),
     }),
   });
   return parseResponse<AudioMasterScanResponse>(res);
@@ -226,6 +228,9 @@ export async function renderAudioMasterMix(payload: {
   vo_anchor_lufs: number | null;
   tracks: AudioMasterTrackInfo[];
   settings: AudioMasterMixSettings;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<AudioMasterRenderResponse> {
   const res = await fetch("/api/audio-master/render", {
     method: "POST",
@@ -247,6 +252,9 @@ export async function applyAudioMasterMix(payload: {
   stems: AudioMasterStemArtifact[];
   final_mix: AudioMasterStemArtifact | null;
   timeline_fps: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<AudioMasterApplyResponse> {
   const res = await fetch("/api/audio-master/apply", {
     method: "POST",
