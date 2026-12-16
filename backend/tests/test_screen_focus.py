@@ -571,3 +571,150 @@ def test_lua_screen_focus_context_exposes_source_start_sec() -> None:
     ctx_block = lua_src[ctx_start:ctx_end]
     assert "GetLeftOffset" in ctx_block
     assert "source_start_sec" in ctx_block
+
+
+def test_preview_video_handles_still_image_clip_on_timeline(tmp_path) -> None:
+    """Still image clips on the timeline (.png/.jpg) produce a playable video-only MP4 for the marked duration."""
+    import shutil
+    from PIL import Image
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not installed")
+
+    img_path = tmp_path / "gmail_slide.png"
+    Image.new("RGB", (320, 180), color=(24, 48, 96)).save(img_path)
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(
+            return_value={
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 0.5,
+                "has_mark_in_out": True,
+                "mark_in_sec": 0.0,
+                "mark_out_sec": 2.0,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "gmail_slide.png",
+                        "file_path": str(img_path),
+                        "tl_start": 0.0,
+                        "tl_end": 5.0,
+                        "source_start_sec": 0.0,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        )
+
+        res = client.post(
+            "/api/screen-focus/preview-video",
+            json={"track_index": 3, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert ".mp4?v=" in body["video_url"]
+        assert body["duration_sec"] == pytest.approx(2.0, abs=0.1)
+        stream_path = body["video_url"].split("?")[0]
+        assert (tmp_path / "previews" / Path(stream_path).name).is_file()
+
+
+def test_preview_video_handles_compound_clip_via_resolve_bridge_render(tmp_path) -> None:
+    """Compound clips with empty file_path (like '1_1') render a video-only MP4 via Resolve bridge without 400 error."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not installed")
+
+    async def fake_execute(action: str, payload: dict):
+        if action == "get_screen_focus_context":
+            return {
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 33.8,
+                "has_mark_in_out": True,
+                "mark_in_sec": 30.7,
+                "mark_out_sec": 36.8,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "1_1",
+                        "file_path": "",
+                        "tl_start": 30.0,
+                        "tl_end": 40.0,
+                        "source_start_sec": 0.0,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        if action == "export_screen_focus_video_preview":
+            out_dir = Path(payload["outputDir"])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            rendered = out_dir / f"{payload['customName']}.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x180:rate=24:duration=1.5",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(rendered),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return {"video_path": str(rendered), "rendered": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.post(
+            "/api/screen-focus/preview-video",
+            json={"track_index": 3, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["clip_name"] == "1_1"
+        assert body["duration_sec"] == pytest.approx(6.1, abs=0.1)
+        assert ".mp4?v=" in body["video_url"]
+        actions_called = [call.args[0] for call in mock_bm.execute_command.call_args_list]
+        assert "export_screen_focus_video_preview" in actions_called
+
+
+def test_lua_has_export_screen_focus_video_preview_handler() -> None:
+    """SilenceCut.lua must define export_screen_focus_video_preview with video-only render, track solo & restore."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    assert "local function handle_export_screen_focus_video_preview" in lua_src
+    assert 'action == "export_screen_focus_video_preview"' in lua_src
+    fn_start = lua_src.index("local function handle_export_screen_focus_video_preview")
+    fn_end = lua_src.index("\nlocal function ", fn_start + 50)
+    fn_block = lua_src[fn_start:fn_end]
+    assert "ExportVideo = true" in fn_block
+    assert "ExportAudio = false" in fn_block
+    assert "DeleteRenderJob" in fn_block
+    assert "SetTrackEnable" in fn_block
+    assert "orig_enabled" in fn_block
