@@ -30,6 +30,7 @@ from app.config import (
     SUPPORTED_WHISPER_MODELS,
     TEMP_ROOT,
 )
+from app.version import get_version_info
 from app.core.chunker import (
     align_words_to_audio,
     build_ograf_caption_payload,
@@ -205,10 +206,13 @@ def _resolve_ograf_template_path(explicit_path: str | None) -> str:
 @router.get("/health")
 async def api_health() -> dict[str, Any]:
     """Return backend liveness, M2 memory/disk headroom, Whisper models, and Resolve bridge status."""
+    ver = get_version_info()
     return {
         "status": "ok",
         "service": "SilenceCut",
-        "version": "2.2.0",
+        "version": ver["version"],
+        "version_updated_at": ver["updated_at"],
+        "version_summary": ver["summary"],
         "busy": _heavy_job_lock.locked(),
         "system": get_system_health(),
         "bridge": bridge_manager.status(),
