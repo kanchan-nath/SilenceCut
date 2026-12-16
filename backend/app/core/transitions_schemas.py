@@ -126,7 +126,7 @@ class OverlayTransitionSettings(BaseModel):
     preset_id: TransitionPresetId = "whip_pan_left"
     duration_sec: float = Field(default=0.45, ge=0.2, le=1.2)
     fps: int = Field(default=30, ge=24, le=60)
-    resolution: TransitionResolution = "720p"
+    resolution: TransitionResolution = "1080p"
     sfx_style: TransitionSfxId = "auto"
     sfx_volume_db: float = Field(default=-9.0, ge=-24.0, le=0.0)
     accent_hex: str = "#F59E0B"
