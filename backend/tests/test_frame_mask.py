@@ -790,7 +790,7 @@ def test_bug1_preview_cache_busting_headers_and_lua_mark_in_out_sync(tmp_path) -
 
     # Verify export_frame_mask_stills clears stale files before exporting
     stills_start = lua_src.index("local function handle_export_frame_mask_stills")
-    stills_end = lua_src.index("local function ", stills_start + 50)
+    stills_end = lua_src.index("\nlocal function ", stills_start + 50)
     assert "_safe_remove_file(" in lua_src[stills_start:stills_end]
 
 
