@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 EmphasisMode = Literal["zoom_only", "spotlight_dim", "highlight_box"]
+FocusBoxShape = Literal["rect", "square", "circle"]
 ScreenFocusSourceMode = Literal["timeline_clip", "attached_image"]
 SfxPresetId = Literal["soft_whoosh", "crisp_ui_whoosh", "cinematic_glide", "subtle_click_glide", "none"]
 EasingStyle = Literal["ease_in_out", "cinematic", "snappy"]
@@ -19,6 +20,12 @@ class FocusWaypoint(BaseModel):
     y: float = Field(default=0.35, ge=0.02, le=0.98)
     zoom: float = Field(default=2.2, ge=1.0, le=5.0)
     hold_sec: float = Field(default=0.35, ge=0.0, le=10.0)
+    # Optional per-waypoint visual emphasis & focus shape overrides (None = inherit global)
+    box_width: float | None = Field(default=None, ge=0.05, le=0.95)
+    box_height: float | None = Field(default=None, ge=0.05, le=0.95)
+    box_shape: FocusBoxShape | None = None
+    box_corner_radius: float | None = Field(default=None, ge=0.0, le=1.0)
+    emphasis_mode: EmphasisMode | None = None
 
 
 class ScreenFocusParams(BaseModel):
