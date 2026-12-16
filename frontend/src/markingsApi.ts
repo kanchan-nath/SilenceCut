@@ -72,6 +72,9 @@ export interface MarkingRenderRequest {
   audio_track_index: number;
   bin_name: string;
   timeline_fps: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface MarkingRenderResponse {
