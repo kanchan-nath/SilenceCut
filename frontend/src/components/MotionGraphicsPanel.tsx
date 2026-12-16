@@ -19,6 +19,12 @@ import {
   type MotionTheme,
 } from "../motionApi";
 import type { WordTiming } from "../types";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface MotionGraphicsPanelProps {
   style: MotionStyle;
@@ -93,6 +99,7 @@ export function MotionGraphicsPanel({
   const [plan, setPlan] = useState<MotionPlanResponse | null>(null);
   const [rendered, setRendered] = useState<MotionRenderApplyResponse | null>(null);
   const [selectedClipIdx, setSelectedClipIdx] = useState(0);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
 
   const captionWords = useMemo(
     () =>
@@ -127,6 +134,7 @@ export function MotionGraphicsPanel({
         aspect_ratio: aspectRatio,
         accent_color: accentColor,
         ...src,
+        ...toRangePayload(range),
       });
       setPlan(res);
       setRendered(null);
@@ -165,6 +173,7 @@ export function MotionGraphicsPanel({
         add_markers: addMarkers,
         replace_existing: replaceExisting,
         timeline_fps: plan?.timeline_fps || fps,
+        ...toRangePayload(range),
       });
       setRendered(res);
       setSelectedClipIdx(0);
@@ -205,6 +214,13 @@ export function MotionGraphicsPanel({
           </div>
           <p className="text-xs text-zinc-400">{meta.subtitle}</p>
         </div>
+
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track plans beats across the whole timeline; switch to Mark In / Out to target a single clip range."
+        />
 
         {/* Aspect Ratio */}
         <div className="space-y-1.5 text-xs">
