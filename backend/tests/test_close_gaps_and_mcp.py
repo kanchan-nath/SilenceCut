@@ -51,7 +51,17 @@ def test_close_gaps_api_success():
     assert data["gaps_found"] == 3
     assert data["removed_gap_sec"] == 6.0
     assert data["stacked_clips"] == 8
-    mock_exec.assert_awaited_once_with("close_timeline_gaps", payload={}, timeout_sec=120.0)
+    mock_exec.assert_awaited_once_with(
+        "close_timeline_gaps",
+        payload={
+            "videoTrackIndex": 1,
+            "audioTrackIndex": 1,
+            "useMarkInOut": False,
+            "markInSec": None,
+            "markOutSec": None,
+        },
+        timeout_sec=120.0,
+    )
 
 
 def test_close_gaps_api_returns_503_when_bridge_offline():
