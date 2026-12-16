@@ -314,7 +314,112 @@ def build_screen_focus_keyframes(
     # Frame 0: Start unzoomed, emphasis 0, seeded with first waypoint's box geometry
     push_kf(0, first_fx, first_fy, 1.0, first_w, first_h, first_cr, 0.0, 0.0, unzoomed=True)
 
-    # Visit every waypoint
+    if params.timing_mode == "timestamp_pinned":
+        # Timestamp-pinned mode: each waypoint lands at its exact time_sec along the marked segment
+        n_wp = len(waypoints)
+        timed_wps: list[tuple[float, FocusWaypoint]] = []
+        for idx, wp in enumerate(waypoints):
+            if wp.time_sec is not None:
+                t_val = _clamp(wp.time_sec, 0.05, max(0.06, total_sec - 0.05))
+            else:
+                frac = (idx + 1) / float(n_wp + 1)
+                t_val = _clamp(total_sec * frac, 0.05, max(0.06, total_sec - 0.05))
+            timed_wps.append((t_val, wp))
+        timed_wps.sort(key=lambda pair: pair[0])
+
+        first_t, first_timed_wp = timed_wps[0]
+        first_fx = _clamp(first_timed_wp.x, 0.02, 0.98)
+        first_fy = _clamp(1.0 - first_timed_wp.y, 0.02, 0.98)
+        first_w, first_h, first_cr, _, _ = _resolve_waypoint_emphasis_and_box(
+            first_timed_wp, params, timeline_width, timeline_height
+        )
+        # Re-seed frame 0 with the sorted first waypoint's box geometry
+        focus_kfs[0] = {"frame": 0, "x": round(first_fx, 5), "y": round(first_fy, 5)}
+        width_kfs[0] = {"frame": 0, "value": round(first_w, 5)}
+        height_kfs[0] = {"frame": 0, "value": round(first_h, 5)}
+        cr_kfs[0] = {"frame": 0, "value": round(first_cr, 5)}
+
+        zoom_in_dur = max(0.08, min(params.zoom_in_sec, first_t))
+        zoom_in_start_sec = max(0.0, first_t - zoom_in_dur)
+        if zoom_in_start_sec > 0.04:
+            push_kf(
+                to_frame(zoom_in_start_sec),
+                first_fx,
+                first_fy,
+                1.0,
+                first_w,
+                first_h,
+                first_cr,
+                0.0,
+                0.0,
+                unzoomed=True,
+            )
+
+        pan_start_sec = first_t
+        last_hold_end_sec = first_t
+
+        for i, (wp_t, wp) in enumerate(timed_wps):
+            fx = _clamp(wp.x, 0.02, 0.98)
+            fy = _clamp(1.0 - wp.y, 0.02, 0.98)
+            z = _clamp(wp.zoom, 1.0, 5.0)
+            bw, bh, bcr, sv, hv = _resolve_waypoint_emphasis_and_box(
+                wp, params, timeline_width, timeline_height
+            )
+            arrive_f = to_frame(wp_t)
+            push_kf(arrive_f, fx, fy, z, bw, bh, bcr, sv, hv)
+
+            # Clamp hold so it does not collide with the next waypoint or clip end
+            if i < len(timed_wps) - 1:
+                next_t = timed_wps[i + 1][0]
+                max_hold = max(0.0, next_t - wp_t - 0.12)
+            else:
+                max_hold = max(0.0, total_sec - wp_t - 0.08)
+            eff_hold = min(max(0.0, wp.hold_sec), max_hold)
+            hold_end_sec = wp_t + eff_hold
+            if i == 0:
+                pan_start_sec = hold_end_sec
+            last_hold_end_sec = hold_end_sec
+
+            if eff_hold > 0.04:
+                hold_f = to_frame(hold_end_sec)
+                if hold_f > arrive_f:
+                    push_kf(hold_f, fx, fy, z, bw, bh, bcr, sv, hv)
+
+        last_t, last_wp = timed_wps[-1]
+        last_fx = _clamp(last_wp.x, 0.02, 0.98)
+        last_fy = _clamp(1.0 - last_wp.y, 0.02, 0.98)
+        last_w, last_h, last_cr, _, _ = _resolve_waypoint_emphasis_and_box(
+            last_wp, params, timeline_width, timeline_height
+        )
+        zoom_out_dur = max(0.08, min(params.zoom_out_sec, max(0.08, total_sec - last_hold_end_sec)))
+        zoom_out_end_sec = min(total_sec, last_hold_end_sec + zoom_out_dur)
+        out_f = to_frame(zoom_out_end_sec)
+        push_kf(out_f, last_fx, last_fy, 1.0, last_w, last_h, last_cr, 0.0, 0.0, unzoomed=True)
+
+        if end_frame > size_kfs[-1]["frame"]:
+            push_kf(end_frame, last_fx, last_fy, 1.0, last_w, last_h, last_cr, 0.0, 0.0, unzoomed=True)
+
+        final_frame = size_kfs[-1]["frame"]
+        pan_span = max(0.0, last_t - pan_start_sec) if len(timed_wps) > 1 else 0.0
+        return {
+            "total_frames": final_frame,
+            "zoom_in_sec": round(zoom_in_dur, 4),
+            "pan_start_sec": round(pan_start_sec, 4),
+            "pan_sec": round(pan_span, 4),
+            "zoom_out_start_sec": round(last_hold_end_sec, 4),
+            "zoom_out_sec": round(zoom_out_dur, 4),
+            "size_keyframes": size_kfs,
+            "center_keyframes": center_kfs,
+            "focus_keyframes": focus_kfs,
+            "width_keyframes": width_kfs,
+            "height_keyframes": height_kfs,
+            "corner_radius_keyframes": cr_kfs,
+            "spotlight_keyframes": spotlight_kfs,
+            "highlight_keyframes": highlight_kfs,
+            "emphasis_keyframes": emphasis_kfs,
+        }
+
+    # Auto-paced mode: visit every waypoint with even pan distribution
     cursor_sec = t_zoom_in
     seg_pan_sec = t_pan_total / max(1, len(waypoints) - 1) if len(waypoints) > 1 else 0.0
     pan_start_sec = cursor_sec + holds[0]
