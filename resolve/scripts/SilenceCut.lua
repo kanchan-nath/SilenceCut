@@ -1990,6 +1990,23 @@ local function handle_get_facecam_context(payload)
     local clip_fps = safe_num(props["FPS"], tl_fps)
     if clip_fps <= 0 then clip_fps = tl_fps end
     local file_path = safe_str(props["File Path"], "")
+    local clip_type = safe_str(props["Type"], "")
+    local is_compound = (#file_path == 0) or (string.find(string.lower(clip_type), "compound", 1, true) ~= nil)
+    local has_fm = false
+    local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+    if ok_cc and type(cc) == "number" and cc > 0 then
+      for ci = 1, cc do
+        local ok_c, comp = pcall(function() return it:GetFusionCompByIndex(ci) end)
+        if ok_c and comp then
+          local ok_t, t1 = pcall(function() return comp:FindTool("SilenceCut_FM_Shape") end)
+          local ok_t2, t2 = pcall(function() return comp:FindTool("SilenceCut_FM_Matte") end)
+          if (ok_t and t1 ~= nil) or (ok_t2 and t2 ~= nil) then
+            has_fm = true
+            break
+          end
+        end
+      end
+    end
     local s_frame = safe_num(it:GetStart(), tl_start_frame)
     local e_frame = safe_num(it:GetEnd(), tl_start_frame)
     local in_range = true
@@ -2007,6 +2024,8 @@ local function handle_get_facecam_context(payload)
       src_end_frame = safe_num(it:GetSourceEndFrame(), 0),
       clip_fps = clip_fps,
       in_marked_range = in_range,
+      is_compound_clip = is_compound,
+      has_frame_mask = has_fm,
     }
   end
 
@@ -4492,6 +4511,79 @@ local function handle_export_frame_mask_stills(payload)
     fg_exported = fg_ok,
     bg_exported = bg_ok,
     sample_timecode = target_tc,
+    error = export_err,
+  }
+end
+
+local function handle_export_facecam_stills(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+
+  local p = type(payload) == "table" and payload or {}
+  local track_idx = math.max(1, math.floor(safe_num(p.trackIndex, 1)))
+  local sample_times = type(p.sampleTimesSec) == "table" and p.sampleTimesSec or {}
+  local output_paths = type(p.outputPaths) == "table" and p.outputPaths or {}
+
+  if #sample_times == 0 or #output_paths == 0 then
+    error("sampleTimesSec and outputPaths must be non-empty lists.")
+  end
+
+  local orig_tc = safe_str(tl:GetCurrentTimecode(), "")
+  local orig_enabled = {}
+  for i = 1, v_count do
+    local ok_e, en = pcall(function() return tl:GetIsTrackEnabled("video", i) end)
+    orig_enabled[i] = (not ok_e) or (en ~= false)
+  end
+
+  local exported_paths = json.arr({})
+  local export_err = nil
+
+  local ok_run, run_err = pcall(function()
+    -- Isolate target FaceCam track (keeping Frame & Mask / Compound Clip effects intact)
+    for i = 1, v_count do
+      pcall(function() tl:SetTrackEnable("video", i, i == track_idx) end)
+    end
+    wait_sec(0.12)
+
+    local count = math.min(#sample_times, #output_paths)
+    for k = 1, count do
+      local t_sec = math.max(0.0, safe_num(sample_times[k], 0.0))
+      local out_path = safe_str(output_paths[k], "")
+      if #out_path > 0 then
+        _safe_remove_file(out_path)
+        local target_frame = tl_start_frame + math.floor(t_sec * tl_fps + 0.5)
+        local target_tc = _frames_to_timecode(target_frame, tl_fps)
+        pcall(function() tl:SetCurrentTimecode(target_tc) end)
+        wait_sec(0.12)
+        local ok_ex, res_ex = pcall(function() return proj:ExportCurrentFrameAsStill(out_path) end)
+        if ok_ex and res_ex == true then
+          exported_paths[#exported_paths + 1] = out_path
+        end
+      end
+    end
+  end)
+
+  if not ok_run then export_err = tostring(run_err) end
+
+  -- Always restore original video track enable states & playhead timecode
+  for i = 1, v_count do
+    pcall(function() tl:SetTrackEnable("video", i, orig_enabled[i]) end)
+  end
+  if #orig_tc > 0 then
+    pcall(function() tl:SetCurrentTimecode(orig_tc) end)
+  end
+
+  return {
+    exported_paths = exported_paths,
+    exported_count = #exported_paths,
+    track_index = track_idx,
     error = export_err,
   }
 end
@@ -7804,6 +7896,8 @@ local function _run_action(action, payload)
     return handle_remove_screen_focus(payload)
   elseif action == "export_frame_mask_stills" then
     return handle_export_frame_mask_stills(payload)
+  elseif action == "export_facecam_stills" then
+    return handle_export_facecam_stills(payload)
   elseif action == "get_image_anim_context" then
     return handle_get_image_anim_context(payload)
   elseif action == "export_image_anim_still" then
