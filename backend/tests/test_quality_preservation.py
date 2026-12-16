@@ -33,11 +33,16 @@ def test_lua_frame_mask_dynamic_zoom_and_image_anim_use_high_quality_filtering_a
     assert 'place_xf:SetInput("FilterMethod", "Lanczos")' in fm_block
 
     # Dynamic Zoom
-    assert 'dz:SetInput("FilterMethod", "Lanczos")' in lua_src
+    dz_start = lua_src.index("local function handle_apply_dynamic_zoom")
+    dz_end = lua_src.index("local function handle_remove_dynamic_zoom", dz_start)
+    assert 'xf:SetInput("FilterMethod", "Lanczos")' in lua_src[dz_start:dz_end]
 
     # Image Anim
-    assert 'ia_xf:SetInput("FilterMethod", "Lanczos")' in lua_src
-    assert 'crop_bg:SetInput("Depth", 4)' in lua_src
+    ia_start = lua_src.index("local function handle_apply_image_anim")
+    ia_end = lua_src.index("local function handle_remove_image_anim", ia_start)
+    ia_block = lua_src[ia_start:ia_end]
+    assert 'xf:SetInput("FilterMethod", "Lanczos")' in ia_block
+    assert 'cbg:SetInput("Depth", 4)' in ia_block
 
 
 def test_facecam_mode_b_uses_visually_lossless_prores_422_hq_primary() -> None:
