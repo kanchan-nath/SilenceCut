@@ -138,6 +138,9 @@ class AutoImageApplyRequest(BaseModel):
     timeline_fps: float = Field(default=24.0, gt=0.0)
     add_markers: bool = True
     replace_existing: bool = False
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     green_screen_mode: GreenScreenMode = "prekey_png"
     chroma_key_hex: str = Field(default="#00B140")
     key_similarity: float = Field(default=0.22, ge=0.01, le=0.6)
