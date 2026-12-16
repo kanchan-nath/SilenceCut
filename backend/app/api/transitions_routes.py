@@ -15,6 +15,7 @@ from app.bridge.manager import (
     bridge_manager,
 )
 from app.core.media_storage import get_shared_media_dir
+from app.core.range_scope import filter_cuts_to_range, resolve_effective_range
 from app.core.transitions_engine import (
     TRANSITION_PRESET_MAP,
     TRANSITION_PRESETS,
@@ -50,6 +51,9 @@ async def list_timeline_cuts(
     track_index: int = Query(default=1, ge=1, le=12),
     detection_mode: CutDetectionMode = Query(default="adjacent_cuts"),
     min_clip_duration_sec: float = Query(default=0.0, ge=0.0, le=30.0),
+    use_mark_in_out: bool = Query(default=False),
+    mark_in_sec: float | None = Query(default=None),
+    mark_out_sec: float | None = Query(default=None),
 ) -> TransitionsCutsResponse:
     """Inspect a DaVinci Resolve video track for adjacent cut seams or clip start/end triggers."""
     if not bridge_manager.is_connected():
@@ -75,6 +79,16 @@ async def list_timeline_cuts(
 
     tl_fps = float(snap.get("timeline_fps") or 24.0)
     raw_items = snap.get("items") or []
+    snap_has_mark = bool(snap.get("has_mark_in_out"))
+    snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+    try:
+        r_in, r_out = resolve_effective_range(
+            use_mark_in_out, mark_in_sec, mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     cuts = detect_track_trigger_points(
         raw_items,
         mode=detection_mode,
@@ -82,6 +96,8 @@ async def list_timeline_cuts(
         track_index=track_index,
         min_clip_duration_sec=min_clip_duration_sec,
     )
+    if r_in is not None and r_out is not None:
+        cuts = filter_cuts_to_range(cuts, r_in, r_out, time_key="time_sec")
 
     return TransitionsCutsResponse(
         connected=True,
@@ -91,6 +107,9 @@ async def list_timeline_cuts(
         video_track_count=max(1, int(snap.get("video_track_count") or 1)),
         detection_mode=detection_mode,
         clip_count=len(raw_items),
+        has_mark_in_out=snap_has_mark,
+        mark_in_sec=float(snap_mark_in) if snap_mark_in is not None else None,
+        mark_out_sec=float(snap_mark_out) if snap_mark_out is not None else None,
         cuts=cuts,
     )
 
@@ -174,10 +193,19 @@ async def apply_transitions(payload: TransitionApplyRequest) -> TransitionApplyR
         raise HTTPException(status_code=400, detail=f"Unknown transition preset: {payload.preset_id}")
 
     resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
+    effective_cuts = list(payload.cuts)
+    if payload.use_mark_in_out:
+        try:
+            r_in, r_out = resolve_effective_range(
+                True, payload.mark_in_sec, payload.mark_out_sec
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        effective_cuts = filter_cuts_to_range(effective_cuts, r_in, r_out, time_key="time_sec")
 
     # --- Tier A: Native Resolve AddTransition ---
     if spec.tier == "native":
-        if not payload.cuts:
+        if not effective_cuts:
             raise HTTPException(
                 status_code=400,
                 detail="Select at least one cut point on the timeline for native transitions.",
@@ -196,7 +224,7 @@ async def apply_transitions(payload: TransitionApplyRequest) -> TransitionApplyR
                     "rightClipIndex": c.right_clip_index,
                     "timeSec": c.time_sec,
                 }
-                for c in payload.cuts
+                for c in effective_cuts
             ],
         }
 
@@ -231,7 +259,7 @@ async def apply_transitions(payload: TransitionApplyRequest) -> TransitionApplyR
             job_id=resolved_job_id,
             preset_id=payload.preset_id,
             tier="native",
-            requested_cuts=len(payload.cuts),
+            requested_cuts=len(effective_cuts),
             dispatched=dispatched,
             resolve_payload=resolve_payload,
             bridge_result=bridge_result,
@@ -246,7 +274,7 @@ async def apply_transitions(payload: TransitionApplyRequest) -> TransitionApplyR
 
     placements = [
         {"cutTimeSec": float(c.time_sec), "label": f"Cut #{c.cut_index + 1}"}
-        for c in payload.cuts
+        for c in effective_cuts
     ]
     resolve_payload = {
         "binName": payload.bin_name,
