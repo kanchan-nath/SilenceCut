@@ -162,6 +162,31 @@ class ComputedCdl(BaseModel):
         }
 
 
+class FacecamCropRegion(BaseModel):
+    """Normalized [0..1] crop region for FaceCam Pro analysis & preview (non-destructive to Resolve)."""
+
+    x: float = Field(default=0.0, ge=0.0, le=0.95)
+    y: float = Field(default=0.0, ge=0.0, le=0.95)
+    w: float = Field(default=1.0, ge=0.05, le=1.0)
+    h: float = Field(default=1.0, ge=0.05, le=1.0)
+
+    def clamped(self) -> FacecamCropRegion:
+        x = max(0.0, min(0.95, float(self.x)))
+        y = max(0.0, min(0.95, float(self.y)))
+        w = max(0.05, min(1.0 - x, float(self.w)))
+        h = max(0.05, min(1.0 - y, float(self.h)))
+        return FacecamCropRegion(
+            x=round(x, 4),
+            y=round(y, 4),
+            w=round(w, 4),
+            h=round(h, 4),
+        )
+
+    def is_full_frame(self) -> bool:
+        c = self.clamped()
+        return c.x <= 0.002 and c.y <= 0.002 and c.w >= 0.996 and c.h >= 0.996
+
+
 class FacecamClipInfo(BaseModel):
     clip_index: int
     name: str
@@ -173,6 +198,8 @@ class FacecamClipInfo(BaseModel):
     src_end_frame: float = 0.0
     clip_fps: float = 24.0
     in_marked_range: bool = True
+    is_compound_clip: bool = False
+    has_frame_mask: bool = False
 
 
 class FacecamContextResponse(BaseModel):
@@ -195,6 +222,7 @@ class FacecamAnalyzeRequest(BaseModel):
     use_mark_in_out: bool = True
     range_start_sec: float | None = None
     range_end_sec: float | None = None
+    crop_region: FacecamCropRegion | None = None
     overrides: FacecamOverrides = Field(default_factory=FacecamOverrides)
     job_id: str | None = None
 
@@ -207,6 +235,9 @@ class FacecamAnalyzeResponse(BaseModel):
     duration_sec: float
     target_clip_indices: list[int] = Field(default_factory=list)
     total_track_clips: int = 0
+    is_compound_source: bool = False
+    detected_subject_box: FacecamCropRegion | None = None
+    applied_crop_region: FacecamCropRegion | None = None
     telemetry: LightingTelemetry
     effective_mode: FacecamMode
     cdl: ComputedCdl
@@ -214,6 +245,7 @@ class FacecamAnalyzeResponse(BaseModel):
     lut_path: str | None = None
     raw_preview_url: str
     enhanced_preview_url: str
+    full_frame_preview_url: str | None = None
     filter_chain_summary: str
 
 
@@ -227,6 +259,7 @@ class FacecamApplyRequest(BaseModel):
     apply_scope: Literal["entire_track", "marked_range"] = "entire_track"
     range_start_sec: float | None = None
     range_end_sec: float | None = None
+    crop_region: FacecamCropRegion | None = None
     target_clip_indices: list[int] = Field(default_factory=list)
     overrides: FacecamOverrides = Field(default_factory=FacecamOverrides)
     backup_version_name: str = "SilenceCut_Original"
@@ -239,6 +272,7 @@ class FacecamApplyRequest(BaseModel):
 class FacecamApplyResponse(BaseModel):
     job_id: str
     effective_mode: FacecamMode
+    is_compound_source: bool = False
     telemetry: LightingTelemetry
     cdl: ComputedCdl
     pro_grade: ProColorGrade | None = None
