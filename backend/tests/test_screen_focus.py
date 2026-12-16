@@ -576,14 +576,28 @@ def test_lua_screen_focus_context_exposes_source_start_sec() -> None:
 def test_preview_video_handles_still_image_clip_on_timeline(tmp_path) -> None:
     """Still image clips on the timeline (.png/.jpg) produce a playable video-only MP4 for the marked duration."""
     import shutil
-    from PIL import Image
+    import subprocess
 
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not Path(ffmpeg_bin).exists():
         pytest.skip("ffmpeg not installed")
 
     img_path = tmp_path / "gmail_slide.png"
-    Image.new("RGB", (320, 180), color=(24, 48, 96)).save(img_path)
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x183060:s=320x180",
+            "-frames:v",
+            "1",
+            str(img_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
 
     with (
         patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
