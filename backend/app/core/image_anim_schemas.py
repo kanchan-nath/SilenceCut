@@ -101,6 +101,9 @@ class ImageAnimContextResponse(BaseModel):
     timeline_height: int = 1080
     video_track_count: int = 1
     audio_track_count: int = 1
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     playhead_sec: float = 0.0
     playhead_frame: int = 0
     active_clip: ImageAnimClipInfo | None = None
@@ -213,7 +216,11 @@ class ImageAnimUndoResponse(BaseModel):
 
 
 class ImageAnimBatchApplyRequest(BaseModel):
-    """Apply a rotating sequence of animation presets + auto-synced SFX to all clips on a video track."""
+    """Apply a rotating sequence of animation presets + auto-synced SFX to clips on a video track."""
+
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
     track_index: int = Field(ge=1, le=16)
     preset_ids: list[ImageAnimPresetId] = Field(min_length=1, max_length=9)
@@ -249,7 +256,11 @@ class ImageAnimBatchApplyResponse(BaseModel):
 
 
 class ImageAnimBatchRemoveRequest(BaseModel):
-    """Remove SilenceCut Image Animation + linked SFX from every clip on a video track."""
+    """Remove SilenceCut Image Animation + linked SFX from clips on a video track."""
+
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
     track_index: int = Field(ge=1, le=16)
     audio_track_index: int | None = Field(default=None, ge=1, le=16)
