@@ -49,6 +49,7 @@ from app.core.ffmpeg_io import (
 )
 from app.core.media_storage import get_persistent_media_root, get_project_media_dir
 from app.core.proofread import run_accuracy_stage3
+from app.core.range_scope import resolve_effective_range
 from app.core.selective_srt import (
     parse_selective_srt,
     write_caption_pop_sfx_wav,
@@ -76,7 +77,9 @@ from app.models.schemas import (
     CaptionSyncStats,
     CaptionTranscribeRequest,
     CaptionTranscribeResponse,
+    CloseGapsRequest,
     KeptSegment,
+    MarkInOutResponse,
     PauseDecision,
     SelectiveSrtParseRequest,
     SelectiveSrtParseResponse,
@@ -216,6 +219,33 @@ async def api_health() -> dict[str, Any]:
     }
 
 
+@router.get("/resolve/mark-in-out", response_model=MarkInOutResponse)
+async def get_resolve_mark_in_out() -> MarkInOutResponse:
+    """Fetch active Resolve timeline Mark In/Out bounds, track counts, and playhead."""
+    if not bridge_manager.is_connected():
+        return MarkInOutResponse(connected=False)
+    try:
+        raw = await bridge_manager.execute_command("get_mark_in_out", {}, timeout_sec=15.0)
+    except BridgeUnavailableError:
+        return MarkInOutResponse(connected=False)
+    except BridgeExecutionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return MarkInOutResponse(
+        connected=True,
+        project_name=str(raw.get("project_name") or ""),
+        timeline_name=str(raw.get("timeline_name") or ""),
+        timeline_fps=float(raw.get("timeline_fps") or 24.0),
+        duration_sec=float(raw.get("duration_sec") or 0.0),
+        video_track_count=max(1, int(raw.get("video_track_count") or 1)),
+        audio_track_count=max(1, int(raw.get("audio_track_count") or 1)),
+        has_mark_in_out=bool(raw.get("has_mark_in_out", False)),
+        mark_in_sec=(float(raw["mark_in_sec"]) if raw.get("mark_in_sec") is not None else None),
+        mark_out_sec=(float(raw["mark_out_sec"]) if raw.get("mark_out_sec") is not None else None),
+        mark_duration_sec=(float(raw["mark_duration_sec"]) if raw.get("mark_duration_sec") is not None else None),
+        playhead_sec=float(raw.get("playhead_sec") or 0.0),
+    )
+
+
 @router.get("/timeline/snapshot", response_model=TimelineSnapshot)
 async def get_timeline_snapshot() -> TimelineSnapshot:
     """Fetch the active DaVinci Resolve timeline video + audio clip lists via the Lua/OFX bridge."""
@@ -333,9 +363,13 @@ async def _analyze_resolve_timeline(
     job_dir: Path,
     req: SilenceAnalyzeRequest,
 ) -> SilenceAnalyzeResponse:
-    """Analyze every clip on Track V1 of the active Resolve timeline using each clip's native FPS."""
+    """Analyze clips on the chosen Resolve video track, optionally scoped to Mark In/Out."""
     try:
-        raw_snap = await bridge_manager.execute_command("get_timeline_snapshot", timeout_sec=30.0)
+        raw_snap = await bridge_manager.execute_command(
+            "get_timeline_snapshot",
+            payload={"track_index": req.track_index},
+            timeout_sec=30.0,
+        )
     except BridgeUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except BridgeExecutionError as exc:
@@ -343,7 +377,43 @@ async def _analyze_resolve_timeline(
 
     snapshot = TimelineSnapshot.model_validate(raw_snap)
     if not snapshot.items:
-        raise HTTPException(status_code=400, detail="Active Resolve timeline has no video clips on V1.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Active Resolve timeline has no video clips on Track V{req.track_index}.",
+        )
+
+    tl_max_end = max((c.tl_end for c in snapshot.items), default=0.0)
+    try:
+        range_in, range_out = resolve_effective_range(
+            req.use_mark_in_out,
+            req.mark_in_sec,
+            req.mark_out_sec,
+            snapshot_mark_in=snapshot.mark_in_sec,
+            snapshot_mark_out=snapshot.mark_out_sec,
+            timeline_duration_sec=tl_max_end if tl_max_end > 0 else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    scoped = range_in is not None and range_out is not None
+
+    def _make_preserved_segment(clip, rel_start_sec: float, rel_end_sec: float, clip_fps: float) -> KeptSegment | None:
+        sf = clip.src_start_frame + int(round(rel_start_sec * clip_fps))
+        ef = min(clip.src_end_frame, clip.src_start_frame + int(round(rel_end_sec * clip_fps)))
+        if ef <= sf:
+            return None
+        return KeptSegment(
+            index=len(kept_segments),
+            clip_index=clip.clip_index,
+            media_pool_item_id=clip.media_pool_item_id,
+            name=clip.name,
+            file_path=clip.file_path,
+            start_sec=round(clip.tl_start + rel_start_sec, 4),
+            end_sec=round(clip.tl_start + rel_end_sec, 4),
+            start_frame=sf,
+            end_frame=ef,
+            clip_fps=clip_fps,
+        )
 
     kept_segments: list[KeptSegment] = []
     combined_peaks: list[float] = []
@@ -366,17 +436,59 @@ async def _analyze_resolve_timeline(
         if used_frames <= 0:
             continue
         clip_duration_sec = used_frames / clip_fps
-        wav_path = job_dir / f"clip_{clip.clip_index}.wav"
-        clip_offset_sec = total_duration_sec
 
+        if scoped:
+            assert range_in is not None and range_out is not None
+            if clip.tl_end <= range_in or clip.tl_start >= range_out:
+                if req.preserve_outside_range:
+                    seg = _make_preserved_segment(clip, 0.0, clip_duration_sec, clip_fps)
+                    if seg is not None:
+                        kept_segments.append(seg)
+                        total_duration_sec += clip_duration_sec
+                continue
+
+            ov_start = max(clip.tl_start, range_in)
+            ov_end = min(clip.tl_end, range_out)
+            rel_ov_start = max(0.0, ov_start - clip.tl_start)
+            rel_ov_end = min(clip_duration_sec, ov_end - clip.tl_start)
+            sub_dur = max(0.0, rel_ov_end - rel_ov_start)
+            if sub_dur <= 0.01:
+                continue
+
+            if req.preserve_outside_range and rel_ov_start > 0.01:
+                lead_seg = _make_preserved_segment(clip, 0.0, rel_ov_start, clip_fps)
+                if lead_seg is not None:
+                    kept_segments.append(lead_seg)
+                    total_duration_sec += rel_ov_start
+
+            sub_src_start_frame = clip.src_start_frame + int(round(rel_ov_start * clip_fps))
+            sub_src_end_frame = min(clip.src_end_frame, clip.src_start_frame + int(round(rel_ov_end * clip_fps)))
+            sub_clip = clip.model_copy(
+                update={
+                    "tl_start": ov_start,
+                    "tl_end": ov_end,
+                    "src_start_frame": sub_src_start_frame,
+                    "src_end_frame": sub_src_end_frame,
+                }
+            )
+            extract_src_sec = src_start_sec + rel_ov_start
+            extract_dur_sec = sub_dur
+            clip_offset_sec = ov_start
+        else:
+            sub_clip = clip
+            extract_src_sec = src_start_sec
+            extract_dur_sec = clip_duration_sec
+            clip_offset_sec = total_duration_sec
+
+        wav_path = job_dir / f"clip_{clip.clip_index}.wav"
         try:
             actual_dur, det, peaks, clip_mode, clip_fallback, clip_words = await asyncio.to_thread(
                 _process_file_audio,
                 clip.file_path,
                 wav_path,
                 req.params,
-                src_start_sec,
-                clip_duration_sec,
+                extract_src_sec,
+                extract_dur_sec,
                 120,
                 int(round(clip_offset_sec * 1000)),
             )
@@ -412,14 +524,20 @@ async def _analyze_resolve_timeline(
                 )
             )
 
-        total_duration_sec += clip_duration_sec if actual_dur <= 0 else actual_dur
+        total_duration_sec += extract_dur_sec if actual_dur <= 0 else actual_dur
         combined_peaks.extend(peaks)
         clip_segments = map_clip_intervals_to_kept_segments(
-            clip,
+            sub_clip,
             det.intervals,
             start_index=len(kept_segments),
         )
         kept_segments.extend(clip_segments)
+
+        if scoped and req.preserve_outside_range and rel_ov_end < clip_duration_sec - 0.01:
+            trail_seg = _make_preserved_segment(clip, rel_ov_end, clip_duration_sec, clip_fps)
+            if trail_seg is not None:
+                kept_segments.append(trail_seg)
+                total_duration_sec += clip_duration_sec - rel_ov_end
 
     kept_duration_sec = sum(max(0.0, seg.end_sec - seg.start_sec) for seg in kept_segments)
     removed_silence_sec = max(0.0, total_duration_sec - kept_duration_sec)
@@ -440,6 +558,10 @@ async def _analyze_resolve_timeline(
         breaths_removed_count=total_breaths_removed,
         fillers_removed_count=total_fillers_removed,
         words=all_words,
+        scoped_to_mark_in_out=scoped,
+        mark_in_sec=range_in,
+        mark_out_sec=range_out,
+        preserve_outside_range=req.preserve_outside_range,
     )
 
 
@@ -530,12 +652,19 @@ async def apply_silence_cuts(req: SilenceApplyRequest) -> dict[str, Any]:
 
 
 @router.post("/silence/close-gaps")
-async def close_timeline_gaps() -> dict[str, Any]:
-    """Close all empty gaps on V1 + linked A1 in-place on the active DaVinci Resolve timeline."""
+async def close_timeline_gaps(req: CloseGapsRequest | None = None) -> dict[str, Any]:
+    """Close empty gaps on the chosen video/audio tracks, optionally scoped to Mark In/Out."""
+    cfg = req or CloseGapsRequest()
     try:
         result = await bridge_manager.execute_command(
             "close_timeline_gaps",
-            payload={},
+            payload={
+                "videoTrackIndex": cfg.video_track_index,
+                "audioTrackIndex": cfg.audio_track_index,
+                "useMarkInOut": cfg.use_mark_in_out,
+                "markInSec": cfg.mark_in_sec,
+                "markOutSec": cfg.mark_out_sec,
+            },
             timeout_sec=120.0,
         )
     except BridgeUnavailableError as exc:
@@ -611,14 +740,24 @@ async def _transcribe_resolve_timeline(
     exported_audio_path: Path | None = None
     used_native_export = False
 
+    export_offset_ms = 0
     # 1. Primary AutoSubs-style path: native Resolve Audio-Only WAV Export
     try:
+        export_payload: dict[str, Any] = {
+            "outputDir": str(job_dir),
+            "customName": "resolve_timeline_audio",
+        }
+        if req.audio_track_index > 0:
+            export_payload["audioTrackIndex"] = req.audio_track_index
+        if req.use_mark_in_out:
+            export_payload["useMarkInOut"] = True
+            if req.mark_in_sec is not None:
+                export_payload["markInSec"] = req.mark_in_sec
+            if req.mark_out_sec is not None:
+                export_payload["markOutSec"] = req.mark_out_sec
         export_res = await bridge_manager.execute_command(
             "export_timeline_audio",
-            payload={
-                "outputDir": str(job_dir),
-                "customName": "resolve_timeline_audio",
-            },
+            payload=export_payload,
             timeout_sec=300.0,
         )
         if isinstance(export_res, dict):
@@ -626,6 +765,9 @@ async def _transcribe_resolve_timeline(
             exp_fps = float(export_res.get("timeline_fps") or 0.0)
             if exp_fps > 0:
                 timeline_fps = exp_fps
+            export_offset_sec = float(export_res.get("export_offset_sec") or 0.0)
+            if export_offset_sec > 0:
+                export_offset_ms = int(round(export_offset_sec * 1000))
             raw_wav = Path(str(export_res.get("wav_path") or ""))
             if raw_wav.is_file() and raw_wav.stat().st_size > 44:
                 exported_audio_path = raw_wav
@@ -740,13 +882,13 @@ async def _transcribe_resolve_timeline(
             asr_wav_path,
             req.model_key,
             req.language,
-            0,
+            export_offset_ms,
             initial_prompt=initial_prompt,
             low_power=req.low_power_mode,
         )
         if req.chunking.voice_sync_smoothing and all_words:
             all_words = await asyncio.to_thread(
-                align_words_to_audio, all_words, samples, sr, 0
+                align_words_to_audio, all_words, samples, sr, export_offset_ms
             )
     except HTTPException:
         raise
@@ -1024,6 +1166,32 @@ async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
     if not req.cues:
         raise HTTPException(status_code=400, detail="cues cannot be empty.")
 
+    target_cues = list(req.cues)
+    if req.use_mark_in_out:
+        snap_in = snap_out = None
+        if req.mark_in_sec is None or req.mark_out_sec is None:
+            try:
+                mio = await bridge_manager.execute_command("get_mark_in_out", {}, timeout_sec=15.0)
+                snap_in = mio.get("mark_in_sec")
+                snap_out = mio.get("mark_out_sec")
+            except (BridgeUnavailableError, BridgeExecutionError):
+                pass
+        try:
+            r_in, r_out = resolve_effective_range(
+                True, req.mark_in_sec, req.mark_out_sec, snapshot_mark_in=snap_in, snapshot_mark_out=snap_out
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        assert r_in is not None and r_out is not None
+        in_ms = int(round(r_in * 1000))
+        out_ms = int(round(r_out * 1000))
+        target_cues = [c for c in target_cues if in_ms <= c.start_ms <= out_ms]
+        if not target_cues:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No caption cues fall inside Mark In/Out ({r_in:.2f}s–{r_out:.2f}s).",
+            )
+
     ograf_path = _resolve_ograf_template_path(req.ograf_path)
     base_rgb = hex_to_rgb_floats(req.style.base_color)
     hi_rgb = hex_to_rgb_floats(req.style.highlight_color)
@@ -1039,7 +1207,7 @@ async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
                 cue, req.style, timeline_fps=req.timeline_fps
             ),
         }
-        for cue in req.cues
+        for cue in target_cues
     ]
 
     bridge_payload = {
@@ -1093,7 +1261,7 @@ async def apply_captions(req: CaptionApplyRequest) -> dict[str, Any]:
                 "category": "pop",
                 "label": f"Caption Pop #{cue.index + 1}",
             }
-            for cue in req.cues
+            for cue in target_cues
         ]
         try:
             sfx_res = await bridge_manager.execute_command(
