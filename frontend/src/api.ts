@@ -50,11 +50,31 @@ export async function fetchHealth(timeoutMs = 4000): Promise<HealthResponse> {
   }
 }
 
+export interface ResolveMarkInOutResponse {
+  connected: boolean;
+  timeline_name: string;
+  timeline_fps: number;
+  has_mark_in_out: boolean;
+  mark_in_sec: number | null;
+  mark_out_sec: number | null;
+  video_track_count: number;
+  audio_track_count: number;
+}
+
+export function fetchResolveMarkInOut(): Promise<ResolveMarkInOutResponse> {
+  return requestJson<ResolveMarkInOutResponse>("/api/resolve/mark-in-out");
+}
+
 export function analyzeSilence(body: {
   source_mode: "resolve_timeline" | "file";
   file_path: string | null;
   fps: number;
   params: SilenceParams;
+  track_index?: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
+  preserve_outside_range?: boolean;
 }): Promise<SilenceAnalyzeResponse> {
   return requestJson<SilenceAnalyzeResponse>("/api/silence/analyze", {
     method: "POST",
@@ -88,10 +108,16 @@ export interface CloseGapsResponse {
   project_saved?: boolean;
 }
 
-export function closeTimelineGaps(): Promise<CloseGapsResponse> {
+export function closeTimelineGaps(body?: {
+  video_track_index?: number;
+  audio_track_index?: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
+}): Promise<CloseGapsResponse> {
   return requestJson<CloseGapsResponse>("/api/silence/close-gaps", {
     method: "POST",
-    body: JSON.stringify({}),
+    body: JSON.stringify(body ?? {}),
   });
 }
 
@@ -104,6 +130,10 @@ export function transcribeCaptions(body: {
   low_power_mode?: boolean;
   chunking: ChunkingParams;
   accuracy?: AccuracyPipelineParams;
+  audio_track_index?: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<CaptionTranscribeResponse> {
   return requestJson<CaptionTranscribeResponse>("/api/captions/transcribe", {
     method: "POST",
@@ -155,6 +185,9 @@ export function applyCaptions(body: {
   sfx_track_index?: number;
   sfx_style?: import("./types").CaptionSfxStyle;
   sfx_volume_db?: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<Record<string, unknown>> {
   return requestJson<Record<string, unknown>>("/api/captions/apply", {
     method: "POST",
