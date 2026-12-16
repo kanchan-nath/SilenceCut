@@ -11,6 +11,7 @@ import numpy as np
 
 from app.core.facecam_schemas import (
     ComputedCdl,
+    FacecamCropRegion,
     FacecamMode,
     FacecamOverrides,
     FacecamPresetId,
@@ -124,7 +125,104 @@ def _estimate_noise_floor(luma: np.ndarray) -> float:
     return float(1.4826 * mad)
 
 
-def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
+def crop_rgb_frames(
+    frames: Sequence[np.ndarray],
+    crop_region: FacecamCropRegion | None,
+) -> list[np.ndarray]:
+    """Slice float32 RGB frames to the normalized FacecamCropRegion (non-destructive analysis ROI)."""
+    if not frames:
+        return []
+    if crop_region is None or crop_region.is_full_frame():
+        return list(frames)
+    c = crop_region.clamped()
+    cropped: list[np.ndarray] = []
+    for frame in frames:
+        arr = np.asarray(frame, dtype=np.float32)
+        h, w = arr.shape[0], arr.shape[1]
+        x0 = max(0, min(w - 16, int(round(c.x * w))))
+        y0 = max(0, min(h - 16, int(round(c.y * h))))
+        x1 = max(x0 + 16, min(w, int(round((c.x + c.w) * w))))
+        y1 = max(y0 + 16, min(h, int(round((c.y + c.h) * h))))
+        cropped.append(arr[y0:y1, x0:x1, :3])
+    return cropped
+
+
+def detect_non_black_subject_box(
+    frames: Sequence[np.ndarray],
+    luma_threshold: float = 0.035,
+) -> FacecamCropRegion | None:
+    """Detect bounding box of a Frame & Mask / PiP facecam sitting on a black/transparent background."""
+    if not frames:
+        return None
+    union_mask: np.ndarray | None = None
+    h, w = 0, 0
+    for frame in frames:
+        arr = np.asarray(frame, dtype=np.float32)
+        if arr.ndim != 3 or arr.shape[2] < 3:
+            continue
+        if arr.max() > 1.5:
+            arr = arr / 255.0
+        rgb = np.clip(arr[..., :3], 0.0, 1.0)
+        luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+        m = luma > luma_threshold
+        if union_mask is None:
+            union_mask = m
+            h, w = luma.shape
+        elif luma.shape == union_mask.shape:
+            union_mask = union_mask | m
+    if union_mask is None or h < 16 or w < 16:
+        return None
+    active_ratio = float(np.count_nonzero(union_mask)) / float(h * w)
+    # Only treat as a masked/PiP region if non-black pixels are clearly a bounded sub-region
+    if active_ratio < 0.015 or active_ratio > 0.88:
+        return None
+    ys, xs = np.where(union_mask)
+    if ys.size < 32 or xs.size < 32:
+        return None
+    # Use 1st/99th percentiles to ignore stray 1-pixel shadow noise
+    y0 = max(0, int(np.percentile(ys, 1)) - max(2, int(h * 0.01)))
+    y1 = min(h, int(np.percentile(ys, 99)) + max(2, int(h * 0.01)))
+    x0 = max(0, int(np.percentile(xs, 1)) - max(2, int(w * 0.01)))
+    x1 = min(w, int(np.percentile(xs, 99)) + max(2, int(w * 0.01)))
+    box = FacecamCropRegion(
+        x=x0 / float(w),
+        y=y0 / float(h),
+        w=(x1 - x0) / float(w),
+        h=(y1 - y0) / float(h),
+    ).clamped()
+    if box.is_full_frame():
+        return None
+    return box
+
+
+def load_still_frames_rgb(
+    image_paths: Sequence[Path],
+    target_width: int = 480,
+) -> list[np.ndarray]:
+    """Load Resolve-exported PNG/JPEG stills into float32 [0, 1] RGB arrays."""
+    from PIL import Image
+
+    frames: list[np.ndarray] = []
+    for p in image_paths:
+        if not p.is_file():
+            continue
+        with Image.open(p) as img:
+            rgb_img = img.convert("RGB")
+            iw, ih = rgb_img.size
+            if iw > target_width and iw > 0:
+                nh = max(32, int(round((ih / iw) * target_width)) // 2 * 2)
+                rgb_img = rgb_img.resize((target_width, nh), Image.Resampling.BILINEAR)
+            arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
+            frames.append(arr)
+    if not frames:
+        raise RuntimeError("Could not load any exported Resolve still frames for facecam analysis.")
+    return frames
+
+
+def analyze_rgb_frames(
+    frames: Sequence[np.ndarray],
+    ignore_black_border: bool = False,
+) -> LightingTelemetry:
     """Analyze 1..N float32 RGB frames in [0, 1] and return optical lighting telemetry."""
     if not frames:
         raise ValueError("At least one RGB frame is required for facecam analysis.")
@@ -150,15 +248,24 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
         rgb = np.clip(arr[..., :3], 0.0, 1.0)
         luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
 
-        p5, p95 = np.percentile(luma, [5, 95])
-        luma_means.append(float(np.mean(luma)))
+        # When analyzing a Frame & Mask circular/rounded Compound Clip, exclude pure-black surround
+        valid_mask = np.ones_like(luma, dtype=bool)
+        if ignore_black_border:
+            non_black = luma > 0.025
+            nb_ratio = float(np.count_nonzero(non_black)) / max(1, luma.size)
+            if 0.03 <= nb_ratio <= 0.96:
+                valid_mask = non_black
+
+        valid_luma = luma[valid_mask]
+        p5, p95 = np.percentile(valid_luma, [5, 95])
+        luma_means.append(float(np.mean(valid_luma)))
         luma_p5s.append(float(p5))
         luma_p95s.append(float(p95))
 
         # Trimmed midtone mask for stable white-balance measurement
-        mask = (luma >= max(0.05, p5)) & (luma <= min(0.95, p95))
+        mask = valid_mask & (luma >= max(0.05, p5)) & (luma <= min(0.95, p95))
         if np.count_nonzero(mask) < 32:
-            mask = np.ones_like(luma, dtype=bool)
+            mask = valid_mask
         r_m = float(np.mean(rgb[..., 0][mask])) + 1e-4
         g_m = float(np.mean(rgb[..., 1][mask])) + 1e-4
         b_m = float(np.mean(rgb[..., 2][mask])) + 1e-4
@@ -170,7 +277,8 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
         cb = 0.5 - 0.168736 * r_c - 0.331264 * g_c + 0.5 * b_c
         cr = 0.5 + 0.5 * r_c - 0.418688 * g_c - 0.081312 * b_c
         skin_mask = (
-            (luma >= 0.14)
+            valid_mask
+            & (luma >= 0.14)
             & (luma <= 0.90)
             & (cb >= 0.30)
             & (cb <= 0.50)
@@ -179,7 +287,7 @@ def analyze_rgb_frames(frames: Sequence[np.ndarray]) -> LightingTelemetry:
             & (r_c > b_c + 0.03)
         )
         s_count = int(np.count_nonzero(skin_mask))
-        s_ratio = s_count / max(1, luma.size)
+        s_ratio = s_count / max(1, int(np.count_nonzero(valid_mask)))
         skin_ratios.append(float(s_ratio))
         if s_count >= 24:
             sr = r_c[skin_mask]
