@@ -264,7 +264,14 @@ async def extract_screen_focus_preview(req: ScreenFocusPreviewRequest) -> Screen
 async def extract_screen_focus_video_preview(
     req: ScreenFocusVideoPreviewRequest,
 ) -> ScreenFocusVideoPreviewResponse:
-    """Extract the exact marked clip segment as a fast, video-only (no audio) MP4 for scrubbing in SilenceCut."""
+    """Extract the exact marked clip segment as a fast, video-only (no audio) MP4 for scrubbing in SilenceCut.
+
+    Supports all 3 timeline clip types automatically:
+      1. Local video clip on disk -> instant FFmpeg slice (-an, no audio)
+      2. Local still image clip on disk -> instant FFmpeg image-to-video loop (-an)
+      3. Compound clip (e.g. multi-image compound clip), generator, or multi-clip range ->
+         hardware-accelerated 720p video-only render via Resolve bridge (track solo + auto-restore)
+    """
     if not bridge_manager.is_connected():
         raise HTTPException(status_code=503, detail="DaVinci Resolve bridge is not connected.")
 
@@ -287,30 +294,31 @@ async def extract_screen_focus_video_preview(
     if not raw_items:
         raise HTTPException(status_code=404, detail=f"No video clips found on Track V{req.track_index}.")
 
+    marked_items = (
+        [c for c in raw_items if bool(c.get("in_marked_range", False))]
+        if (req.use_mark_in_out and has_mark)
+        else raw_items
+    )
     chosen = None
     if req.clip_index is not None:
         chosen = next((c for c in raw_items if int(c.get("clip_index", -1)) == req.clip_index), None)
-    if chosen is None and req.use_mark_in_out and has_mark:
-        chosen = next((c for c in raw_items if bool(c.get("in_marked_range", False))), None)
+    if chosen is None and marked_items:
+        chosen = marked_items[0]
     if chosen is None:
         chosen = raw_items[0]
-
-    src_path = Path(str(chosen.get("file_path", "")).strip())
-    if not str(src_path) or not src_path.is_file():
-        raise HTTPException(
-            status_code=400,
-            detail="Selected clip has no local video file path on disk. Use Pull Live Frame for generators or compound clips.",
-        )
 
     c_start = float(chosen.get("tl_start", 0.0))
     c_end = float(chosen.get("tl_end", c_start + 1.0))
     source_start = max(0.0, float(chosen.get("source_start_sec", 0.0) or 0.0))
 
     if req.use_mark_in_out and has_mark and mark_in is not None and mark_out is not None and mark_out > mark_in:
-        eff_in = max(c_start, mark_in)
-        eff_out = min(c_end, mark_out)
-        if eff_out <= eff_in:
-            eff_in, eff_out = c_start, c_end
+        if len(marked_items) > 1 and req.clip_index is None:
+            eff_in, eff_out = mark_in, mark_out
+        else:
+            eff_in = max(c_start, mark_in)
+            eff_out = min(c_end, mark_out)
+            if eff_out <= eff_in:
+                eff_in, eff_out = c_start, c_end
     else:
         eff_in, eff_out = c_start, c_end
 
@@ -327,46 +335,175 @@ async def extract_screen_focus_video_preview(
     vid_name = f"sf_vid_{job_id}.mp4"
     out_path = previews_dir / vid_name
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-ss",
-        f"{src_seek_sec:.4f}",
-        "-i",
-        str(src_path),
-        "-t",
-        f"{seg_dur:.4f}",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-vf",
-        "scale='min(1280,iw)':-2",
-        "-movflags",
-        "+faststart",
-        str(out_path),
-    ]
-    try:
+    src_str = str(chosen.get("file_path", "")).strip()
+    src_path = Path(src_str) if src_str else None
+    is_single_local_file = bool(
+        src_path is not None
+        and src_path.is_file()
+        and (req.clip_index is not None or len(marked_items) <= 1)
+    )
+    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
+
+    if is_single_local_file and src_path is not None:
+        if src_path.suffix.lower() in image_exts:
+            # Tier 2: Still image clip on timeline -> fast video loop of exact marked duration
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-loop",
+                "1",
+                "-framerate",
+                f"{max(12.0, min(60.0, fps)):.2f}",
+                "-i",
+                str(src_path),
+                "-t",
+                f"{seg_dur:.4f}",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "22",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+        else:
+            # Tier 1: Local video clip on disk -> fast FFmpeg slice (video-only, no audio)
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-ss",
+                f"{src_seek_sec:.4f}",
+                "-i",
+                str(src_path),
+                "-t",
+                f"{seg_dur:.4f}",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Video preview extraction failed: {exc}") from exc
+
+        if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+            err_tail = (proc.stderr or "")[-300:]
+            raise HTTPException(status_code=500, detail=f"FFmpeg video preview failed: {err_tail}")
+    else:
+        # Tier 3: Compound clip (e.g. 5-image compound clip), generator, or multi-clip range ->
+        # render fast 720p video-only preview via Resolve Deliver bridge
+        custom_name = f"sf_resolve_{job_id}"
+        try:
+            render_res = await bridge_manager.execute_command(
+                "export_screen_focus_video_preview",
+                {
+                    "trackIndex": req.track_index,
+                    "markInSec": round(eff_in, 4),
+                    "markOutSec": round(eff_out, 4),
+                    "outputDir": str(previews_dir),
+                    "customName": custom_name,
+                },
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Resolve compound clip video preview render failed: {exc}",
+            ) from exc
+
+        rendered_raw = Path(str(render_res.get("video_path", "")).strip())
+        if not rendered_raw.is_file() or rendered_raw.stat().st_size == 0:
+            matches = sorted(previews_dir.glob(f"{custom_name}*"))
+            rendered_raw = matches[0] if matches else rendered_raw
+
+        if not rendered_raw.is_file() or rendered_raw.stat().st_size == 0:
+            raise HTTPException(
+                status_code=500,
+                detail="Resolve did not output the compound clip preview video file.",
+            )
+
+        # Ensure browser-safe faststart H.264 MP4 with zero audio
+        if rendered_raw.suffix.lower() == ".mp4":
+            remux_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(rendered_raw),
+                "-an",
+                "-c:v",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+        else:
+            remux_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(rendered_raw),
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
         proc = await asyncio.to_thread(
             subprocess.run,
-            cmd,
+            remux_cmd,
             capture_output=True,
             text=True,
             timeout=90,
         )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Video preview extraction failed: {exc}") from exc
-
-    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-        err_tail = (proc.stderr or "")[-300:]
-        raise HTTPException(status_code=500, detail=f"FFmpeg video preview failed: {err_tail}")
+        if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+            if rendered_raw.suffix.lower() == ".mp4":
+                vid_name = rendered_raw.name
+            else:
+                err_tail = (proc.stderr or "")[-300:]
+                raise HTTPException(status_code=500, detail=f"Preview transcode failed: {err_tail}")
+        else:
+            try:
+                if rendered_raw.resolve() != out_path.resolve():
+                    rendered_raw.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     cache_v = int(time.time() * 1000)
+    clip_label = (
+        f"{chosen.get('name', f'Clip V{req.track_index}')}"
+        if (req.clip_index is not None or len(marked_items) <= 1)
+        else f"Track V{req.track_index} ({len(marked_items)} clips)"
+    )
     return ScreenFocusVideoPreviewResponse(
         job_id=job_id,
         timeline_width=tl_w,
@@ -375,7 +512,7 @@ async def extract_screen_focus_video_preview(
         duration_sec=round(seg_dur, 3),
         segment_start_sec=round(eff_in, 3),
         segment_end_sec=round(eff_out, 3),
-        clip_name=str(chosen.get("name", f"Clip V{req.track_index}")),
+        clip_name=clip_label,
         video_url=f"/api/screen-focus/asset/previews/{vid_name}?v={cache_v}",
     )
 
