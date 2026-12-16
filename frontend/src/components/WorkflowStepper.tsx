@@ -45,7 +45,8 @@ export type TabId =
   | "motion_graphics"
   | "eclipse"
   | "image_anim"
-  | "auto_images";
+  | "auto_images"
+  | "screen_focus";
 
 export interface WorkflowStepDef {
   id: TabId;
@@ -247,6 +248,16 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
     whyNow:
       "Batch-places JSON-timed overlay images (capped <=5s, clamped overlaps) onto any Resolve track V2–V12 with automatic Pre-Key transparent PNG or native Fusion DeltaKeyer.",
     icon: Images,
+  },
+  {
+    id: "screen_focus",
+    step: 20,
+    shortTitle: "Screen Focus",
+    title: "Screen Zoom & Pan Focus",
+    phase: "Overlays",
+    whyNow:
+      "Smoothly zoom into any macOS screenshot or timeline clip, pan left-to-right across waypoints with spotlight/highlight emphasis and synced whoosh SFX, plus 1-click Undo/Remove.",
+    icon: ZoomIn,
   },
 ] as const;
 
