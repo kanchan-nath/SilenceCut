@@ -2623,6 +2623,7 @@ local function handle_apply_dynamic_zoom(payload)
           local effective_edge_mode = has_fm_in_comp and 0 or edge_mode
           pcall(function() xf:SetInput("Center", { 0.5, 0.5 }) end)
           pcall(function() xf:SetInput("Pivot", { center_x, center_y }) end)
+          pcall(function() xf:SetInput("FilterMethod", "Lanczos") end)
           pcall(function() xf:SetInput("UseSizeAndAspect", 1) end)
           pcall(function() xf:SetInput("Edges", effective_edge_mode) end)
         end)
@@ -3153,27 +3154,12 @@ local function handle_get_frame_mask_context(payload)
   local cur_frame = _timecode_to_frames(tc, tl_fps) or tl_start_frame
   local playhead_sec = math.max(0.0, (cur_frame - tl_start_frame) / tl_fps)
 
-  local has_mark = false
-  local mark_in_sec = nil
-  local mark_out_sec = nil
-  local in_abs = nil
-  local out_abs = nil
-
-  local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
-  if ok_io and type(marks) == "table" then
-    local vm = marks["video"]
-    if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
-      local vin = safe_num(vm["in"], -1)
-      local vout = safe_num(vm["out"], -1)
-      if vin >= 0 and vout > vin then
-        has_mark = true
-        mark_in_sec = vin / tl_fps
-        mark_out_sec = vout / tl_fps
-        in_abs = tl_start_frame + vin
-        out_abs = tl_start_frame + vout
-      end
-    end
-  end
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+  local has_mark = (mio.has_mark_in_out == true)
+  local mark_in_sec = mio.mark_in_sec
+  local mark_out_sec = mio.mark_out_sec
+  local in_abs = mio.mark_in_frame
+  local out_abs = mio.mark_out_frame
 
   local v_items = tl:GetItemListInTrack("video", track_idx) or {}
   local items = json.arr({})
@@ -3417,12 +3403,13 @@ _get_best_fusion_comp = function(item)
   return best_comp, best_idx
 end
 
-_commit_fusion_comp = function(item, comp, export_comp_path, verify_tool_names, tag)
+_commit_fusion_comp = function(item, comp, export_comp_path, verify_tool_names, tag, persist_comp_path)
   if not item or not comp then return comp, false, "no_item_or_comp" end
 
   pcall(function() comp:SetData("SilenceCut.FM.Primed", true) end)
   pcall(function() comp:SetData("SilenceCut.SC.Primed", true) end)
   pcall(function() comp:Save() end)
+  wait_sec(0.05)
 
   local unique_path = _make_unique_comp_path(export_comp_path, tag or "commit")
   if not unique_path or #unique_path == 0 then
@@ -3454,8 +3441,8 @@ _commit_fusion_comp = function(item, comp, export_comp_path, verify_tool_names, 
   end
 
   local ok_imp, imp_comp = pcall(function() return item:ImportFusionComp(unique_path) end)
-  _safe_remove_file(unique_path)
   if not (ok_imp and imp_comp) then
+    _safe_remove_file(unique_path)
     return comp, false, "import_failed"
   end
 
@@ -3479,6 +3466,7 @@ _commit_fusion_comp = function(item, comp, export_comp_path, verify_tool_names, 
     for _, req_name in ipairs(verify_tool_names) do
       local ok_ft, found_tool = pcall(function() return loaded_comp:FindTool(req_name) end)
       if not (ok_ft and found_tool) then
+        _safe_remove_file(unique_path)
         if new_name and orig_name and new_name ~= orig_name then
           pcall(function() item:LoadFusionCompByName(orig_name) end)
           pcall(function() item:DeleteFusionCompByName(new_name) end)
@@ -3497,8 +3485,29 @@ _commit_fusion_comp = function(item, comp, export_comp_path, verify_tool_names, 
     end
   end
 
+  -- Bug 3 fix: Rename imported comp back to original name when Resolve supports it,
+  -- explicitly flush loaded_comp:Save() to project DB, and export persistent vault backup.
+  if orig_name and #orig_name > 0 and new_name and new_name ~= orig_name and item.RenameFusionCompByName then
+    local ok_rn, rn_res = pcall(function() return item:RenameFusionCompByName(new_name, orig_name) end)
+    if ok_rn and rn_res == true then
+      local ok_rl, reloaded = pcall(function() return item:LoadFusionCompByName(orig_name) end)
+      if ok_rl and reloaded then loaded_comp = reloaded end
+    end
+  end
+
   pcall(function() loaded_comp:SetData("SilenceCut.FM.Primed", true) end)
   pcall(function() loaded_comp:SetData("SilenceCut.SC.Primed", true) end)
+  pcall(function() loaded_comp:Save() end)
+  wait_sec(0.05)
+
+  if type(persist_comp_path) == "string" and #persist_comp_path > 0 then
+    local _, final_idx = _get_best_fusion_comp(item)
+    if final_idx <= 0 then final_idx = 1 end
+    _safe_remove_file(persist_comp_path)
+    pcall(function() item:ExportFusionComp(persist_comp_path, final_idx) end)
+  end
+
+  _safe_remove_file(unique_path)
   return loaded_comp, true, "committed"
 end
 
@@ -3676,6 +3685,7 @@ local function handle_apply_frame_mask(payload)
   local pop_out_sec = math.max(0.05, safe_num(payload.popOutSec, 0.30))
   local base_comp_path = safe_str(payload.baseCompPath, "")
   local export_comp_path = safe_str(payload.exportCompPath, "")
+  local persist_comp_dir = safe_str(payload.persistCompDir, "")
 
   -- Read Mark In/Out from Resolve if requested
   local has_mark = false
@@ -3687,18 +3697,11 @@ local function handle_apply_frame_mask(payload)
       in_abs = tl_start_frame + math.floor(safe_num(payload.markInSec, 0) * tl_fps + 0.5)
       out_abs = tl_start_frame + math.floor(safe_num(payload.markOutSec, 0) * tl_fps + 0.5)
     else
-      local ok_io, marks = pcall(function() return tl:GetMarkInOut() end)
-      if ok_io and type(marks) == "table" then
-        local vm = marks["video"]
-        if type(vm) == "table" and vm["in"] ~= nil and vm["out"] ~= nil then
-          local vin = safe_num(vm["in"], -1)
-          local vout = safe_num(vm["out"], -1)
-          if vin >= 0 and vout > vin then
-            has_mark = true
-            in_abs = tl_start_frame + vin
-            out_abs = tl_start_frame + vout
-          end
-        end
+      local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+      if mio.has_mark_in_out then
+        has_mark = true
+        in_abs = mio.mark_in_frame
+        out_abs = mio.mark_out_frame
       end
     end
   end
@@ -3732,6 +3735,7 @@ local function handle_apply_frame_mask(payload)
   local applied = 0
   local skipped = 0
   local last_err = nil
+  local applied_items = json.arr({})
 
   for idx, item in ipairs(v_items) do
     if target_set[idx] then
@@ -3891,6 +3895,7 @@ local function handle_apply_frame_mask(payload)
           pcall(function() inner_xf:SetInput("Center", { inner_cx, inner_cy }) end)
           pcall(function() inner_xf:SetInput("Size", inner_zoom) end)
           pcall(function() inner_xf:SetInput("Edges", 0) end)
+          pcall(function() inner_xf:SetInput("FilterMethod", "Lanczos") end)
 
           -- Auto-fit RectangleMask & Merge scale to the cropped/source pixel dimensions so
           -- Fusion Merge scales the cropped screen cleanly into the timeline canvas and
@@ -3927,12 +3932,13 @@ local function handle_apply_frame_mask(payload)
           pcall(function() shape:SetInput("SoftEdge", soft_edge) end)
           pcall(function() shape:SetInput("Solid", 1) end)
 
-          -- 3. Transparent canvas pinned to exact timeline resolution + masked Merge cutout
-          -- (ensures MediaOut1 always matches timeline dimensions so Edit-page scaling never crops)
+          -- 3. Transparent 32-bit float canvas pinned to exact timeline resolution + masked Merge cutout
+          -- (Depth=4 preserves full 10-bit/float color fidelity; Lanczos prevents scaling softness)
           local clear_bg = comp:AddTool("Background", -32768, -32768)
           if not clear_bg then error("Failed to add SilenceCut_FM_ClearBG") end
           pcall(function() clear_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_ClearBG" }) end)
           pcall(function() clear_bg:SetInput("UseFrameFormatSettings", 0) end)
+          pcall(function() clear_bg:SetInput("Depth", 4) end)
           pcall(function() clear_bg:SetInput("Width", tl_width) end)
           pcall(function() clear_bg:SetInput("Height", tl_height) end)
           pcall(function() clear_bg:SetInput("TopLeftRed", 0.0) end)
@@ -3945,6 +3951,7 @@ local function handle_apply_frame_mask(payload)
           pcall(function() cutout:SetAttrs({ TOOLS_Name = "SilenceCut_FM_Cutout" }) end)
           cutout:FindMainInput(1):ConnectTo(clear_bg:FindMainOutput(1))
           cutout:FindMainInput(2):ConnectTo(inner_xf:FindMainOutput(1))
+          pcall(function() cutout:SetInput("FilterMethod", "Lanczos") end)
           if math.abs(fit_merge_scale - 1.0) > 0.0005 then
             pcall(function() cutout:SetInput("Size", fit_merge_scale) end)
           end
@@ -3955,14 +3962,14 @@ local function handle_apply_frame_mask(payload)
 
           local current_out = cutout:FindMainOutput(1)
 
-          -- 4. Optional Border / Outline Ring
+          -- 4. Optional Border / Outline Ring (32-bit float)
           if border_enabled and border_w > 0.0001 then
             local b_shape = comp:AddTool(mask_tool_id, -32768, -32768)
-            local b_bg = comp:AddTool("Background", -32768, -32768)
+            local border_bg = comp:AddTool("Background", -32768, -32768)
             local b_merge = comp:AddTool("Merge", -32768, -32768)
-            if b_shape and b_bg and b_merge then
+            if b_shape and border_bg and b_merge then
               pcall(function() b_shape:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderShape" }) end)
-              pcall(function() b_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderBG" }) end)
+              pcall(function() border_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderBG" }) end)
               pcall(function() b_merge:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderMerge" }) end)
 
               pcall(function() b_shape:SetInput("Center", { 0.5, 0.5 }) end)
@@ -3975,16 +3982,17 @@ local function handle_apply_frame_mask(payload)
               pcall(function() b_shape:SetInput("BorderWidth", border_w) end)
               pcall(function() b_shape:SetInput("SoftEdge", 0.0008) end)
 
-              pcall(function() b_bg:SetInput("UseFrameFormatSettings", 0) end)
-              pcall(function() b_bg:SetInput("Width", tl_width) end)
-              pcall(function() b_bg:SetInput("Height", tl_height) end)
-              pcall(function() b_bg:SetInput("TopLeftRed", tonumber(border_rgb[1]) or 1.0) end)
-              pcall(function() b_bg:SetInput("TopLeftGreen", tonumber(border_rgb[2]) or 1.0) end)
-              pcall(function() b_bg:SetInput("TopLeftBlue", tonumber(border_rgb[3]) or 1.0) end)
-              pcall(function() b_bg:SetInput("TopLeftAlpha", border_opacity) end)
+              pcall(function() border_bg:SetInput("UseFrameFormatSettings", 0) end)
+              pcall(function() border_bg:SetInput("Depth", 4) end)
+              pcall(function() border_bg:SetInput("Width", tl_width) end)
+              pcall(function() border_bg:SetInput("Height", tl_height) end)
+              pcall(function() border_bg:SetInput("TopLeftRed", tonumber(border_rgb[1]) or 1.0) end)
+              pcall(function() border_bg:SetInput("TopLeftGreen", tonumber(border_rgb[2]) or 1.0) end)
+              pcall(function() border_bg:SetInput("TopLeftBlue", tonumber(border_rgb[3]) or 1.0) end)
+              pcall(function() border_bg:SetInput("TopLeftAlpha", border_opacity) end)
 
               b_merge:FindMainInput(1):ConnectTo(current_out)
-              b_merge:FindMainInput(2):ConnectTo(b_bg:FindMainOutput(1))
+              b_merge:FindMainInput(2):ConnectTo(border_bg:FindMainOutput(1))
               local bm_mask = _find_tool_input(b_merge, "EffectMask")
               if bm_mask then bm_mask:ConnectTo(b_shape:FindMainOutput(1)) end
               current_out = b_merge:FindMainOutput(1)
@@ -3999,6 +4007,7 @@ local function handle_apply_frame_mask(payload)
           pcall(function() place_xf:SetInput("Center", { place_cx, place_cy }) end)
           pcall(function() place_xf:SetInput("Size", outer_scale) end)
           pcall(function() place_xf:SetInput("Edges", 0) end)
+          pcall(function() place_xf:SetInput("FilterMethod", "Lanczos") end)
 
           if anim_enabled and anim_style ~= "none" and (active_end - active_start) >= 6 then
             local in_f = math.max(2, math.floor(pop_in_sec * tl_fps + 0.5))
@@ -4073,6 +4082,10 @@ local function handle_apply_frame_mask(payload)
         end)
         pcall(function() comp:Unlock() end)
 
+        local persist_comp_path = nil
+        if #persist_comp_dir > 0 then
+          persist_comp_path = persist_comp_dir .. "/v" .. tostring(track_idx) .. "_c" .. tostring(idx - 1) .. ".comp"
+        end
         local commit_status = "skipped"
         if ok_build then
           local committed_comp, _, c_status = _commit_fusion_comp(
@@ -4080,7 +4093,8 @@ local function handle_apply_frame_mask(payload)
             comp,
             export_comp_path,
             { "SilenceCut_FM_Shape", "SilenceCut_FM_PlaceXF" },
-            "fm"
+            "fm",
+            persist_comp_path
           )
           if committed_comp then comp = committed_comp end
           commit_status = tostring(c_status or "unknown")
@@ -4106,6 +4120,15 @@ local function handle_apply_frame_mask(payload)
 
         if ok_build then
           applied = applied + 1
+          local s_f = safe_num(item:GetStart(), tl_start_frame)
+          local e_f = safe_num(item:GetEnd(), tl_start_frame)
+          applied_items[#applied_items + 1] = {
+            clip_index = idx - 1,
+            name = safe_str(item:GetName(), ""),
+            tl_start = math.max(0.0, (s_f - tl_start_frame) / tl_fps),
+            tl_end = math.max(0.0, (e_f - tl_start_frame) / tl_fps),
+            comp_path = persist_comp_path or "",
+          }
         else
           skipped = skipped + 1
           last_err = tostring(build_err)
@@ -4126,8 +4149,10 @@ local function handle_apply_frame_mask(payload)
     )
   end
 
+  local project_saved = false
   if pm and pm.SaveProject then
-    pcall(function() pm:SaveProject() end)
+    local ok_sp, res_sp = pcall(function() return pm:SaveProject() end)
+    project_saved = (ok_sp and res_sp == true)
   end
 
   return {
@@ -4136,6 +4161,8 @@ local function handle_apply_frame_mask(payload)
     applied_clips = applied,
     skipped_clips = skipped,
     scoped_to_mark_in_out = has_mark,
+    project_saved = project_saved,
+    applied_items = applied_items,
   }
 end
 
@@ -4169,6 +4196,7 @@ local function handle_remove_frame_mask(payload)
   end
 
   local removed = 0
+  local removed_clip_indices = json.arr({})
   for idx, item in ipairs(v_items) do
     if target_set[idx] then
       local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
@@ -4197,20 +4225,104 @@ local function handle_remove_frame_mask(payload)
             _commit_fusion_comp(item, last_cleaned_comp, export_comp_path, {}, "rm_fm")
           end
           removed = removed + 1
+          removed_clip_indices[#removed_clip_indices + 1] = idx - 1
         end
       end
       wait_sec(0.01)
     end
   end
 
+  local project_saved = false
   if removed > 0 and pm and pm.SaveProject then
-    pcall(function() pm:SaveProject() end)
+    local ok_sp, res_sp = pcall(function() return pm:SaveProject() end)
+    project_saved = (ok_sp and res_sp == true)
   end
 
   return {
     timeline_name = safe_str(tl:GetName(), ""),
     track_index = track_idx,
     removed_clips = removed,
+    removed_clip_indices = removed_clip_indices,
+    project_saved = project_saved,
+  }
+end
+
+local function handle_restore_frame_mask_comp(payload)
+  local pm, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local clip_idx = math.max(0, math.floor(safe_num(payload.clipIndex, 0)))
+  local comp_path = safe_str(payload.compPath, "")
+  if #comp_path == 0 or not _safe_file_exists(comp_path) then
+    error("Persistent .comp backup file not found: " .. comp_path)
+  end
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local item = v_items[clip_idx + 1]
+  if not item then
+    error("Clip index " .. tostring(clip_idx) .. " not found on Track V" .. tostring(track_idx))
+  end
+
+  local names_before = _get_fusion_comp_names(item)
+  local before_set = {}
+  for _, nm in ipairs(names_before) do before_set[tostring(nm)] = true end
+  local orig_name = names_before[1] and tostring(names_before[1]) or nil
+
+  local ok_imp, imp_comp = pcall(function() return item:ImportFusionComp(comp_path) end)
+  if not (ok_imp and imp_comp) then
+    error("Failed to restore Fusion comp from backup: " .. comp_path)
+  end
+
+  local names_after = _get_fusion_comp_names(item)
+  local new_name = nil
+  for _, nm in ipairs(names_after) do
+    local s = tostring(nm)
+    if not before_set[s] then new_name = s end
+  end
+  if not new_name and #names_after > 0 then
+    new_name = tostring(names_after[#names_after])
+  end
+
+  local loaded_comp = imp_comp
+  if new_name and #new_name > 0 then
+    local ok_ld, loaded = pcall(function() return item:LoadFusionCompByName(new_name) end)
+    if ok_ld and loaded then loaded_comp = loaded end
+    for _, old_nm in ipairs(names_before) do
+      local os_nm = tostring(old_nm)
+      if os_nm ~= new_name then
+        pcall(function() item:DeleteFusionCompByName(os_nm) end)
+      end
+    end
+  end
+
+  if orig_name and #orig_name > 0 and new_name and new_name ~= orig_name and item.RenameFusionCompByName then
+    local ok_rn, rn_res = pcall(function() return item:RenameFusionCompByName(new_name, orig_name) end)
+    if ok_rn and rn_res == true then
+      local ok_rl, reloaded = pcall(function() return item:LoadFusionCompByName(orig_name) end)
+      if ok_rl and reloaded then loaded_comp = reloaded end
+    end
+  end
+
+  pcall(function() loaded_comp:SetData("SilenceCut.FM.Primed", true) end)
+  pcall(function() loaded_comp:SetData("SilenceCut.SC.Primed", true) end)
+  pcall(function() loaded_comp:Save() end)
+  wait_sec(0.05)
+
+  local project_saved = false
+  if pm and pm.SaveProject then
+    local ok_sp, res_sp = pcall(function() return pm:SaveProject() end)
+    project_saved = (ok_sp and res_sp == true)
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    clip_index = clip_idx,
+    restored_clips = 1,
+    project_saved = project_saved,
   }
 end
 
@@ -4272,9 +4384,12 @@ local function handle_export_frame_mask_stills(payload)
     bypassed_transforms = {}
   end
 
+  if #fg_path > 0 then _safe_remove_file(fg_path) end
+  if #bg_path > 0 then _safe_remove_file(bg_path) end
+
   local ok_run, run_err = pcall(function()
     pcall(function() tl:SetCurrentTimecode(target_tc) end)
-    wait_sec(0.08)
+    wait_sec(0.15)
 
     if #fg_path > 0 then
       -- Temporarily bypass existing SilenceCut_FM_* nodes AND Edit-page Transform
@@ -6296,6 +6411,7 @@ local function handle_apply_image_anim(payload)
         pcall(function() cmask:SetInput("SoftEdge", 0.0005) end)
 
         pcall(function() cbg:SetInput("UseFrameFormatSettings", 0) end)
+        pcall(function() cbg:SetInput("Depth", 4) end)
         pcall(function() cbg:SetInput("Width", src_w) end)
         pcall(function() cbg:SetInput("Height", src_h) end)
         pcall(function() cbg:SetInput("TopLeftRed", 0.0) end)
@@ -6319,6 +6435,7 @@ local function handle_apply_image_anim(payload)
 
     pcall(function() xf:SetInput("Edges", 0) end)
     pcall(function() xf:SetInput("Pivot", { 0.5, 0.5 }) end)
+    pcall(function() xf:SetInput("FilterMethod", "Lanczos") end)
 
     local use_aspect = (anim.use_size_and_aspect ~= false)
     pcall(function() xf:SetInput("UseSizeAndAspect", use_aspect and 1 or 0) end)
@@ -6767,6 +6884,7 @@ local _MUTATING_ACTIONS = {
   remove_dynamic_zoom = true,
   apply_frame_mask = true,
   remove_frame_mask = true,
+  restore_frame_mask_comp = true,
   apply_image_anim = true,
   remove_image_anim = true,
   apply_audio_master = true,
@@ -6849,6 +6967,8 @@ local function _run_action(action, payload)
     return handle_apply_frame_mask(payload)
   elseif action == "remove_frame_mask" then
     return handle_remove_frame_mask(payload)
+  elseif action == "restore_frame_mask_comp" then
+    return handle_restore_frame_mask_comp(payload)
   elseif action == "export_frame_mask_stills" then
     return handle_export_frame_mask_stills(payload)
   elseif action == "get_image_anim_context" then
