@@ -199,3 +199,27 @@ def preserve_outside_range_segments(
             {start_key: round(range_end, 4), end_key: round(timeline_duration_sec, 4)}
         )
     return result
+
+
+async def fetch_resolve_mark_in_out(bridge: Any, timeout_sec: float = 15.0) -> dict[str, Any]:
+    """Fetch Resolve Mark In/Out bounds with transparent fallback for older SilenceCut.lua workers.
+
+    If DaVinci Resolve is still running a pre-upgrade SilenceCut.lua in memory that does not
+    recognize ``get_mark_in_out``, automatically falls back to ``get_speed_context`` which
+    already returns ``has_mark_in_out``, ``mark_in_sec``, ``mark_out_sec``, and track counts.
+    """
+    from app.bridge.manager import BridgeExecutionError
+
+    try:
+        raw = await bridge.execute_command("get_mark_in_out", {}, timeout_sec=timeout_sec)
+    except BridgeExecutionError as exc:
+        if "Unsupported bridge action" not in str(exc):
+            raise
+        raw = await bridge.execute_command("get_speed_context", {}, timeout_sec=timeout_sec)
+
+    if isinstance(raw, dict):
+        mi = raw.get("mark_in_sec")
+        mo = raw.get("mark_out_sec")
+        if raw.get("mark_duration_sec") is None and mi is not None and mo is not None:
+            raw = {**raw, "mark_duration_sec": round(max(0.0, float(mo) - float(mi)), 4)}
+    return raw
