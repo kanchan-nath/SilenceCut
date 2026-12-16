@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import numpy as np
-import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from app.config import REPO_ROOT
 from app.core.facecam_analyzer import (
     analyze_rgb_frames,
     crop_rgb_frames,
     detect_non_black_subject_box,
+    load_still_frames_rgb,
 )
 from app.core.facecam_engine import (
     _build_crop_and_scale_vf,
@@ -22,6 +23,62 @@ from app.core.facecam_engine import (
 )
 from app.core.facecam_schemas import FacecamCropRegion
 from app.main import app
+
+
+def _write_rgb_png(arr_f32: np.ndarray, out_path: Path) -> None:
+    """Write a float32 [0,1] (H,W,3) array to PNG using FFmpeg (no Pillow dependency)."""
+    h, w, _ = arr_f32.shape
+    raw_bytes = (np.clip(arr_f32, 0.0, 1.0) * 255.0).astype(np.uint8).tobytes()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    assert ffmpeg_bin, "ffmpeg must be installed"
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{w}x{h}",
+            "-i",
+            "pipe:0",
+            str(out_path),
+        ],
+        input=raw_bytes,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0 and out_path.is_file(), proc.stderr.decode("utf-8", errors="ignore")
+
+
+def _probe_image_width(path: Path) -> int:
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffprobe_bin, "ffprobe must be installed"
+    proc = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return int((proc.stdout or "0").strip())
 
 
 def _make_obs_split_frame(w: int = 320, h: int = 180) -> np.ndarray:
@@ -90,17 +147,13 @@ def test_detect_non_black_subject_box_and_ignore_black_border() -> None:
     assert tel_ignored.luma_mean > 0.45
 
 
-def test_build_crop_and_scale_vf() -> None:
-    assert _build_crop_and_scale_vf(None, 960) == "scale='min(960,iw)':-2"
-    assert _build_crop_and_scale_vf(FacecamCropRegion(), 960) == "scale='min(960,iw)':-2"
-    vf = _build_crop_and_scale_vf(FacecamCropRegion(x=0.0, y=0.0, w=0.5, h=1.0), 960)
-    assert vf.startswith("crop=iw*0.50000:ih*1.00000:iw*0.00000:ih*0.00000,scale=")
-
-
-def test_render_before_after_preview_from_still(tmp_path: Path) -> None:
+def test_load_still_frames_rgb_and_render_preview_from_still(tmp_path: Path) -> None:
     still = tmp_path / "masked_still.png"
-    arr = (_make_masked_bubble_frame(320, 180) * 255).astype(np.uint8)
-    Image.fromarray(arr).save(still)
+    _write_rgb_png(_make_masked_bubble_frame(320, 180), still)
+
+    loaded = load_still_frames_rgb([still], target_width=320)
+    assert len(loaded) == 1
+    assert loaded[0].shape == (180, 320, 3)
 
     raw_out = tmp_path / "raw.jpg"
     enh_out = tmp_path / "enh.jpg"
@@ -119,8 +172,14 @@ def test_render_before_after_preview_from_still(tmp_path: Path) -> None:
     assert raw_out.is_file()
     assert enh_out.is_file()
     assert full_out.is_file()
-    with Image.open(raw_out) as im_crop, Image.open(full_out) as im_full:
-        assert im_crop.width < im_full.width
+    assert _probe_image_width(raw_out) < _probe_image_width(full_out)
+
+
+def test_build_crop_and_scale_vf() -> None:
+    assert _build_crop_and_scale_vf(None, 960) == "scale='min(960,iw)':-2"
+    assert _build_crop_and_scale_vf(FacecamCropRegion(), 960) == "scale='min(960,iw)':-2"
+    vf = _build_crop_and_scale_vf(FacecamCropRegion(x=0.0, y=0.0, w=0.5, h=1.0), 960)
+    assert vf.startswith("crop=iw*0.50000:ih*1.00000:iw*0.00000:ih*0.00000,scale=")
 
 
 def test_compound_clip_analyze_and_apply_forces_mode_a(tmp_path: Path) -> None:
@@ -155,11 +214,10 @@ def test_compound_clip_analyze_and_apply_forces_mode_a(tmp_path: Path) -> None:
             }
         if action == "export_facecam_stills":
             exported = []
-            arr = (_make_masked_bubble_frame(320, 180) * 255).astype(np.uint8)
+            arr = _make_masked_bubble_frame(320, 180)
             for out_p in payload["outputPaths"]:
                 p = Path(out_p)
-                p.parent.mkdir(parents=True, exist_ok=True)
-                Image.fromarray(arr).save(p)
+                _write_rgb_png(arr, p)
                 exported.append(str(p))
             return {"exported_paths": exported, "exported_count": len(exported), "track_index": 2}
         if action == "apply_facecam_color_grade":
