@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
-from app.core.bridge_manager import bridge_manager
+from app.core.resolve_bridge import bridge_manager
 from app.core.frame_mask_engine import ensure_base_fusion_comp
 from app.core.job_store import get_project_media_dir
 from app.core.screen_focus_engine import (
