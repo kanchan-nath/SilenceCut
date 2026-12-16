@@ -93,6 +93,10 @@ class TransitionsCutsResponse(BaseModel):
     timeline_fps: float = 24.0
     track_index: int = 1
     video_track_count: int = 1
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
+    scoped_to_mark_in_out: bool = False
     detection_mode: CutDetectionMode = "adjacent_cuts"
     clip_count: int = 0
     cuts: list[TimelineCutPoint] = Field(default_factory=list)
@@ -146,6 +150,9 @@ class TransitionApplyRequest(BaseModel):
     overlay_settings: OverlayTransitionSettings = Field(default_factory=OverlayTransitionSettings)
     overlay_video_track: int = Field(default=4, ge=2, le=12)
     overlay_audio_track: int = Field(default=3, ge=2, le=16)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     bin_name: str = "SilenceCut_Transitions"
     # Target cuts (empty + use_playhead=True places at current Resolve playhead for Tier B)
     cuts: list[TimelineCutPoint] = Field(default_factory=list)
