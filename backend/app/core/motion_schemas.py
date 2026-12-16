@@ -40,6 +40,9 @@ class MotionSlot(BaseModel):
 
 
 class MotionPlanRequest(BaseModel):
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     """Request to plan motion-graphic B-roll slots and compile a deterministic plan.js."""
 
     style: MotionStyle = "eclipse"
@@ -117,6 +120,9 @@ class MotionRenderApplyRequest(BaseModel):
     video_track_index: int = Field(default=2, ge=1, le=12)
     add_markers: bool = True
     replace_existing: bool = False
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     bin_name: str = "SilenceCut_MotionBRoll"
     timeline_fps: float = Field(default=24.0, gt=0.0)
     render_engine: RenderEngine = "auto"
