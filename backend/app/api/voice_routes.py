@@ -17,6 +17,7 @@ from app.bridge.manager import (
     bridge_manager,
 )
 from app.core.media_storage import find_job_media_file, get_project_media_dir
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 from app.core.voice_enhancer import (
     VOICE_PRESETS,
     TimelineAudioClip,
@@ -171,6 +172,23 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
     tl_name = str(snap.get("timeline_name") or "Resolve Timeline")
     audio_track_count = int(snap.get("audio_track_count") or max(1, source_track))
     items = snap.get("items") or []
+    snap_has_mark = bool(snap.get("has_mark_in_out"))
+    snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+
+    try:
+        r_in, r_out = resolve_effective_range(
+            payload.use_mark_in_out,
+            payload.mark_in_sec,
+            payload.mark_out_sec,
+            snap_mark_in,
+            snap_mark_out,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if r_in is not None and r_out is not None:
+        items = filter_items_by_range(items, r_in, r_out, start_key="tl_start", end_key="tl_end")
 
     clips: list[TimelineAudioClip] = []
     for it in items:
@@ -191,6 +209,16 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
             src_dur_sec = (src_end_frame - src_start_frame) / clip_fps
         else:
             src_dur_sec = tl_end - tl_start
+        if r_in is not None and r_out is not None:
+            clamped_start = max(tl_start, r_in)
+            clamped_end = min(tl_end, r_out)
+            if clamped_end <= clamped_start:
+                continue
+            trim_head = clamped_start - tl_start
+            src_start_sec += trim_head
+            src_dur_sec = clamped_end - clamped_start
+            tl_start = clamped_start - r_in
+            tl_end = clamped_end - r_in
         clips.append(
             TimelineAudioClip(
                 file_path=fp,
@@ -203,9 +231,10 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
         )
 
     if not clips:
+        range_note = f" within {r_in:.2f}s–{r_out:.2f}s" if (r_in is not None and r_out is not None) else ""
         raise HTTPException(
             status_code=404,
-            detail=f"No valid audio clips found on Track A{source_track} of timeline '{tl_name}'.",
+            detail=f"No valid audio clips found on Track A{source_track} of timeline '{tl_name}'{range_note}.",
         )
 
     def _assemble_and_analyze() -> tuple:
@@ -218,15 +247,19 @@ async def extract_voice_from_source(payload: VoiceExtractRequest) -> VoiceSource
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    range_tag = f" [{r_in:.1f}s–{r_out:.1f}s]" if (r_in is not None and r_out is not None) else ""
     return VoiceSourceResponse(
         job_id=resolved_job_id,
-        filename=f"{tl_name} · Track A{source_track} ({clip_count} clips)",
+        filename=f"{tl_name} · Track A{source_track}{range_tag} ({clip_count} clips)",
         raw_wav_path=str(raw_wav.resolve()),
         metrics=AudioMetricsModel(**asdict(metrics)),
         waveform_peaks=peaks,
         clip_count=clip_count,
         source_audio_track=source_track,
         audio_track_count=audio_track_count,
+        has_mark_in_out=snap_has_mark,
+        mark_in_sec=float(r_in) if r_in is not None else (float(snap_mark_in) if snap_mark_in is not None else None),
+        mark_out_sec=float(r_out) if r_out is not None else (float(snap_mark_out) if snap_mark_out is not None else None),
     )
 
 
@@ -284,6 +317,11 @@ async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessRespo
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    offset_sec = (
+        max(0.0, float(payload.mark_in_sec))
+        if (payload.use_mark_in_out and payload.mark_in_sec is not None)
+        else 0.0
+    )
     duration_frames = max(1, int(round(result.duration_sec * payload.timeline_fps)))
     resolve_payload = {
         "binName": payload.bin_name,
@@ -293,9 +331,12 @@ async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessRespo
         "replaceExisting": payload.replace_existing,
         "muteOriginalTrack": payload.mute_original_track,
         "filePath": result.output_wav_path,
-        "offsetSec": 0.0,
+        "offsetSec": offset_sec,
         "durationFrames": duration_frames,
         "durationMs": int(round(result.duration_sec * 1000.0)),
+        "useMarkInOut": payload.use_mark_in_out,
+        "markInSec": payload.mark_in_sec,
+        "markOutSec": payload.mark_out_sec,
     }
 
     dispatched = False
@@ -321,7 +362,7 @@ async def process_voice_audio(payload: VoiceProcessRequest) -> VoiceProcessRespo
                             "filePath": result.output_wav_path,
                             "trackIndex": payload.track_index,
                             "recordFrame": payload.timeline_start_frame,
-                            "offsetSec": 0.0,
+                            "offsetSec": offset_sec,
                             "durationFrames": duration_frames,
                             "durationMs": int(round(result.duration_sec * 1000.0)),
                             "category": "voice",
