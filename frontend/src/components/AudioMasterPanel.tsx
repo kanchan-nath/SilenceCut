@@ -30,6 +30,12 @@ import {
   type AudioMasterTrackInfo,
   type AudioRole,
 } from "../audioMasterApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface AudioMasterPanelProps {
   fps: number;
@@ -185,6 +191,7 @@ export function AudioMasterPanel({
   const [presets, setPresets] = useState<AudioMasterPresetInfo[]>([]);
   const [settings, setSettings] = useState<AudioMasterMixSettings>(DEFAULT_SETTINGS);
   const [scanData, setScanData] = useState<AudioMasterScanResponse | null>(null);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [tracks, setTracks] = useState<AudioMasterTrackInfo[]>([]);
   const [expandedTracks, setExpandedTracks] = useState<Record<number, boolean>>({});
   const [renderData, setRenderData] = useState<AudioMasterRenderResponse | null>(null);
@@ -248,7 +255,7 @@ export function AudioMasterPanel({
     onSuccess(null);
     onBusyChange("Scanning Track A1 voiceover anchor & classifying all SFX/BGM tracks...");
     try {
-      const res = await scanAudioMasterTimeline(settings, true);
+      const res = await scanAudioMasterTimeline(settings, true, toRangePayload(range));
       setScanData(res);
       setTracks(res.tracks);
       setRenderData(null);
@@ -329,6 +336,7 @@ export function AudioMasterPanel({
         vo_anchor_lufs: scanData.vo_anchor_lufs,
         tracks,
         settings,
+        ...toRangePayload(range),
       });
       setRenderData(res);
       setTracks(res.tracks);
@@ -371,6 +379,7 @@ export function AudioMasterPanel({
         stems: renderData.stems,
         final_mix: renderData.final_mix,
         timeline_fps: scanData?.timeline_fps || fps,
+        ...toRangePayload(range),
       });
       onApplied?.();
       if (res.output_mode === "in_place_duplicated_timeline") {
@@ -413,6 +422,13 @@ export function AudioMasterPanel({
             CPU Only
           </span>
         </div>
+
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track masters all audio tracks; toggle Mark In / Out to scan, render, and apply only clips in your range."
+        />
 
         {/* Scan Button */}
         <button
