@@ -101,6 +101,10 @@ export function planMotionBroll(payload: {
   words?: MotionWord[];
   script_text?: string | null;
   total_duration_sec?: number | null;
+  audio_track_index?: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<MotionPlanResponse> {
   return motionJson<MotionPlanResponse>("/api/motion/plan", payload);
 }
@@ -118,9 +122,13 @@ export function renderAndApplyMotionBroll(payload: {
   plan_js?: string | null;
   apply_to_resolve: boolean;
   video_track_index: number;
+  audio_track_index?: number;
   add_markers: boolean;
   replace_existing: boolean;
   timeline_fps: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<MotionRenderApplyResponse> {
   return motionJson<MotionRenderApplyResponse>("/api/motion/render-and-apply", payload);
 }
