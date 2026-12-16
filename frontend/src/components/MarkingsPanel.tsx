@@ -31,6 +31,12 @@ import {
   type ScratchSoundId,
   type ScratchSoundPresetInfo,
 } from "../markingsApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface MarkingsPanelProps {
   fps: number;
@@ -282,6 +288,7 @@ export function MarkingsPanel({
   const [placements, setPlacements] = useState<MarkingPlacementItem[]>([]);
   const [newTimeInput, setNewTimeInput] = useState("0:05.00");
   const [lastRender, setLastRender] = useState<MarkingRenderResponse | null>(null);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
 
   // Live canvas preview state
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -515,6 +522,7 @@ export function MarkingsPanel({
         audio_track_index: audioTrack,
         bin_name: "SilenceCut_Markings",
         timeline_fps: playhead?.timeline_fps || fps,
+        ...toRangePayload(range),
       });
       setLastRender(res);
       if (dispatchToResolve && res.dispatched) {
@@ -549,6 +557,13 @@ export function MarkingsPanel({
             M2 Hardware ProRes 4444
           </span>
         </div>
+
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track places all scheduled markings; toggle Mark In / Out to filter placements to your range."
+        />
 
         {/* Style Selector */}
         <div className="space-y-1.5">
