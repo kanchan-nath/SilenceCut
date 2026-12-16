@@ -624,3 +624,138 @@ def ensure_base_fusion_comp(template_dir: Path) -> tuple[Path, Path]:
     export_comp_path = template_dir / "silencecut_export_tmp.comp"
     return base_comp_path, export_comp_path
 
+
+# ── Persistent Frame & Mask Vault (Bug 3: Survives App Close & Laptop Shutdown) ──
+
+_APPLIED_STATE_FILENAME = "applied_state.json"
+
+
+def load_applied_frame_mask_state(state_dir: Path) -> dict[str, Any]:
+    """Load persisted Frame & Mask applied state from disk."""
+    import json
+
+    state_file = state_dir / _APPLIED_STATE_FILENAME
+    if not state_file.is_file():
+        return {"version": 1, "timelines": {}}
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("timelines"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "timelines": {}}
+
+
+def _write_applied_frame_mask_state(state_dir: Path, data: dict[str, Any]) -> Path:
+    """Atomically write applied_state.json to disk."""
+    import json
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / _APPLIED_STATE_FILENAME
+    tmp_file = state_dir / f"{_APPLIED_STATE_FILENAME}.tmp"
+    tmp_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp_file.replace(state_file)
+    return state_file
+
+
+def save_applied_frame_mask_records(
+    state_dir: Path,
+    timeline_name: str,
+    track_index: int,
+    records: list[dict[str, Any]],
+) -> Path:
+    """Upsert applied Frame & Mask clip records (with .comp backup paths) into persistent vault."""
+    import time
+
+    tl_key = (timeline_name or "default").strip() or "default"
+    tr_key = str(int(track_index))
+    state = load_applied_frame_mask_state(state_dir)
+    timelines = state.setdefault("timelines", {})
+    tl_bucket = timelines.setdefault(tl_key, {"tracks": {}})
+    tracks = tl_bucket.setdefault("tracks", {})
+    existing: list[dict[str, Any]] = list(tracks.get(tr_key) or [])
+
+    now = round(time.time(), 3)
+    for rec in records:
+        c_idx = int(rec.get("clip_index", -1))
+        name = str(rec.get("name") or "")
+        tl_s = round(float(rec.get("tl_start") or 0.0), 3)
+        tl_e = round(float(rec.get("tl_end") or 0.0), 3)
+        entry = {
+            "clip_index": c_idx,
+            "name": name,
+            "tl_start": tl_s,
+            "tl_end": tl_e,
+            "comp_path": str(rec.get("comp_path") or ""),
+            "fusion_cfg": rec.get("fusion_cfg") or {},
+            "updated_at": now,
+        }
+        replaced = False
+        for i, prev in enumerate(existing):
+            same_idx = int(prev.get("clip_index", -999)) == c_idx and c_idx >= 0
+            same_span = (
+                abs(float(prev.get("tl_start") or 0.0) - tl_s) < 0.05
+                and abs(float(prev.get("tl_end") or 0.0) - tl_e) < 0.05
+                and str(prev.get("name") or "") == name
+            )
+            if same_idx or same_span:
+                old_comp = str(prev.get("comp_path") or "")
+                if old_comp and old_comp != entry["comp_path"]:
+                    try:
+                        Path(old_comp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                existing[i] = entry
+                replaced = True
+                break
+        if not replaced:
+            existing.append(entry)
+
+    tracks[tr_key] = existing
+    return _write_applied_frame_mask_state(state_dir, state)
+
+
+def remove_applied_frame_mask_records(
+    state_dir: Path,
+    timeline_name: str,
+    track_index: int,
+    clip_indices: list[int] | None = None,
+    remove_all_on_track: bool = False,
+) -> int:
+    """Remove persisted Frame & Mask clip records and delete their .comp backups on explicit Remove/Undo."""
+    tl_key = (timeline_name or "default").strip() or "default"
+    tr_key = str(int(track_index))
+    state = load_applied_frame_mask_state(state_dir)
+    tl_bucket = (state.get("timelines") or {}).get(tl_key)
+    if not isinstance(tl_bucket, dict):
+        return 0
+    tracks = tl_bucket.get("tracks")
+    if not isinstance(tracks, dict) or tr_key not in tracks:
+        return 0
+
+    existing: list[dict[str, Any]] = list(tracks.get(tr_key) or [])
+    if not existing:
+        return 0
+
+    idx_set = {int(i) for i in (clip_indices or [])}
+    kept: list[dict[str, Any]] = []
+    removed = 0
+    for rec in existing:
+        c_idx = int(rec.get("clip_index", -1))
+        should_remove = remove_all_on_track or (bool(idx_set) and c_idx in idx_set)
+        if should_remove:
+            removed += 1
+            comp_path = str(rec.get("comp_path") or "")
+            if comp_path:
+                try:
+                    Path(comp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            kept.append(rec)
+
+    tracks[tr_key] = kept
+    _write_applied_frame_mask_state(state_dir, state)
+    return removed
+
+
