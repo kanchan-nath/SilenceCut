@@ -22,7 +22,7 @@ from app.core.markings_engine import (
     render_marking_mov,
 )
 from app.core.media_storage import get_shared_media_dir
-from app.core.range_scope import filter_cuts_to_range, resolve_effective_range
+from app.core.range_scope import fetch_resolve_mark_in_out, filter_cuts_to_range, resolve_effective_range
 from app.core.markings_schemas import (
     MarkingRenderRequest,
     MarkingRenderResponse,
@@ -151,7 +151,7 @@ async def render_and_optionally_dispatch_marking(
         snap_in, snap_out = None, None
         if (payload.mark_in_sec is None or payload.mark_out_sec is None) and bridge_manager.is_connected():
             try:
-                mk = await bridge_manager.execute_command("get_mark_in_out", {})
+                mk = await fetch_resolve_mark_in_out(bridge_manager)
                 if mk.get("has_mark_in_out"):
                     snap_in = mk.get("mark_in_sec")
                     snap_out = mk.get("mark_out_sec")
