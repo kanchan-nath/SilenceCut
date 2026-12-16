@@ -126,8 +126,8 @@ export function VoiceEnhancerPanel({
   const [sourceAudioTrack, setSourceAudioTrack] = useState<number>(1);
   const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [detectedAudioTracks, setDetectedAudioTracks] = useState<number>(6);
-  const [trackIndex, setTrackIndex] = useState<number>(2);
-  const [muteOriginalTrack, setMuteOriginalTrack] = useState<boolean>(true);
+  const [trackIndex, setTrackIndex] = useState<number>(1);
+  const [muteOriginalTrack, setMuteOriginalTrack] = useState<boolean>(false);
   const [replaceExisting, setReplaceExisting] = useState<boolean>(true);
 
   // A/B Audio Player
@@ -217,9 +217,7 @@ export function VoiceEnhancerPanel({
 
   const handleSourceTrackChange = (nextTrack: number) => {
     setSourceAudioTrack(nextTrack);
-    if (trackIndex === nextTrack) {
-      setTrackIndex(Math.min(12, nextTrack + 1));
-    }
+    setTrackIndex(nextTrack);
   };
 
   const handleLoadFromSource = async () => {
@@ -320,13 +318,16 @@ export function VoiceEnhancerPanel({
     if (!source) return;
     onError(null);
     onSuccess(null);
+    const activeSourceTrack = source.source_audio_track ?? sourceAudioTrack;
+    const replacingOriginal = trackIndex === activeSourceTrack;
     onBusyChange(
       dispatchToResolve
-        ? `Mastering studio voice & placing onto Resolve Track A${trackIndex}...`
+        ? replacingOriginal
+          ? `Mastering studio voice & replacing original Track A${trackIndex} in-place...`
+          : `Mastering studio voice & placing onto Resolve Track A${trackIndex}...`
         : "Running Audacity Studio DSP chain (Repair, EQ, Dynamics & -14 LUFS mastering)..."
     );
     try {
-      const activeSourceTrack = source.source_audio_track ?? sourceAudioTrack;
       const res = await processVoiceMastering({
         job_id: source.job_id,
         raw_wav_path: source.raw_wav_path,
@@ -338,7 +339,7 @@ export function VoiceEnhancerPanel({
         track_index: trackIndex,
         bin_name: "SilenceCut_Voice",
         replace_existing: replaceExisting,
-        mute_original_track: muteOriginalTrack,
+        mute_original_track: replacingOriginal ? false : muteOriginalTrack,
         dispatch_to_resolve: dispatchToResolve,
         ...toRangePayload(range),
       });
@@ -347,7 +348,9 @@ export function VoiceEnhancerPanel({
       setAuditionMode("enhanced");
       if (dispatchToResolve) {
         onSuccess(
-          `Enhanced voice (${res.after_metrics.integrated_lufs.toFixed(1)} LUFS, 48 kHz/24-bit) placed on Resolve Track A${trackIndex}${muteOriginalTrack ? ` (Track A${activeSourceTrack} muted non-destructively)` : ""}.`
+          replacingOriginal
+            ? `Enhanced voice (${res.after_metrics.integrated_lufs.toFixed(1)} LUFS, 48 kHz/24-bit) replaced original Track A${trackIndex} in-place (video tracks untouched).`
+            : `Enhanced voice (${res.after_metrics.integrated_lufs.toFixed(1)} LUFS, 48 kHz/24-bit) placed on Resolve Track A${trackIndex}${muteOriginalTrack ? ` (Track A${activeSourceTrack} muted non-destructively)` : ""}.`
         );
       } else {
         onSuccess(
@@ -1367,62 +1370,81 @@ export function VoiceEnhancerPanel({
         </div>
 
         {/* DaVinci Resolve Export Card */}
-        <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
-              <Volume2 className="h-4 w-4 text-emerald-400" />
-              Send Mastered Voice to DaVinci Resolve
-            </span>
-            <span className="text-xs text-zinc-400">Non-destructive track placement</span>
-          </div>
+        {(() => {
+          const activeSourceTrack = source?.source_audio_track ?? sourceAudioTrack;
+          const replacingOriginal = trackIndex === activeSourceTrack;
+          return (
+            <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+                  <Volume2 className="h-4 w-4 text-emerald-400" />
+                  Send Mastered Voice to DaVinci Resolve
+                </span>
+                <span className="text-xs text-emerald-300/90">
+                  {replacingOriginal
+                    ? "Replaces original track in-place (video untouched)"
+                    : "Separate track placement"}
+                </span>
+              </div>
 
-          <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
-            <label className="flex items-center gap-1.5">
-              Target Track:
-              <select
-                value={trackIndex}
-                onChange={(e) => setTrackIndex(Number(e.target.value))}
-                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-zinc-200"
+              <div className="flex flex-wrap items-center gap-4 text-xs text-zinc-300">
+                <label className="flex items-center gap-1.5">
+                  Target Track:
+                  <select
+                    value={trackIndex}
+                    onChange={(e) => setTrackIndex(Number(e.target.value))}
+                    className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-amber-300"
+                  >
+                    {Array.from(
+                      { length: Math.max(6, detectedAudioTracks) },
+                      (_, i) => i + 1
+                    ).map((tr) => (
+                      <option key={tr} value={tr}>
+                        {tr === activeSourceTrack ? `A${tr} (Original)` : `A${tr}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {!replacingOriginal && (
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={muteOriginalTrack}
+                      onChange={(e) => setMuteOriginalTrack(e.target.checked)}
+                      className="rounded border-zinc-700 bg-zinc-950"
+                    />
+                    Mute original Track A{activeSourceTrack}
+                  </label>
+                )}
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={replaceExisting}
+                    onChange={(e) => setReplaceExisting(e.target.checked)}
+                    className="rounded border-zinc-700 bg-zinc-950"
+                  />
+                  {replacingOriginal
+                    ? `Replace original clips on Track A${trackIndex}`
+                    : "Replace previous enhanced clip"}
+                </label>
+              </div>
+
+              <button
+                type="button"
+                disabled={!source || !bridgeConnected || Boolean(busyLabel)}
+                onClick={() => handleProcess(true)}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
               >
-                <option value={2}>A2</option>
-                <option value={3}>A3</option>
-                <option value={4}>A4</option>
-                <option value={5}>A5</option>
-                <option value={6}>A6</option>
-              </select>
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input
-                type="checkbox"
-                checked={muteOriginalTrack}
-                onChange={(e) => setMuteOriginalTrack(e.target.checked)}
-                className="rounded border-zinc-700 bg-zinc-950"
-              />
-              Mute original Track A{source?.source_audio_track ?? sourceAudioTrack}
-            </label>
-            <label className="flex items-center gap-1.5">
-              <input
-                type="checkbox"
-                checked={replaceExisting}
-                onChange={(e) => setReplaceExisting(e.target.checked)}
-                className="rounded border-zinc-700 bg-zinc-950"
-              />
-              Replace previous enhanced clip
-            </label>
-          </div>
-
-          <button
-            type="button"
-            disabled={!source || !bridgeConnected || Boolean(busyLabel)}
-            onClick={() => handleProcess(true)}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
-          >
-            <Send className="h-4 w-4" />
-            {bridgeConnected
-              ? `Apply Studio Voice to Resolve Track A${trackIndex}`
-              : "Connect Resolve Bridge (Workspace → Scripts → SilenceCut) to Apply"}
-          </button>
-        </div>
+                <Send className="h-4 w-4" />
+                {bridgeConnected
+                  ? replacingOriginal
+                    ? `Apply & Replace Original Track A${trackIndex}`
+                    : `Apply Studio Voice to Resolve Track A${trackIndex}`
+                  : "Connect Resolve Bridge (Workspace → Scripts → SilenceCut) to Apply"}
+              </button>
+            </div>
+          );
+        })()}
 
         {/* Active DSP Filter Chain Debug View */}
         {result && (
