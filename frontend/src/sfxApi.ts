@@ -84,6 +84,9 @@ export interface SfxPlanRequest {
   global_gain_offset_db: number;
   provider: SfxPlannerProvider;
   model: string | null;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface SfxPlanResponse {
@@ -166,6 +169,9 @@ export function renderAndApplySfx(body: {
   global_gain_offset_db: number;
   bin_name?: string;
   dispatch_to_resolve: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<SfxRenderResponse> {
   return sfxRequest<SfxRenderResponse>("/api/sfx/render", {
     method: "POST",
@@ -181,10 +187,22 @@ export interface ResolveSfxContextResponse {
   cut_boundaries_sec: number[];
   speech_intervals: Array<{ start_sec: number; end_sec: number }>;
   file_paths: string[];
+  has_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
-export function fetchResolveSfxContext(): Promise<ResolveSfxContextResponse> {
-  return sfxRequest<ResolveSfxContextResponse>("/api/sfx/resolve-context", {
+export function fetchResolveSfxContext(
+  trackIndex = 1,
+  range?: { use_mark_in_out?: boolean; mark_in_sec?: number | null; mark_out_sec?: number | null }
+): Promise<ResolveSfxContextResponse> {
+  const params = new URLSearchParams({ track_index: String(trackIndex) });
+  if (range?.use_mark_in_out) {
+    params.set("use_mark_in_out", "true");
+    if (range.mark_in_sec != null) params.set("mark_in_sec", String(range.mark_in_sec));
+    if (range.mark_out_sec != null) params.set("mark_out_sec", String(range.mark_out_sec));
+  }
+  return sfxRequest<ResolveSfxContextResponse>(`/api/sfx/resolve-context?${params.toString()}`, {
     method: "POST",
   });
 }
