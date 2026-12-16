@@ -162,7 +162,7 @@ export function TransitionsPanel({
     if (!bridgeConnected) return;
     onError(null);
     try {
-      const data = await fetchTimelineCuts(sourceVideoTrack, detectionMode, toRangePayload(range));
+      const data = await fetchTimelineCuts(sourceVideoTrack, detectionMode, 0, toRangePayload(range));
       setCuts(data.cuts);
       setVideoTrackCount(Math.max(2, data.video_track_count));
       if (detectionMode === "adjacent_cuts") {
