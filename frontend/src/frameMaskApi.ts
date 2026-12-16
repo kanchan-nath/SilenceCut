@@ -183,6 +183,10 @@ export async function applyFrameMask(payload: {
 export async function removeFrameMask(payload: {
   track_index: number;
   clip_indices: number[];
+  scope?: TargetScope;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<FrameMaskRemoveResponse> {
   const res = await fetch("/api/frame-mask/remove", {
     method: "POST",
