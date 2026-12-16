@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from pathlib import Path
 
@@ -18,6 +19,9 @@ from app.core.frame_mask_engine import (
     compute_fusion_mask_payload,
     ensure_base_fusion_comp,
     extract_preview_frame_jpg,
+    load_applied_frame_mask_state,
+    remove_applied_frame_mask_records,
+    save_applied_frame_mask_records,
 )
 from app.core.frame_mask_schemas import (
     FrameMaskApplyRequest,
@@ -35,6 +39,28 @@ from app.core.media_storage import find_job_media_file, get_project_media_dir
 router = APIRouter(prefix="/api/frame-mask", tags=["frame_mask"])
 
 
+def _find_matching_vault_record(
+    saved_records: list[dict],
+    clip_index: int,
+    name: str,
+    tl_start: float,
+    tl_end: float,
+) -> dict | None:
+    """Match a timeline clip to a persisted vault record by clip_index or timeline span + name."""
+    for rec in saved_records:
+        if int(rec.get("clip_index", -999)) == clip_index and clip_index >= 0:
+            if not rec.get("name") or rec.get("name") == name:
+                return rec
+    for rec in saved_records:
+        if (
+            abs(float(rec.get("tl_start") or 0.0) - tl_start) < 0.15
+            and abs(float(rec.get("tl_end") or 0.0) - tl_end) < 0.15
+            and (not rec.get("name") or rec.get("name") == name)
+        ):
+            return rec
+    return None
+
+
 @router.get("/presets", response_model=list[FrameMaskPresetInfo])
 async def list_frame_mask_presets() -> list[FrameMaskPresetInfo]:
     """Return built-in Frame & Mask presets (Circular Facecam, macOS 13\" Screen, Ellipse, etc.)."""
@@ -46,7 +72,7 @@ async def get_frame_mask_context(
     track_index: int = Query(default=2, ge=1, le=16),
     bg_track_index: int = Query(default=1, ge=0, le=16),
 ) -> FrameMaskContextResponse:
-    """Inspect Resolve video track clips, Mark In/Out range, timeline resolution, and background clip."""
+    """Inspect Resolve video track clips, Mark In/Out range, timeline resolution, and auto-restore dropped comps."""
     if not bridge_manager.is_connected():
         return FrameMaskContextResponse(
             connected=False,
@@ -76,6 +102,54 @@ async def get_frame_mask_context(
                 raise HTTPException(status_code=502, detail=str(fb_exc)) from fb_exc
         else:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    # Bug 3 Layer-2 Safety Net: auto-restore any persisted Frame & Mask clip that Resolve dropped on close/shutdown
+    auto_restored = 0
+    tl_name = str(snap.get("timeline_name") or "").strip()
+    if tl_name:
+        vault_dir = get_project_media_dir("frame_mask", "_vault")
+        vault_state = load_applied_frame_mask_state(vault_dir)
+        saved_records = (
+            ((vault_state.get("timelines") or {}).get(tl_name) or {})
+            .get("tracks", {})
+            .get(str(track_index), [])
+        )
+        if saved_records:
+            raw_items_check = snap.get("items") or []
+            for idx, it in enumerate(raw_items_check):
+                if bool(it.get("has_frame_mask", False)):
+                    continue
+                c_idx = int(it.get("clip_index", idx))
+                c_name = str(it.get("name") or f"Clip {idx + 1}")
+                c_start = max(0.0, float(it.get("tl_start") or 0.0))
+                c_end = max(c_start, float(it.get("tl_end") or c_start))
+                matched = _find_matching_vault_record(saved_records, c_idx, c_name, c_start, c_end)
+                if not matched:
+                    continue
+                comp_path = str(matched.get("comp_path") or "")
+                if comp_path and Path(comp_path).is_file():
+                    try:
+                        res_restore = await bridge_manager.execute_command(
+                            "restore_frame_mask_comp",
+                            {
+                                "trackIndex": track_index,
+                                "clipIndex": c_idx,
+                                "compPath": comp_path,
+                            },
+                        )
+                        if int(res_restore.get("restored_clips") or 0) > 0:
+                            auto_restored += int(res_restore.get("restored_clips") or 1)
+                    except (BridgeUnavailableError, BridgeExecutionError):
+                        pass
+
+            if auto_restored > 0:
+                try:
+                    snap = await bridge_manager.execute_command(
+                        "get_frame_mask_context",
+                        {"track_index": track_index, "bg_track_index": bg_track_index},
+                    )
+                except (BridgeUnavailableError, BridgeExecutionError):
+                    pass
 
     tl_fps = float(snap.get("timeline_fps") or 24.0)
     raw_items = snap.get("items") or []
@@ -129,6 +203,7 @@ async def get_frame_mask_context(
         clips=clips,
         bg_clip_name=str(bg_info.get("name")) if bg_info and bg_info.get("name") else None,
         bg_clip_file_path=str(bg_info.get("file_path")) if bg_info and bg_info.get("file_path") else None,
+        auto_restored_clips=auto_restored,
     )
 
 
@@ -214,6 +289,7 @@ async def generate_frame_mask_preview(
     resolved_job_id = (payload.job_id or "").strip() or uuid.uuid4().hex[:10]
     work_dir = get_project_media_dir("frame_mask", resolved_job_id)
     work_dir.mkdir(parents=True, exist_ok=True)
+    cache_bust = int(time.time() * 1000)
     tag = uuid.uuid4().hex[:6]
     fg_name = f"fg_{tag}.jpg"
     fg_out_path = work_dir / fg_name
@@ -271,7 +347,7 @@ async def generate_frame_mask_preview(
                 ),
             )
         if need_resolve_bg and still_res.get("bg_exported") and bg_out_path.is_file():
-            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}"
+            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}?v={cache_bust}"
             bg_clip_name = str(bg_info.get("name") or "") if bg_info else None
 
     if fg_has_local_file:
@@ -294,7 +370,7 @@ async def generate_frame_mask_preview(
         bg_src_sec = bg_src_base + max(0.0, sample_tl_sec - bg_tl_start)
         try:
             extract_preview_frame_jpg(Path(bg_file_path_str), bg_src_sec, bg_out_path)
-            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}"
+            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}?v={cache_bust}"
             bg_clip_name = str(bg_info.get("name") or "")
         except (FileNotFoundError, RuntimeError):
             bg_preview_url = None
@@ -315,26 +391,33 @@ async def generate_frame_mask_preview(
         fg_source_width=fg_src_w,
         fg_source_height=fg_src_h,
         bg_clip_name=bg_clip_name,
-        fg_preview_url=f"/api/frame-mask/preview/{resolved_job_id}/{fg_name}",
+        fg_preview_url=f"/api/frame-mask/preview/{resolved_job_id}/{fg_name}?v={cache_bust}",
         bg_preview_url=bg_preview_url,
     )
 
 
 @router.get("/preview/{job_id}/{filename}")
 async def stream_frame_mask_preview(job_id: str, filename: str) -> FileResponse:
-    """Stream extracted foreground/background JPEG preview frames."""
+    """Stream extracted foreground/background JPEG preview frames with strict no-cache headers."""
     safe_name = Path(filename).name
     if not safe_name.endswith(".jpg"):
         raise HTTPException(status_code=400, detail="Only .jpg preview frames are served here.")
     target = find_job_media_file("frame_mask", job_id, safe_name)
     if target is None or not target.is_file():
         raise HTTPException(status_code=404, detail=f"Preview frame not found: {safe_name}")
-    return FileResponse(target, media_type="image/jpeg")
+    return FileResponse(
+        target,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 @router.post("/apply", response_model=FrameMaskApplyResponse)
 async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResponse:
-    """Apply native Fusion Frame & Mask (shape, corner radius, inner face pan, placement, border, shadow, pop-in/out)."""
+    """Apply native Fusion Frame & Mask and persist .comp backups so effects survive app close & shutdown."""
     if not bridge_manager.is_connected():
         raise HTTPException(
             status_code=503,
@@ -354,6 +437,9 @@ async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResp
 
     template_dir = get_project_media_dir("frame_mask", "_templates")
     base_comp_path, export_comp_path = ensure_base_fusion_comp(template_dir)
+    vault_dir = get_project_media_dir("frame_mask", "_vault")
+    persist_comp_dir = vault_dir / "comps"
+    persist_comp_dir.mkdir(parents=True, exist_ok=True)
 
     bridge_payload = {
         "trackIndex": payload.track_index,
@@ -365,6 +451,7 @@ async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResp
         "fps": round(fps, 4),
         "baseCompPath": str(base_comp_path),
         "exportCompPath": str(export_comp_path),
+        "persistCompDir": str(persist_comp_dir),
         **fusion_cfg,
     }
 
@@ -378,6 +465,32 @@ async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResp
     applied = int(bridge_res.get("applied_clips") or 0)
     skipped = int(bridge_res.get("skipped_clips") or 0)
     scoped_io = bool(bridge_res.get("scoped_to_mark_in_out", False))
+    project_saved = bridge_res.get("project_saved")
+
+    # Persist applied clip metadata + .comp backup paths to vault
+    applied_items = bridge_res.get("applied_items")
+    tl_name = str(bridge_res.get("timeline_name") or "").strip()
+    if applied > 0 and isinstance(applied_items, list) and applied_items:
+        records = [
+            {
+                "clip_index": item.get("clip_index", -1),
+                "name": item.get("name", ""),
+                "tl_start": item.get("tl_start", 0.0),
+                "tl_end": item.get("tl_end", 0.0),
+                "comp_path": item.get("comp_path", ""),
+                "fusion_cfg": fusion_cfg,
+            }
+            for item in applied_items
+            if isinstance(item, dict)
+        ]
+        if records:
+            save_applied_frame_mask_records(
+                vault_dir,
+                timeline_name=tl_name or "default",
+                track_index=payload.track_index,
+                records=records,
+            )
+
     range_note = " within Mark In/Out" if scoped_io else ""
     crop_note = " + Source Crop" if fusion_cfg.get("sourceCropEnabled") else ""
     return FrameMaskApplyResponse(
@@ -385,17 +498,18 @@ async def apply_frame_mask(payload: FrameMaskApplyRequest) -> FrameMaskApplyResp
         applied_clips=applied,
         skipped_clips=skipped,
         scoped_to_mark_in_out=scoped_io,
+        project_saved=(bool(project_saved) if project_saved is not None else None),
         bridge_result=bridge_res,
         message=(
             f"Applied Frame & Mask{crop_note} ({payload.params.shape_type}, radius {payload.params.corner_radius_pct:.0f}%) "
-            f"to {applied} clip(s) on Track V{payload.track_index}{range_note} natively in Fusion."
+            f"to {applied} clip(s) on Track V{payload.track_index}{range_note} natively in Fusion (saved persistently)."
         ),
     )
 
 
 @router.post("/remove", response_model=FrameMaskRemoveResponse)
 async def remove_frame_mask(payload: FrameMaskRemoveRequest) -> FrameMaskRemoveResponse:
-    """Remove all SilenceCut Frame & Mask Fusion nodes from the target video track/clips."""
+    """Remove all SilenceCut Frame & Mask Fusion nodes and clear their persistent vault records."""
     if not bridge_manager.is_connected():
         raise HTTPException(
             status_code=503,
@@ -422,9 +536,29 @@ async def remove_frame_mask(payload: FrameMaskRemoveRequest) -> FrameMaskRemoveR
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     removed = int(bridge_res.get("removed_clips") or 0)
+    project_saved = bridge_res.get("project_saved")
+    tl_name = str(bridge_res.get("timeline_name") or "").strip()
+    removed_indices = bridge_res.get("removed_clip_indices")
+    vault_dir = get_project_media_dir("frame_mask", "_vault")
+    if isinstance(removed_indices, list) and removed_indices:
+        remove_applied_frame_mask_records(
+            vault_dir,
+            timeline_name=tl_name or "default",
+            track_index=payload.track_index,
+            clip_indices=[int(i) for i in removed_indices],
+        )
+    elif payload.scope == "entire_track":
+        remove_applied_frame_mask_records(
+            vault_dir,
+            timeline_name=tl_name or "default",
+            track_index=payload.track_index,
+            remove_all_on_track=True,
+        )
+
     return FrameMaskRemoveResponse(
         track_index=payload.track_index,
         removed_clips=removed,
+        project_saved=(bool(project_saved) if project_saved is not None else None),
         bridge_result=bridge_res,
         message=(
             f"Removed Frame & Mask from {removed} clip(s) on Track V{payload.track_index}."
