@@ -198,20 +198,47 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
       });
   }, []);
 
+  const lastMarkKeyRef = useRef<string>("");
+  const silentSyncInFlightRef = useRef<boolean>(false);
+
   const refreshContext = useCallback(
-    async (tIdx = trackIndex, bgIdx = bgTrackIndex) => {
-      if (!resolveConnected) return;
-      setLoadingCtx(true);
-      setError(null);
+    async (tIdx = trackIndex, bgIdx = bgTrackIndex, silent = false): Promise<FrameMaskContextResponse | null> => {
+      if (!resolveConnected) return null;
+      if (silent && silentSyncInFlightRef.current) return null;
+      if (silent) {
+        silentSyncInFlightRef.current = true;
+      } else {
+        setLoadingCtx(true);
+        setError(null);
+      }
       try {
         const res = await fetchFrameMaskContext(tIdx, bgIdx);
         setCtx(res);
+        const markKey = `${res.has_mark_in_out}:${res.mark_in_sec ?? "null"}:${res.mark_out_sec ?? "null"}`;
+        const markChanged = lastMarkKeyRef.current !== "" && lastMarkKeyRef.current !== markKey;
+        lastMarkKeyRef.current = markKey;
+
         const marked = res.clips.filter((c) => c.in_marked_range).map((c) => c.clip_index);
-        setSelectedClipIndices(marked.length > 0 ? marked : res.clips.map((c) => c.clip_index));
+        if (!silent || markChanged) {
+          setSelectedClipIndices(marked.length > 0 ? marked : res.clips.map((c) => c.clip_index));
+        }
+        if (res.auto_restored_clips && res.auto_restored_clips > 0) {
+          setStatusMsg(
+            `Auto-restored ${res.auto_restored_clips} persisted Frame & Mask clip(s) from vault after Resolve reopen.`
+          );
+        }
+        return res;
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to inspect Resolve timeline.");
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "Failed to inspect Resolve timeline.");
+        }
+        return null;
       } finally {
-        setLoadingCtx(false);
+        if (silent) {
+          silentSyncInFlightRef.current = false;
+        } else {
+          setLoadingCtx(false);
+        }
       }
     },
     [resolveConnected, trackIndex, bgTrackIndex]
@@ -230,9 +257,32 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
 
   useEffect(() => {
     if (resolveConnected) {
-      refreshContext(trackIndex, bgTrackIndex);
+      void refreshContext(trackIndex, bgTrackIndex, false);
     }
   }, [resolveConnected, trackIndex, bgTrackIndex, refreshContext]);
+
+  // Bug 1 fix: Auto-sync Mark In/Out whenever the user switches back from DaVinci Resolve
+  // (window focus / tab visibility) and on a gentle 3.5s background poll.
+  useEffect(() => {
+    if (!resolveConnected) return;
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "visible") {
+        void refreshContext(trackIndex, bgTrackIndex, true);
+      }
+    };
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !applying && !removing && !loadingPreview) {
+        void refreshContext(trackIndex, bgTrackIndex, true);
+      }
+    }, 3500);
+    return () => {
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      window.clearInterval(timer);
+    };
+  }, [resolveConnected, trackIndex, bgTrackIndex, applying, removing, loadingPreview, refreshContext]);
 
   const loadLivePreview = useCallback(
     async (overrideTrackIndex?: number) => {
@@ -244,16 +294,20 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
       setLoadingPreview(true);
       setError(null);
       try {
+        // Bug 1 fix: Always sync fresh Resolve context (and live Mark In/Out) before pulling a frame
+        const freshCtx = await refreshContext(targetTrack, bgTrackIndex, true);
+        const useMarkRange = scope === "marked_range" || (freshCtx?.has_mark_in_out === true && scope !== "entire_track");
         const res = await fetchFrameMaskPreview({
           track_index: targetTrack,
           bg_track_index: includeBg ? bgTrackIndex : 0,
           clip_index:
             overrideTrackIndex === undefined &&
             scope === "selected_clips" &&
+            !useMarkRange &&
             selectedClipIndices.length > 0
               ? selectedClipIndices[0]
               : null,
-          use_mark_in_out: scope === "marked_range",
+          use_mark_in_out: useMarkRange,
           include_background: includeBg,
           job_id: previewJobIdRef.current,
         });
@@ -274,7 +328,7 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
         setLoadingPreview(false);
       }
     },
-    [resolveConnected, trackIndex, bgTrackIndex, includeBg, scope, selectedClipIndices]
+    [resolveConnected, trackIndex, bgTrackIndex, includeBg, scope, selectedClipIndices, refreshContext]
   );
 
   // Clear stale preview immediately when Target Clip Track changes and auto-refresh if already live
@@ -736,13 +790,15 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
     setError(null);
     setStatusMsg(null);
     try {
+      // Pass null for mark_in_sec/mark_out_sec when scoped to marked_range so Resolve
+      // always reads the live Mark In/Out directly instead of any cached browser value.
       const res = await applyFrameMask({
         track_index: trackIndex,
         scope,
         clip_indices: scope === "selected_clips" ? selectedClipIndices : [],
         use_mark_in_out: scope === "marked_range",
-        mark_in_sec: ctx?.mark_in_sec ?? null,
-        mark_out_sec: ctx?.mark_out_sec ?? null,
+        mark_in_sec: null,
+        mark_out_sec: null,
         timeline_fps: ctx?.timeline_fps ?? 24.0,
         timeline_width: tlW,
         timeline_height: tlH,
@@ -774,8 +830,8 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
         scope,
         clip_indices: scope === "selected_clips" ? selectedClipIndices : [],
         use_mark_in_out: scope === "marked_range",
-        mark_in_sec: ctx?.mark_in_sec ?? null,
-        mark_out_sec: ctx?.mark_out_sec ?? null,
+        mark_in_sec: null,
+        mark_out_sec: null,
       });
       setStatusMsg(`${res.message} Original unmasked video restored.`);
       await refreshContext(trackIndex, bgTrackIndex);
