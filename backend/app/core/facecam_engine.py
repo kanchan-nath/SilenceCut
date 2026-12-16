@@ -214,11 +214,28 @@ def render_mode_b_videotoolbox_clip(
     if filter_chain:
         base_cmd += ["-vf", filter_chain]
 
+    # Prefer visually lossless Apple ProRes 422 HQ (10-bit 4:2:2) for zero quality drop in DaVinci Resolve
+    prores_cmd = base_cmd + [
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-pix_fmt",
+        "yuv422p10le",
+        "-vendor",
+        "apl0",
+        str(output_path),
+    ]
+    proc_pr = subprocess.run(prores_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=False)
+    if proc_pr.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
+        return output_path
+
+    # High-bitrate Apple Silicon hardware VideoToolbox fallback (45 Mbps)
     vt_cmd = base_cmd + [
         "-c:v",
         "h264_videotoolbox",
         "-b:v",
-        "18M",
+        "45M",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
@@ -229,14 +246,14 @@ def render_mode_b_videotoolbox_clip(
     if proc.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
         return output_path
 
-    # Fallback to fast libx264 if VideoToolbox unavailable
+    # Visually lossless libx264 fallback (CRF 14)
     fb_cmd = base_cmd + [
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "medium",
         "-crf",
-        "18",
+        "14",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
