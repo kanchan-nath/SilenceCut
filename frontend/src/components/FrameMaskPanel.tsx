@@ -771,7 +771,11 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
     try {
       const res = await removeFrameMask({
         track_index: trackIndex,
+        scope,
         clip_indices: scope === "selected_clips" ? selectedClipIndices : [],
+        use_mark_in_out: scope === "marked_range",
+        mark_in_sec: ctx?.mark_in_sec ?? null,
+        mark_out_sec: ctx?.mark_out_sec ?? null,
       });
       setStatusMsg(`${res.message} Original unmasked video restored.`);
       await refreshContext(trackIndex, bgTrackIndex);
