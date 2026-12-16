@@ -16,6 +16,7 @@ from app.bridge.manager import (
     bridge_manager,
 )
 from app.core.media_storage import find_job_media_file
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 from app.core.motion_presets import (
     generate_plan_js,
     get_aspect_dimensions,
@@ -93,9 +94,33 @@ async def _resolve_input_words(
     )
 
 
+async def _resolve_motion_range(
+    use_mark_in_out: bool,
+    mark_in_sec: float | None,
+    mark_out_sec: float | None,
+) -> tuple[float | None, float | None]:
+    if not use_mark_in_out:
+        return None, None
+    snap_in, snap_out = None, None
+    if (mark_in_sec is None or mark_out_sec is None) and bridge_manager.is_connected():
+        try:
+            mk = await bridge_manager.execute_command("get_mark_in_out", {})
+            if mk.get("has_mark_in_out"):
+                snap_in = mk.get("mark_in_sec")
+                snap_out = mk.get("mark_out_sec")
+        except (BridgeUnavailableError, BridgeExecutionError):
+            pass
+    try:
+        return resolve_effective_range(True, mark_in_sec, mark_out_sec, snap_in, snap_out)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/plan", response_model=MotionPlanResponse)
 async def plan_motion_broll(req: MotionPlanRequest) -> MotionPlanResponse:
     """Analyze transcript/script or active Resolve timeline and build slots + plan.js."""
+    r_in, r_out = await _resolve_motion_range(req.use_mark_in_out, req.mark_in_sec, req.mark_out_sec)
+
     words, total_dur, timeline_fps, timeline_name, warnings = await _resolve_input_words(
         source_mode=req.source_mode,
         words=req.words,
@@ -107,6 +132,10 @@ async def plan_motion_broll(req: MotionPlanRequest) -> MotionPlanResponse:
         low_power_mode=req.low_power_mode,
     )
 
+    if r_in is not None and r_out is not None:
+        words = filter_items_by_range(words, r_in, r_out, start_key="start", end_key="end")
+        total_dur = r_out
+
     slots = plan_motion_slots(
         words,
         style=req.style,
@@ -114,6 +143,8 @@ async def plan_motion_broll(req: MotionPlanRequest) -> MotionPlanResponse:
         density=req.density,
         total_duration_sec=total_dur,
     )
+    if r_in is not None and r_out is not None:
+        slots = filter_items_by_range(slots, r_in, r_out, start_key="start_sec", end_key="end_sec")
     plan_js = generate_plan_js(
         slots,
         style=req.style,
@@ -147,6 +178,7 @@ async def render_and_apply_motion_broll(req: MotionRenderApplyRequest) -> Motion
     """Render plan.js to 30fps H.264 .mp4 clips and optionally place them on Resolve Track V2."""
     warnings: list[str] = []
     timeline_fps = req.timeline_fps
+    r_in, r_out = await _resolve_motion_range(req.use_mark_in_out, req.mark_in_sec, req.mark_out_sec)
     slots: list[MotionSlot] = list(req.slots)
 
     if not slots:
@@ -163,6 +195,9 @@ async def render_and_apply_motion_broll(req: MotionRenderApplyRequest) -> Motion
         warnings.extend(plan_warnings)
         if detected_fps > 0:
             timeline_fps = detected_fps
+        if r_in is not None and r_out is not None:
+            words = filter_items_by_range(words, r_in, r_out, start_key="start", end_key="end")
+            total_dur = r_out
         slots = plan_motion_slots(
             words,
             style=req.style,
@@ -170,6 +205,9 @@ async def render_and_apply_motion_broll(req: MotionRenderApplyRequest) -> Motion
             density=req.density,
             total_duration_sec=total_dur,
         )
+
+    if r_in is not None and r_out is not None:
+        slots = filter_items_by_range(slots, r_in, r_out, start_key="start_sec", end_key="end_sec")
 
     plan_js = req.plan_js or generate_plan_js(
         slots,
@@ -214,6 +252,9 @@ async def render_and_apply_motion_broll(req: MotionRenderApplyRequest) -> Motion
             "includeAudio": False,
             "addMarkers": req.add_markers,
             "replaceExisting": req.replace_existing,
+            "useMarkInOut": req.use_mark_in_out,
+            "markInSec": r_in,
+            "markOutSec": r_out,
             "clips": [
                 {
                     "id": clip.id,
