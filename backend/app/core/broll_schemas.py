@@ -137,6 +137,9 @@ class BrollApplyRequest(BaseModel):
     timeline_fps: float = Field(default=24.0, gt=0.0)
     add_markers: bool = True
     replace_existing: bool = False
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 class BrollApplyResponse(BaseModel):
