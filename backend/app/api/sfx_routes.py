@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from app.bridge.manager import bridge_manager
 from app.core.media_storage import get_project_media_dir
+from app.core.range_scope import filter_cuts_to_range, filter_items_by_range, resolve_effective_range
 from app.core.sfx_library import (
     DEFAULT_DIALOGUE_LUFS,
     SFX_CACHE_DIR,
@@ -112,8 +113,17 @@ async def analyze_visual_cues(payload: VisualCuesRequest) -> VisualCuesResponse:
 @router.post("/plan", response_model=SfxPlanResponse)
 async def create_sfx_plan(payload: SfxPlanRequest) -> SfxPlanResponse:
     """Generate a cooldown-filtered, peak-synced, A2/A3-assigned SFX plan."""
+    r_in, r_out = None, None
+    if payload.use_mark_in_out:
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     catalog = load_sfx_catalog(auto_index=True)
     cues, provider_used = plan_sfx_cues(request=payload, catalog=catalog)
+    if r_in is not None and r_out is not None:
+        cues = filter_cuts_to_range(cues, r_in, r_out, time_key="timestamp_sec")
     return SfxPlanResponse(
         provider_used=provider_used,
         dialogue_lufs=payload.dialogue_lufs,
@@ -126,6 +136,13 @@ async def create_sfx_plan(payload: SfxPlanRequest) -> SfxPlanResponse:
 @router.post("/render", response_model=SfxRenderResponse)
 async def render_sfx_job(payload: SfxRenderRequest) -> SfxRenderResponse:
     """Render voice-relative pre-leveled SFX WAVs and build the Resolve apply_sfx payload."""
+    r_in, r_out = None, None
+    if payload.use_mark_in_out:
+        try:
+            r_in, r_out = resolve_effective_range(True, payload.mark_in_sec, payload.mark_out_sec)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     dialogue_lufs = payload.dialogue_lufs
     if dialogue_lufs is None:
         if payload.dialogue_wav_path and Path(payload.dialogue_wav_path).is_file():
@@ -140,8 +157,13 @@ async def render_sfx_job(payload: SfxRenderRequest) -> SfxRenderResponse:
 
     rendered_cues: list[SfxCue] = []
     resolve_clips: list[dict] = []
+    target_cues = (
+        filter_cuts_to_range(payload.cues, r_in, r_out, time_key="timestamp_sec")
+        if (r_in is not None and r_out is not None)
+        else payload.cues
+    )
 
-    for cue in payload.cues:
+    for cue in target_cues:
         out_wav = out_dir / f"{cue.id}_{cue.category}.wav"
         effective_gain = round(cue.target_gain_db + payload.global_gain_offset_db, 2)
         try:
@@ -210,7 +232,12 @@ async def render_sfx_job(payload: SfxRenderRequest) -> SfxRenderResponse:
 
 
 @router.post("/resolve-context")
-async def get_resolve_sfx_context() -> dict:
+async def get_resolve_sfx_context(
+    track_index: int = Query(default=1, ge=1, le=12),
+    use_mark_in_out: bool = Query(default=False),
+    mark_in_sec: float | None = Query(default=None),
+    mark_out_sec: float | None = Query(default=None),
+) -> dict:
     """Pull active Resolve timeline clips, cut boundaries, and media paths for Auto-SFX."""
     if not bridge_manager.is_connected():
         raise HTTPException(
@@ -218,8 +245,21 @@ async def get_resolve_sfx_context() -> dict:
             detail="DaVinci Resolve bridge is not connected. Run Workspace > Scripts > SilenceCut inside Resolve.",
         )
 
-    snapshot = await bridge_manager.execute_command("get_timeline_snapshot", {})
+    snapshot = await bridge_manager.execute_command("get_timeline_snapshot", {"track_index": track_index})
     items = snapshot.get("items") or []
+    snap_has_mark = bool(snapshot.get("has_mark_in_out"))
+    snap_mark_in = snapshot.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snapshot.get("mark_out_sec") if snap_has_mark else None
+    try:
+        r_in, r_out = resolve_effective_range(
+            use_mark_in_out, mark_in_sec, mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if r_in is not None and r_out is not None:
+        items = filter_items_by_range(items, r_in, r_out, start_key="tl_start", end_key="tl_end")
+
     cut_boundaries: list[float] = []
     speech_intervals: list[dict[str, float]] = []
     file_paths: list[str] = []
@@ -250,4 +290,7 @@ async def get_resolve_sfx_context() -> dict:
         "cut_boundaries_sec": cut_boundaries,
         "speech_intervals": speech_intervals,
         "file_paths": file_paths,
+        "has_mark_in_out": snap_has_mark,
+        "mark_in_sec": float(snap_mark_in) if snap_mark_in is not None else None,
+        "mark_out_sec": float(snap_mark_out) if snap_mark_out is not None else None,
     }
