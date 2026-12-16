@@ -30,6 +30,12 @@ import {
   type BrollMatchResponse,
   type BrollVideoAsset,
 } from "../brollApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface AutoBrollPanelProps {
   fps: number;
@@ -148,6 +154,7 @@ export function AutoBrollPanel({
   const [matchPlan, setMatchPlan] = useState<BrollMatchResponse | null>(null);
 
   const [videoTrackIndex, setVideoTrackIndex] = useState(2);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [audioTrackIndex, setAudioTrackIndex] = useState(5);
   const [audioMode, setAudioMode] = useState<BrollAudioMode>("include_sfx");
   const [binName, setBinName] = useState("SilenceCut_BRoll");
@@ -171,6 +178,7 @@ export function AutoBrollPanel({
       trim_to_end: trimToEnd,
       prevent_overlap: preventOverlap,
       manual_overrides: manualOverrides,
+      ...toRangePayload(range),
     })
       .then((res) => {
         if (!cancelled) setMatchPlan(res);
@@ -188,6 +196,7 @@ export function AutoBrollPanel({
     trimToEnd,
     preventOverlap,
     manualOverrides,
+    range,
     onError,
   ]);
 
@@ -340,6 +349,7 @@ export function AutoBrollPanel({
         timeline_fps: fps,
         add_markers: addMarkers,
         replace_existing: replaceExisting,
+        ...toRangePayload(range),
       });
       const br = res.bridge_result ?? {};
       const placedV = Number(br.placed_clips ?? matchedApplyClips.length);
@@ -363,6 +373,14 @@ export function AutoBrollPanel({
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
       {/* Left Column: Inputs & Resolve Track Settings */}
       <section className="space-y-4 lg:col-span-5">
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          label="B-Roll Timeline Range Scope"
+          hint="Full Track matches & places all manifest clips; toggle Mark In / Out to filter to absolute timestamps in your range."
+        />
+
         {/* Step 1: JSON Manifest Drop Box + Paste Input */}
         <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-4">
           <div className="flex items-center justify-between">
