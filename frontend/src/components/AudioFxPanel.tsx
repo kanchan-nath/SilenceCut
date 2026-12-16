@@ -23,6 +23,12 @@ import {
   type AudioFxStep,
   type TimelineAudioClipInfo,
 } from "../audioFxApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface AudioFxPanelProps {
   sourceMode: "resolve_timeline" | "file";
@@ -58,6 +64,7 @@ export function AudioFxPanel({
     sourceMode === "file" ? "file" : "resolve_clips"
   );
   const [sourceTrack, setSourceTrack] = useState(1);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [targetTrack, setTargetTrack] = useState(6);
   const [audioTrackCount, setAudioTrackCount] = useState(1);
   const [clips, setClips] = useState<TimelineAudioClipInfo[]>([]);
@@ -111,14 +118,14 @@ export function AudioFxPanel({
     if (!bridgeConnected) return;
     onError(null);
     try {
-      const data = await fetchResolveAudioClips(sourceTrack);
+      const data = await fetchResolveAudioClips(sourceTrack, toRangePayload(range));
       setClips(data.clips);
       setAudioTrackCount(data.audio_track_count);
       setSelectedIndices(data.clips.length > 0 ? [data.clips[0].clip_index] : []);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     }
-  }, [bridgeConnected, sourceTrack, onError]);
+  }, [bridgeConnected, sourceTrack, range, onError]);
 
   useEffect(() => {
     if (bridgeConnected && fxMode !== "file") {
@@ -168,6 +175,7 @@ export function AudioFxPanel({
         selected_clip_indices: selectedIndices,
         range_start_sec: rangeStart,
         range_end_sec: rangeEnd,
+        ...toRangePayload(range),
         settings: {
           preset_id: presetId,
           steps,
@@ -215,6 +223,13 @@ export function AudioFxPanel({
             Tab 8
           </span>
         </div>
+
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track lists & processes all clips on the selected audio track; toggle Mark In / Out to scope to a range."
+        />
 
         {/* 1-Click Presets Grid */}
         <div className="grid grid-cols-3 gap-1.5">
