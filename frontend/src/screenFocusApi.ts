@@ -1,5 +1,6 @@
 export type EmphasisMode = "zoom_only" | "spotlight_dim" | "highlight_box";
 export type FocusBoxShape = "rect" | "square" | "circle";
+export type TimingMode = "auto_paced" | "timestamp_pinned";
 export type ScreenFocusSourceMode = "timeline_clip" | "attached_image";
 export type SfxPresetId =
   | "soft_whoosh"
@@ -14,6 +15,7 @@ export interface FocusWaypoint {
   y: number;
   zoom: number;
   hold_sec: number;
+  time_sec?: number | null;
   box_width?: number | null;
   box_height?: number | null;
   box_shape?: FocusBoxShape | null;
@@ -23,6 +25,7 @@ export interface FocusWaypoint {
 
 export interface ScreenFocusParams {
   preset_id: string;
+  timing_mode: TimingMode;
   waypoints: FocusWaypoint[];
   zoom_in_sec: number;
   pan_sec: number;
@@ -67,6 +70,7 @@ export interface ScreenFocusClipInfo {
   file_path: string;
   tl_start: number;
   tl_end: number;
+  source_start_sec: number;
   duration_sec: number;
   in_marked_range: boolean;
   has_screen_focus: boolean;
@@ -105,6 +109,18 @@ export interface ScreenFocusPreviewResponse {
   sample_time_sec: number;
   clip_name: string;
   preview_url: string;
+}
+
+export interface ScreenFocusVideoPreviewResponse {
+  job_id: string;
+  timeline_width: number;
+  timeline_height: number;
+  fps: number;
+  duration_sec: number;
+  segment_start_sec: number;
+  segment_end_sec: number;
+  clip_name: string;
+  video_url: string;
 }
 
 export interface ScreenFocusApplyResponse {
@@ -178,6 +194,19 @@ export async function fetchScreenFocusPreview(payload: {
     body: JSON.stringify(payload),
   });
   return handleJson<ScreenFocusPreviewResponse>(res);
+}
+
+export async function fetchScreenFocusVideoPreview(payload: {
+  track_index: number;
+  clip_index?: number | null;
+  use_mark_in_out: boolean;
+}): Promise<ScreenFocusVideoPreviewResponse> {
+  const res = await fetch("/api/screen-focus/preview-video", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return handleJson<ScreenFocusVideoPreviewResponse>(res);
 }
 
 export async function applyScreenFocus(payload: {
