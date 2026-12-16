@@ -158,7 +158,8 @@ def test_captions_apply_filters_cues_to_mark_in_out():
     assert resp.status_code == 200
     sent_payload = mock_exec.await_args.kwargs.get("payload") or mock_exec.await_args.args[1]
     assert len(sent_payload["cues"]) == 1
-    assert sent_payload["cues"][0]["text"] == "Inside range"
+    cue_sent = sent_payload["cues"][0]
+    assert cue_sent.get("startMs", cue_sent.get("start_ms")) == 25000
 
 
 def test_audio_fx_clips_filters_by_mark_in_out():
@@ -278,7 +279,7 @@ def test_bgm_direct_filters_scenes_to_mark_in_out():
     assert resp.status_code == 200
     sheet = resp.json()["cue_sheet"]
     assert len(sheet["scenes"]) == 1
-    assert sheet["scenes"][0]["id"] == "s2"
+    assert sheet["scenes"][0]["label"] == "Core"
     assert sheet["scenes"][0]["start_sec"] == 30.0
     assert sheet["scenes"][0]["end_sec"] == 60.0
     assert len(sheet["silence_drops"]) == 1
