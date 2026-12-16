@@ -138,6 +138,9 @@ export interface VoiceProcessRequest {
   replace_existing: boolean;
   mute_original_track: boolean;
   dispatch_to_resolve: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface VoiceProcessResponse {
@@ -197,6 +200,9 @@ export async function extractVoiceSource(body: {
   file_path?: string | null;
   job_id?: string | null;
   source_audio_track?: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<VoiceSourceResponse> {
   const res = await fetch("/api/voice/extract-source", {
     method: "POST",
