@@ -30,6 +30,12 @@ import {
   type TransitionResolution,
   type TransitionSfxId,
 } from "../transitionsApi";
+import {
+  DEFAULT_MARK_IN_OUT,
+  MarkInOutRangeBar,
+  toRangePayload,
+  type MarkInOutState,
+} from "./MarkInOutRangeBar";
 
 interface TransitionsPanelProps {
   fps: number;
@@ -91,6 +97,7 @@ export function TransitionsPanel({
 
   // Timeline cuts / cross-track triggers state
   const [sourceVideoTrack, setSourceVideoTrack] = useState(2);
+  const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [detectionMode, setDetectionMode] = useState<CutDetectionMode>("clip_starts");
   const [videoTrackCount, setVideoTrackCount] = useState(2);
   const [cuts, setCuts] = useState<TimelineCutPoint[]>([]);
@@ -155,7 +162,7 @@ export function TransitionsPanel({
     if (!bridgeConnected) return;
     onError(null);
     try {
-      const data = await fetchTimelineCuts(sourceVideoTrack, detectionMode);
+      const data = await fetchTimelineCuts(sourceVideoTrack, detectionMode, toRangePayload(range));
       setCuts(data.cuts);
       setVideoTrackCount(Math.max(2, data.video_track_count));
       if (detectionMode === "adjacent_cuts") {
@@ -166,7 +173,7 @@ export function TransitionsPanel({
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     }
-  }, [bridgeConnected, sourceVideoTrack, detectionMode, onError]);
+  }, [bridgeConnected, sourceVideoTrack, detectionMode, range, onError]);
 
   useEffect(() => {
     if (bridgeConnected) {
@@ -280,6 +287,7 @@ export function TransitionsPanel({
         duration_frames: durationFrames,
         alignment,
         source_video_track: sourceVideoTrack,
+        ...toRangePayload(range),
         overlay_settings: {
           preset_id: activePreset.id,
           duration_sec: overlayDurationSec,
@@ -384,6 +392,13 @@ export function TransitionsPanel({
             Tab 9
           </span>
         </div>
+
+        <MarkInOutRangeBar
+          value={range}
+          onChange={setRange}
+          compact
+          hint="Full Track detects cuts across the entire video track; toggle Mark In / Out to target only cuts in your range."
+        />
 
         {/* Tier Filter */}
         <div className="grid grid-cols-3 gap-1.5 text-[11px]">
