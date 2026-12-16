@@ -259,3 +259,139 @@ def test_lua_screen_focus_handlers_quality_and_persistence() -> None:
     assert 'SetInput("Depth", 4)' in sf_block
     assert "_commit_fusion_comp(" in sf_block
     assert "SilenceCut_SF_ZoomXF" in sf_block
+
+
+def test_per_waypoint_shape_dimensions_and_aspect_correction() -> None:
+    """Waypoints can independently pick rect, square, or circle with aspect-corrected width/height & corner radius."""
+    params = ScreenFocusParams(
+        waypoints=[
+            FocusWaypoint(
+                x=0.25,
+                y=0.30,
+                zoom=2.1,
+                hold_sec=0.25,
+                box_shape="rect",
+                box_width=0.42,
+                box_height=0.16,
+                box_corner_radius=0.05,
+            ),
+            FocusWaypoint(
+                x=0.55,
+                y=0.40,
+                zoom=2.3,
+                hold_sec=0.25,
+                box_shape="square",
+                box_width=0.36,
+                box_height=0.36,
+            ),
+            FocusWaypoint(
+                x=0.80,
+                y=0.60,
+                zoom=2.0,
+                hold_sec=0.25,
+                box_shape="circle",
+                box_width=0.30,
+                box_height=0.30,
+            ),
+        ],
+        zoom_in_sec=0.4,
+        pan_sec=1.5,
+        zoom_out_sec=0.4,
+        emphasis_mode="spotlight_dim",
+    )
+    # 16:9 landscape timeline (1920x1080)
+    plan = build_screen_focus_keyframes(
+        params, clip_duration_sec=4.0, fps=24.0, timeline_width=1920, timeline_height=1080
+    )
+
+    widths = [k["value"] for k in plan["width_keyframes"]]
+    heights = [k["value"] for k in plan["height_keyframes"]]
+    radii = [k["value"] for k in plan["corner_radius_keyframes"]]
+
+    # Waypoint 1 (rect): raw 0.42 x 0.16, corner radius 0.05
+    assert widths[1] == pytest.approx(0.42, abs=1e-4)
+    assert heights[1] == pytest.approx(0.16, abs=1e-4)
+    assert radii[1] == pytest.approx(0.05, abs=1e-4)
+
+    # Waypoint 2 (square on 16:9): eff_h = 0.36, eff_w = 0.36 / (1920/1080) = 0.2025
+    aspect = 1920.0 / 1080.0
+    assert any(abs(w - (0.36 / aspect)) < 1e-3 and abs(h - 0.36) < 1e-3 for w, h in zip(widths, heights))
+
+    # Waypoint 3 (circle on 16:9): eff_h = 0.30, eff_w = 0.30 / aspect, corner_radius = 1.0
+    assert any(
+        abs(w - (0.30 / aspect)) < 1e-3 and abs(h - 0.30) < 1e-3 and abs(r - 1.0) < 1e-4
+        for w, h, r in zip(widths, heights, radii)
+    )
+
+    # 9:16 vertical timeline (1080x1920)
+    v_plan = build_screen_focus_keyframes(
+        params, clip_duration_sec=4.0, fps=24.0, timeline_width=1080, timeline_height=1920
+    )
+    v_aspect = 1080.0 / 1920.0
+    v_widths = [k["value"] for k in v_plan["width_keyframes"]]
+    v_heights = [k["value"] for k in v_plan["height_keyframes"]]
+    v_radii = [k["value"] for k in v_plan["corner_radius_keyframes"]]
+    assert any(
+        abs(w - 0.30) < 1e-3 and abs(h - (0.30 * v_aspect)) < 1e-3 and abs(r - 1.0) < 1e-4
+        for w, h, r in zip(v_widths, v_heights, v_radii)
+    )
+
+
+def test_per_waypoint_mixed_emphasis_modes_and_lua_payload() -> None:
+    """Mixing spotlight_dim, highlight_box, and zoom_only across waypoints emits separate spotlight/highlight tracks."""
+    from app.core.screen_focus_engine import build_screen_focus_lua_payload
+
+    params = ScreenFocusParams(
+        waypoints=[
+            FocusWaypoint(x=0.22, y=0.35, zoom=2.2, hold_sec=0.25, emphasis_mode="spotlight_dim"),
+            FocusWaypoint(x=0.55, y=0.35, zoom=2.3, hold_sec=0.25, emphasis_mode="highlight_box"),
+            FocusWaypoint(x=0.80, y=0.55, zoom=2.0, hold_sec=0.25, emphasis_mode="zoom_only"),
+        ],
+        zoom_in_sec=0.4,
+        pan_sec=1.6,
+        zoom_out_sec=0.4,
+        emphasis_mode="spotlight_dim",
+        dim_opacity=0.65,
+        highlight_opacity=0.90,
+    )
+    payload = build_screen_focus_lua_payload(
+        params, clip_duration_sec=4.0, fps=24.0, timeline_width=1920, timeline_height=1080
+    )
+    assert payload["hasSpotlight"] is True
+    assert payload["hasHighlight"] is True
+
+    kfs = payload["keyframes"]
+    spot_vals = [k["value"] for k in kfs["spotlight_keyframes"]]
+    hl_vals = [k["value"] for k in kfs["highlight_keyframes"]]
+
+    # Starts and ends at 0
+    assert spot_vals[0] == pytest.approx(0.0, abs=1e-4)
+    assert spot_vals[-1] == pytest.approx(0.0, abs=1e-4)
+    assert hl_vals[0] == pytest.approx(0.0, abs=1e-4)
+    assert hl_vals[-1] == pytest.approx(0.0, abs=1e-4)
+
+    # WP1: spotlight=0.65, highlight=0
+    assert spot_vals[1] == pytest.approx(0.65, abs=1e-4)
+    assert hl_vals[1] == pytest.approx(0.0, abs=1e-4)
+
+    # WP2: spotlight=0, highlight=0.90
+    assert any(abs(s) < 1e-4 and abs(h - 0.90) < 1e-4 for s, h in zip(spot_vals, hl_vals))
+
+    # WP3 (zoom_only): both 0 during focus (at the waypoint right before zoom-out)
+    assert spot_vals[-2] == pytest.approx(0.0, abs=1e-4)
+    assert hl_vals[-2] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_lua_screen_focus_supports_per_waypoint_emphasis_and_shape_animation() -> None:
+    """SilenceCut.lua must animate Width, Height, CornerRadius and support both spotlight + highlight chains."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    sf_start = lua_src.index("local function handle_apply_screen_focus")
+    sf_end = lua_src.index("local function handle_remove_screen_focus", sf_start)
+    sf_block = lua_src[sf_start:sf_end]
+    assert "hasSpotlight" in sf_block
+    assert "hasHighlight" in sf_block
+    assert "kfs.spotlight_keyframes" in sf_block
+    assert "kfs.highlight_keyframes" in sf_block
+    assert "kfs.width_keyframes" in sf_block
+    assert "kfs.height_keyframes" in sf_block
+    assert "kfs.corner_radius_keyframes" in sf_block
