@@ -49,6 +49,7 @@ import { CleanProjectModal } from "./components/CleanProjectModal";
 import { DynamicZoomPanel } from "./components/DynamicZoomPanel";
 import { FacecamPanel } from "./components/FacecamPanel";
 import { FrameMaskPanel } from "./components/FrameMaskPanel";
+import { ScreenFocusPanel } from "./components/ScreenFocusPanel";
 import { ImageAnimPanel } from "./components/ImageAnimPanel";
 import {
   DEFAULT_MARK_IN_OUT,
@@ -2615,6 +2616,14 @@ ZERO CLOUD COST`;
             onSuccess={setSuccessMsg}
             onRefreshHealth={pollHealth}
             onApplied={() => markStepDone("auto_images")}
+          />
+        )}
+
+        {/* TAB 20: SCREEN ZOOM & PAN FOCUS ANIMATOR */}
+        {tab === "screen_focus" && (
+          <ScreenFocusPanel
+            resolveConnected={bridgeConnected}
+            onApplied={() => markStepDone("screen_focus")}
           />
         )}
       </main>
