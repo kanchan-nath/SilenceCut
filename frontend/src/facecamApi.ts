@@ -151,6 +151,13 @@ export interface ComputedCdl {
   saturation: number;
 }
 
+export interface FacecamCropRegion {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface FacecamClipInfo {
   clip_index: number;
   name: string;
@@ -162,6 +169,8 @@ export interface FacecamClipInfo {
   src_end_frame: number;
   clip_fps: number;
   in_marked_range: boolean;
+  is_compound_clip?: boolean;
+  has_frame_mask?: boolean;
 }
 
 export interface FacecamContextResponse {
@@ -185,12 +194,16 @@ export interface FacecamAnalyzeRequest {
   range_start_sec?: number | null;
   range_end_sec?: number | null;
   overrides: FacecamOverrides;
+  crop_region?: FacecamCropRegion | null;
   job_id?: string | null;
 }
 
 export interface FacecamAnalyzeResponse {
   job_id: string;
   source_file_path: string;
+  is_compound_source?: boolean;
+  detected_subject_box?: FacecamCropRegion | null;
+  applied_crop_region?: FacecamCropRegion | null;
   range_start_sec: number;
   range_end_sec: number;
   duration_sec: number;
@@ -203,6 +216,7 @@ export interface FacecamAnalyzeResponse {
   lut_path: string | null;
   raw_preview_url: string;
   enhanced_preview_url: string;
+  full_frame_preview_url?: string | null;
   filter_chain_summary: string;
 }
 
@@ -218,6 +232,7 @@ export interface FacecamApplyRequest {
   range_end_sec?: number | null;
   target_clip_indices?: number[];
   overrides: FacecamOverrides;
+  crop_region?: FacecamCropRegion | null;
   backup_version_name?: string;
   grade_version_name?: string;
   bin_name?: string;
@@ -228,6 +243,7 @@ export interface FacecamApplyRequest {
 export interface FacecamApplyResponse {
   job_id: string;
   effective_mode: FacecamMode;
+  is_compound_source?: boolean;
   telemetry: LightingTelemetry;
   cdl: ComputedCdl;
   pro_grade: ProColorGrade | null;
