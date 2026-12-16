@@ -6863,6 +6863,619 @@ local function handle_apply_auto_images(payload)
   }
 end
 
+-- ═══════════════════════════════════════════════════════════════════════════
+-- FEATURE 1 (TAB 20): SCREEN ZOOM & PAN FOCUS ANIMATOR (macOS Screen Focus)
+-- ═══════════════════════════════════════════════════════════════════════════
+
+local _SF_TOOL_NAMES = {
+  "SilenceCut_SF_DimBG",
+  "SilenceCut_SF_SpotMask",
+  "SilenceCut_SF_DimMerge",
+  "SilenceCut_SF_BorderBG",
+  "SilenceCut_SF_BorderMask",
+  "SilenceCut_SF_BorderMerge",
+  "SilenceCut_SF_ZoomXF",
+  "SilenceCut_SF_RangeMix",
+}
+
+local function _find_screen_focus_tools(comp)
+  local found = {}
+  if not comp then return found end
+  for _, nm in ipairs(_SF_TOOL_NAMES) do
+    local t = comp:FindTool(nm)
+    if t then found[#found + 1] = t end
+  end
+  return found
+end
+
+local function _remove_screen_focus_nodes(comp)
+  if not comp then return false end
+  local tools = _find_screen_focus_tools(comp)
+  if #tools == 0 then return false end
+
+  local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+  local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+  local m_out_in = media_out and media_out:FindMainInput(1) or nil
+  local raw_up = media_in and media_in:FindMainOutput(1) or nil
+
+  local first_sf = comp:FindTool("SilenceCut_SF_DimMerge")
+    or comp:FindTool("SilenceCut_SF_BorderMerge")
+    or comp:FindTool("SilenceCut_SF_ZoomXF")
+  if first_sf then
+    local f_in = first_sf:FindMainInput(1)
+    local f_up = f_in and f_in:GetConnectedOutput() or nil
+    if f_up then raw_up = f_up end
+  end
+
+  if m_out_in and raw_up then
+    pcall(function() m_out_in:ConnectTo(raw_up) end)
+  end
+  for _, t in ipairs(tools) do
+    pcall(function() t:Delete() end)
+  end
+  return true
+end
+
+local function _set_smooth_spline_keyframes(comp, tool, input_name, kfs, base_frame)
+  if not comp or not tool or type(kfs) ~= "table" or #kfs == 0 then return end
+  local tbl = {}
+  for i, k in ipairs(kfs) do
+    local f = base_frame + math.floor(safe_num(k.frame, 0) + 0.5)
+    local val = safe_num(k.value, 1.0)
+    local prev_f = (i > 1) and (base_frame + math.floor(safe_num(kfs[i - 1].frame, 0) + 0.5)) or f
+    local next_f = (i < #kfs) and (base_frame + math.floor(safe_num(kfs[i + 1].frame, 0) + 0.5)) or f
+    local lh_x = (i > 1) and (-math.max(1.0, (f - prev_f) * 0.42)) or 0.0
+    local rh_x = (i < #kfs) and (math.max(1.0, (next_f - f) * 0.42)) or 0.0
+    tbl[f] = { val, LH = { lh_x, 0.0 }, RH = { rh_x, 0.0 } }
+  end
+  pcall(function()
+    local sp = comp:BezierSpline()
+    if sp then
+      tool[input_name] = sp
+      sp:SetKeyFrames(tbl)
+    end
+  end)
+end
+
+local function _set_smooth_xy_keyframes(comp, tool, input_name, kfs, base_frame)
+  if not comp or not tool or type(kfs) ~= "table" or #kfs == 0 then return end
+  local x_tbl = {}
+  local y_tbl = {}
+  for i, k in ipairs(kfs) do
+    local f = base_frame + math.floor(safe_num(k.frame, 0) + 0.5)
+    local xv = safe_num(k.x, 0.5)
+    local yv = safe_num(k.y, 0.5)
+    local prev_f = (i > 1) and (base_frame + math.floor(safe_num(kfs[i - 1].frame, 0) + 0.5)) or f
+    local next_f = (i < #kfs) and (base_frame + math.floor(safe_num(kfs[i + 1].frame, 0) + 0.5)) or f
+    local lh_x = (i > 1) and (-math.max(1.0, (f - prev_f) * 0.42)) or 0.0
+    local rh_x = (i < #kfs) and (math.max(1.0, (next_f - f) * 0.42)) or 0.0
+    x_tbl[f] = { xv, LH = { lh_x, 0.0 }, RH = { rh_x, 0.0 } }
+    y_tbl[f] = { yv, LH = { lh_x, 0.0 }, RH = { rh_x, 0.0 } }
+  end
+  pcall(function()
+    local xy = comp:XYPath()
+    local sx = comp:BezierSpline()
+    local sy = comp:BezierSpline()
+    if xy and sx and sy then
+      xy.X = sx
+      xy.Y = sy
+      sx:SetKeyFrames(x_tbl)
+      sy:SetKeyFrames(y_tbl)
+      tool[input_name] = xy
+    end
+  end)
+end
+
+local function handle_get_screen_focus_context(payload)
+  local _, proj, _, tl = get_context()
+  if not proj then error("No active Resolve project.") end
+  if not tl then error("No active Resolve timeline.") end
+
+  local p = type(payload) == "table" and payload or {}
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local a_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+  local track_idx = math.max(1, math.floor(safe_num(p.track_index, 2)))
+  local audio_track_idx = math.max(1, math.floor(safe_num(p.audio_track_index, 3)))
+
+  local tc = safe_str(tl:GetCurrentTimecode(), "")
+  local cur_frame = _timecode_to_frames(tc, tl_fps) or tl_start_frame
+  local playhead_sec = math.max(0.0, (cur_frame - tl_start_frame) / tl_fps)
+
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+  local has_mark = (mio.has_mark_in_out == true)
+  local in_abs = mio.mark_in_frame
+  local out_abs = mio.mark_out_frame
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local items = json.arr({})
+  for idx, it in ipairs(v_items) do
+    local mpi = it:GetMediaPoolItem()
+    local props = mpi and mpi:GetClipProperty() or {}
+    if type(props) ~= "table" then props = {} end
+    local s_frame = safe_num(it:GetStart(), tl_start_frame)
+    local e_frame = safe_num(it:GetEnd(), tl_start_frame)
+    local in_range = true
+    if has_mark and in_abs and out_abs then
+      in_range = (e_frame > in_abs and s_frame < out_abs)
+    end
+    local has_sf = false
+    local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+    if ok_cc and type(cc) == "number" and cc > 0 then
+      local c = _get_best_fusion_comp(it)
+      if c and #_find_screen_focus_tools(c) > 0 then has_sf = true end
+    end
+    items[#items + 1] = {
+      clip_index = idx - 1,
+      name = safe_str(it:GetName(), "Clip " .. tostring(idx)),
+      file_path = safe_str(props["File Path"], ""),
+      tl_start = math.max(0.0, (s_frame - tl_start_frame) / tl_fps),
+      tl_end = math.max(0.0, (e_frame - tl_start_frame) / tl_fps),
+      in_marked_range = in_range,
+      has_screen_focus = has_sf,
+    }
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_width = tl_width,
+    timeline_height = tl_height,
+    track_index = track_idx,
+    audio_track_index = audio_track_idx,
+    video_track_count = v_count,
+    audio_track_count = a_count,
+    playhead_sec = playhead_sec,
+    has_mark_in_out = has_mark,
+    mark_in_sec = mio.mark_in_sec,
+    mark_out_sec = mio.mark_out_sec,
+    items = items,
+  }
+end
+
+local function handle_apply_screen_focus(payload)
+  local pm, proj, mp, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
+
+  local source_mode = safe_str(payload.sourceMode, "timeline_clip")
+  local attached_img_path = safe_str(payload.attachedImagePath, "")
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local audio_track_idx = math.max(1, math.floor(safe_num(payload.audioTrackIndex, 3)))
+  local use_mark = (payload.useMarkInOut ~= false)
+  local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local duration_sec = math.max(0.5, safe_num(payload.durationSec, 3.5))
+
+  local emphasis_mode = safe_str(payload.emphasisMode, "spotlight_dim")
+  local focus_box_w = safe_num(payload.focusBoxWidth, 0.34)
+  local focus_box_h = safe_num(payload.focusBoxHeight, 0.20)
+  local focus_box_r = safe_num(payload.focusBoxCornerRadius, 0.08)
+  local highlight_rgb = type(payload.highlightRGB) == "table" and payload.highlightRGB or { 0.96, 0.62, 0.04 }
+  local highlight_bw = safe_num(payload.highlightBorderWidth, 0.0045)
+
+  local base_comp_path = safe_str(payload.baseCompPath, "")
+  local export_comp_path = safe_str(payload.exportCompPath, "")
+  local persist_comp_dir = safe_str(payload.persistCompDir, "")
+  local kfs = type(payload.keyframes) == "table" and payload.keyframes or {}
+  local sfx_cues = type(payload.sfxCues) == "table" and payload.sfxCues or {}
+
+  local has_mark = false
+  local in_abs = nil
+  local out_abs = nil
+  if use_mark then
+    if payload.markInSec ~= nil and payload.markOutSec ~= nil and safe_num(payload.markOutSec, 0) > safe_num(payload.markInSec, 0) then
+      has_mark = true
+      in_abs = tl_start_frame + math.floor(safe_num(payload.markInSec, 0) * tl_fps + 0.5)
+      out_abs = tl_start_frame + math.floor(safe_num(payload.markOutSec, 0) * tl_fps + 0.5)
+    else
+      local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
+      if mio.has_mark_in_out then
+        has_mark = true
+        in_abs = mio.mark_in_frame
+        out_abs = mio.mark_out_frame
+      end
+    end
+  end
+
+  local target_items = {}
+  local segment_start_frame = in_abs
+
+  if source_mode == "attached_image" then
+    if #attached_img_path == 0 or not _safe_file_exists(attached_img_path) then
+      error("Attached image file not found: " .. attached_img_path)
+    end
+    local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+    while v_count < track_idx do
+      tl:AddTrack("video")
+      v_count = v_count + 1
+    end
+    local rec_frame = in_abs
+    if not rec_frame then
+      local tc = safe_str(tl:GetCurrentTimecode(), "")
+      rec_frame = _timecode_to_frames(tc, tl_fps) or tl_start_frame
+    end
+    local dur_frames = (has_mark and in_abs and out_abs and out_abs > in_abs) and (out_abs - in_abs) or math.max(12, math.floor(duration_sec * tl_fps + 0.5))
+    segment_start_frame = rec_frame
+
+    local root = mp:GetRootFolder()
+    local sf_bin = nil
+    for _, sub in ipairs(root:GetSubFolderList() or {}) do
+      if sub:GetName() == "SilenceCut Screen Focus" then sf_bin = sub break end
+    end
+    if not sf_bin then sf_bin = mp:AddSubFolder(root, "SilenceCut Screen Focus") end
+    if sf_bin then mp:SetCurrentFolder(sf_bin) end
+
+    local imported = mp:ImportMedia({ attached_img_path })
+    local mpi = (type(imported) == "table" and #imported > 0) and imported[1] or nil
+    if not mpi then error("Failed to import attached image into Resolve Media Pool.") end
+
+    local clip_info = {
+      mediaPoolItem = mpi,
+      startFrame = 0,
+      endFrame = dur_frames - 1,
+      trackIndex = track_idx,
+      recordFrame = rec_frame,
+      mediaType = 1,
+    }
+    local ok_app, added = pcall(function() return mp:AppendToTimeline({ clip_info }) end)
+    if not (ok_app and type(added) == "table" and #added > 0) then
+      error("Failed to place attached image on Track V" .. tostring(track_idx))
+    end
+    target_items[#target_items + 1] = { idx = 0, item = added[1] }
+  else
+    local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+    if #v_items == 0 then
+      error("No video clips found on Track V" .. tostring(track_idx))
+    end
+    local target_set = {}
+    if #clip_indices > 0 then
+      for _, c_idx in ipairs(clip_indices) do
+        target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+      end
+    elseif has_mark and in_abs and out_abs then
+      for idx, item in ipairs(v_items) do
+        local sf = safe_num(item:GetStart(), tl_start_frame)
+        local ef = safe_num(item:GetEnd(), tl_start_frame)
+        if ef > in_abs and sf < out_abs then
+          target_set[idx] = true
+        end
+      end
+    else
+      for idx = 1, #v_items do target_set[idx] = true end
+    end
+    for idx, item in ipairs(v_items) do
+      if target_set[idx] then
+        target_items[#target_items + 1] = { idx = idx - 1, item = item }
+        if not segment_start_frame then
+          segment_start_frame = safe_num(item:GetStart(), tl_start_frame)
+        end
+      end
+    end
+  end
+
+  if #target_items == 0 then
+    error("No matching clips found on Track V" .. tostring(track_idx))
+  end
+
+  local applied = 0
+  local last_err = nil
+
+  for _, entry in ipairs(target_items) do
+    local item = entry.item
+    local clip_idx = entry.idx
+    local comp, _ = _ensure_active_fusion_comp(item, base_comp_path, export_comp_path, true)
+    if comp then
+      local ok_build, build_err = pcall(function()
+        comp:Lock()
+        _remove_screen_focus_nodes(comp)
+
+        local attrs = comp:GetAttrs() or {}
+        local render_start = safe_num(attrs.COMPN_RenderStart, 0)
+        local render_end = safe_num(attrs.COMPN_RenderEnd, 1000)
+        local clip_s_f = safe_num(item:GetStart(), tl_start_frame)
+        local clip_e_f = safe_num(item:GetEnd(), clip_s_f + 1)
+        local active_start = render_start
+        local active_end = render_end
+        local is_partial_subrange = false
+
+        if source_mode == "timeline_clip" and has_mark and in_abs and out_abs then
+          local sub_in = math.max(clip_s_f, in_abs)
+          local sub_out = math.min(clip_e_f, out_abs)
+          if sub_out > sub_in and (sub_in > clip_s_f + 1 or sub_out < clip_e_f - 1) then
+            is_partial_subrange = true
+            active_start = render_start + (sub_in - clip_s_f)
+            active_end = render_start + (sub_out - clip_s_f)
+          end
+        end
+
+        local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
+        local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+        if not media_in or not media_out then
+          error("Missing MediaIn1 or MediaOut1 in Fusion comp")
+        end
+
+        local m_out_in = media_out:FindMainInput(1)
+        local upstream_out = m_out_in and m_out_in:GetConnectedOutput() or media_in:FindMainOutput(1)
+        if not upstream_out then upstream_out = media_in:FindMainOutput(1) end
+        local current_out = upstream_out
+
+        if emphasis_mode == "spotlight_dim" then
+          local dim_bg = comp:AddTool("Background", -32768, -32768)
+          local spot_mask = comp:AddTool("RectangleMask", -32768, -32768)
+          local dim_merge = comp:AddTool("Merge", -32768, -32768)
+          if dim_bg and spot_mask and dim_merge then
+            pcall(function() dim_bg:SetAttrs({ TOOLS_Name = "SilenceCut_SF_DimBG" }) end)
+            pcall(function() spot_mask:SetAttrs({ TOOLS_Name = "SilenceCut_SF_SpotMask" }) end)
+            pcall(function() dim_merge:SetAttrs({ TOOLS_Name = "SilenceCut_SF_DimMerge" }) end)
+
+            pcall(function() dim_bg:SetInput("UseFrameFormatSettings", 0) end)
+            pcall(function() dim_bg:SetInput("Depth", 4) end)
+            pcall(function() dim_bg:SetInput("Width", tl_width) end)
+            pcall(function() dim_bg:SetInput("Height", tl_height) end)
+            pcall(function() dim_bg:SetInput("TopLeftRed", 0.0) end)
+            pcall(function() dim_bg:SetInput("TopLeftGreen", 0.0) end)
+            pcall(function() dim_bg:SetInput("TopLeftBlue", 0.0) end)
+            _set_smooth_spline_keyframes(comp, dim_bg, "TopLeftAlpha", kfs.emphasis_keyframes, active_start)
+
+            pcall(function() spot_mask:SetInput("Width", focus_box_w) end)
+            pcall(function() spot_mask:SetInput("Height", focus_box_h) end)
+            pcall(function() spot_mask:SetInput("CornerRadius", focus_box_r) end)
+            pcall(function() spot_mask:SetInput("SoftEdge", 0.014) end)
+            pcall(function() spot_mask:SetInput("Invert", 1) end)
+            _set_smooth_xy_keyframes(comp, spot_mask, "Center", kfs.focus_keyframes, active_start)
+
+            dim_merge:FindMainInput(1):ConnectTo(current_out)
+            dim_merge:FindMainInput(2):ConnectTo(dim_bg:FindMainOutput(1))
+            pcall(function() dim_merge:SetInput("FilterMethod", "Lanczos") end)
+            local dm_mask = _find_tool_input(dim_merge, "EffectMask")
+            if dm_mask then dm_mask:ConnectTo(spot_mask:FindMainOutput(1)) end
+            current_out = dim_merge:FindMainOutput(1)
+          end
+        elseif emphasis_mode == "highlight_box" then
+          local b_bg = comp:AddTool("Background", -32768, -32768)
+          local b_mask = comp:AddTool("RectangleMask", -32768, -32768)
+          local b_merge = comp:AddTool("Merge", -32768, -32768)
+          if b_bg and b_mask and b_merge then
+            pcall(function() b_bg:SetAttrs({ TOOLS_Name = "SilenceCut_SF_BorderBG" }) end)
+            pcall(function() b_mask:SetAttrs({ TOOLS_Name = "SilenceCut_SF_BorderMask" }) end)
+            pcall(function() b_merge:SetAttrs({ TOOLS_Name = "SilenceCut_SF_BorderMerge" }) end)
+
+            pcall(function() b_bg:SetInput("UseFrameFormatSettings", 0) end)
+            pcall(function() b_bg:SetInput("Depth", 4) end)
+            pcall(function() b_bg:SetInput("Width", tl_width) end)
+            pcall(function() b_bg:SetInput("Height", tl_height) end)
+            pcall(function() b_bg:SetInput("TopLeftRed", tonumber(highlight_rgb[1]) or 0.96) end)
+            pcall(function() b_bg:SetInput("TopLeftGreen", tonumber(highlight_rgb[2]) or 0.62) end)
+            pcall(function() b_bg:SetInput("TopLeftBlue", tonumber(highlight_rgb[3]) or 0.04) end)
+            _set_smooth_spline_keyframes(comp, b_bg, "TopLeftAlpha", kfs.emphasis_keyframes, active_start)
+
+            pcall(function() b_mask:SetInput("Width", focus_box_w) end)
+            pcall(function() b_mask:SetInput("Height", focus_box_h) end)
+            pcall(function() b_mask:SetInput("CornerRadius", focus_box_r) end)
+            pcall(function() b_mask:SetInput("Solid", 0) end)
+            pcall(function() b_mask:SetInput("BorderWidth", highlight_bw) end)
+            pcall(function() b_mask:SetInput("SoftEdge", 0.001) end)
+            _set_smooth_xy_keyframes(comp, b_mask, "Center", kfs.focus_keyframes, active_start)
+
+            b_merge:FindMainInput(1):ConnectTo(current_out)
+            b_merge:FindMainInput(2):ConnectTo(b_bg:FindMainOutput(1))
+            pcall(function() b_merge:SetInput("FilterMethod", "Lanczos") end)
+            local bm_mask = _find_tool_input(b_merge, "EffectMask")
+            if bm_mask then bm_mask:ConnectTo(b_mask:FindMainOutput(1)) end
+            current_out = b_merge:FindMainOutput(1)
+          end
+        end
+
+        local zoom_xf = comp:AddTool("Transform", -32768, -32768)
+        if not zoom_xf then error("Failed to add SilenceCut_SF_ZoomXF") end
+        pcall(function() zoom_xf:SetAttrs({ TOOLS_Name = "SilenceCut_SF_ZoomXF" }) end)
+        zoom_xf:FindMainInput(1):ConnectTo(current_out)
+        pcall(function() zoom_xf:SetInput("Pivot", { 0.5, 0.5 }) end)
+        pcall(function() zoom_xf:SetInput("Edges", 0) end)
+        pcall(function() zoom_xf:SetInput("FilterMethod", "Lanczos") end)
+        _set_smooth_spline_keyframes(comp, zoom_xf, "Size", kfs.size_keyframes, active_start)
+        _set_smooth_xy_keyframes(comp, zoom_xf, "Center", kfs.center_keyframes, active_start)
+
+        local final_out = zoom_xf:FindMainOutput(1)
+        if is_partial_subrange then
+          local mix = comp:AddTool("Dissolve", -32768, -32768)
+          if mix then
+            pcall(function() mix:SetAttrs({ TOOLS_Name = "SilenceCut_SF_RangeMix" }) end)
+            mix:FindMainInput(1):ConnectTo(upstream_out)
+            mix:FindMainInput(2):ConnectTo(final_out)
+            local mkf = {}
+            mkf[math.max(render_start, active_start - 1)] = { 0.0 }
+            mkf[active_start] = { 1.0 }
+            mkf[active_end] = { 1.0 }
+            mkf[math.min(render_end, active_end + 1)] = { 0.0 }
+            pcall(function()
+              local msp = comp:BezierSpline()
+              if msp then mix.Mix = msp; msp:SetKeyFrames(mkf) end
+            end)
+            final_out = mix:FindMainOutput(1)
+          end
+        end
+
+        m_out_in:ConnectTo(final_out)
+      end)
+      pcall(function() comp:Unlock() end)
+
+      if ok_build then
+        local persist_path = nil
+        if #persist_comp_dir > 0 then
+          persist_path = persist_comp_dir .. "/sf_v" .. tostring(track_idx) .. "_c" .. tostring(clip_idx) .. ".comp"
+        end
+        _commit_fusion_comp(item, comp, export_comp_path, { "SilenceCut_SF_ZoomXF" }, "sf", persist_path)
+        applied = applied + 1
+      else
+        last_err = tostring(build_err)
+      end
+    end
+  end
+
+  if applied == 0 then
+    error("Could not apply Screen Focus on Track V" .. tostring(track_idx) .. (last_err and (" (" .. last_err .. ")") or ""))
+  end
+
+  local sfx_added = 0
+  if #sfx_cues > 0 and segment_start_frame then
+    local a_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("audio"), 1)))
+    while a_count < audio_track_idx do
+      tl:AddTrack("audio")
+      a_count = a_count + 1
+    end
+    local root = mp:GetRootFolder()
+    local sf_bin = nil
+    for _, sub in ipairs(root:GetSubFolderList() or {}) do
+      if sub:GetName() == "SilenceCut Screen Focus" then sf_bin = sub break end
+    end
+    if not sf_bin then sf_bin = mp:AddSubFolder(root, "SilenceCut Screen Focus") end
+    if sf_bin then mp:SetCurrentFolder(sf_bin) end
+
+    for _, cue in ipairs(sfx_cues) do
+      local fpath = safe_str(cue.file_path, "")
+      if #fpath > 0 and _safe_file_exists(fpath) then
+        local imp = mp:ImportMedia({ fpath })
+        local mpi = (type(imp) == "table" and #imp > 0) and imp[1] or nil
+        if mpi then
+          local rec_f = segment_start_frame + math.floor(safe_num(cue.offset_sec, 0) * tl_fps + 0.5)
+          local dur_f = math.max(4, math.floor(safe_num(cue.duration_sec, 0.5) * tl_fps + 0.5))
+          local a_info = {
+            mediaPoolItem = mpi,
+            startFrame = 0,
+            endFrame = dur_f - 1,
+            trackIndex = audio_track_idx,
+            recordFrame = rec_f,
+            mediaType = 2,
+          }
+          local ok_a, res_a = pcall(function() return mp:AppendToTimeline({ a_info }) end)
+          if ok_a and type(res_a) == "table" and #res_a > 0 then
+            sfx_added = sfx_added + 1
+          end
+        end
+      end
+    end
+  end
+
+  local project_saved = false
+  if pm and pm.SaveProject then
+    local ok_sp, res_sp = pcall(function() return pm:SaveProject() end)
+    project_saved = (ok_sp and res_sp == true)
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    audio_track_index = audio_track_idx,
+    applied_clips = applied,
+    sfx_clips_added = sfx_added,
+    project_saved = project_saved,
+  }
+end
+
+local function handle_remove_screen_focus(payload)
+  local pm, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("Active project or timeline unavailable.")
+  end
+
+  local track_idx = math.max(1, math.floor(safe_num(payload.trackIndex, 2)))
+  local audio_track_idx = math.max(1, math.floor(safe_num(payload.audioTrackIndex, 3)))
+  local clip_indices = type(payload.clipIndices) == "table" and payload.clipIndices or {}
+  local export_comp_path = safe_str(payload.exportCompPath, "")
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start_frame = safe_num(tl:GetStartFrame(), 0)
+  local use_range, range_start_f, range_end_f = _resolve_range_frames(tl, payload, tl_fps, tl_start_frame)
+
+  local v_items = tl:GetItemListInTrack("video", track_idx) or {}
+  local target_set = {}
+  if #clip_indices > 0 then
+    for _, c_idx in ipairs(clip_indices) do
+      target_set[math.floor(safe_num(c_idx, -1)) + 1] = true
+    end
+  elseif use_range then
+    for idx, it in ipairs(v_items) do
+      if _item_overlaps_frame_range(it, range_start_f, range_end_f) then
+        target_set[idx] = true
+      end
+    end
+  else
+    for idx = 1, #v_items do target_set[idx] = true end
+  end
+
+  local removed = 0
+  for idx, item in ipairs(v_items) do
+    if target_set[idx] then
+      local ok_cc, cc = pcall(function() return item:GetFusionCompCount() end)
+      if ok_cc and type(cc) == "number" and cc > 0 then
+        local cleaned = false
+        local last_comp = nil
+        for ci = 1, cc do
+          local ok_g, comp = pcall(function() return item:GetFusionCompByIndex(ci) end)
+          if ok_g and comp then
+            pcall(function() comp:Lock() end)
+            local ok_r, did_r = pcall(_remove_screen_focus_nodes, comp)
+            pcall(function() comp:Unlock() end)
+            if ok_r and did_r == true then
+              cleaned = true
+              last_comp = comp
+            end
+          end
+        end
+        if cleaned then
+          if last_comp then
+            _commit_fusion_comp(item, last_comp, export_comp_path, {}, "rm_sf")
+          end
+          removed = removed + 1
+        end
+      end
+    end
+  end
+
+  local removed_sfx = 0
+  local a_items = tl:GetItemListInTrack("audio", audio_track_idx) or {}
+  local to_del = {}
+  for _, ait in ipairs(a_items) do
+    local nm = safe_str(ait:GetName(), "")
+    if string.sub(nm, 1, 3) == "sf_" then
+      if (not use_range) or _item_overlaps_frame_range(ait, range_start_f, range_end_f) then
+        to_del[#to_del + 1] = ait
+      end
+    end
+  end
+  if #to_del > 0 and tl.DeleteClips then
+    local ok_d = pcall(function() tl:DeleteClips(to_del, false) end)
+    if ok_d then removed_sfx = #to_del end
+  end
+
+  local project_saved = false
+  if (removed > 0 or removed_sfx > 0) and pm and pm.SaveProject then
+    local ok_sp, res_sp = pcall(function() return pm:SaveProject() end)
+    project_saved = (ok_sp and res_sp == true)
+  end
+
+  return {
+    timeline_name = safe_str(tl:GetName(), ""),
+    track_index = track_idx,
+    removed_clips = removed,
+    removed_sfx_clips = removed_sfx,
+    project_saved = project_saved,
+  }
+end
+
 local _MUTATING_ACTIONS = {
   create_cut_timeline = true,
   duplicate_timeline = true,
@@ -6885,6 +7498,8 @@ local _MUTATING_ACTIONS = {
   apply_frame_mask = true,
   remove_frame_mask = true,
   restore_frame_mask_comp = true,
+  apply_screen_focus = true,
+  remove_screen_focus = true,
   apply_image_anim = true,
   remove_image_anim = true,
   apply_audio_master = true,
@@ -6969,6 +7584,12 @@ local function _run_action(action, payload)
     return handle_remove_frame_mask(payload)
   elseif action == "restore_frame_mask_comp" then
     return handle_restore_frame_mask_comp(payload)
+  elseif action == "get_screen_focus_context" then
+    return handle_get_screen_focus_context(payload)
+  elseif action == "apply_screen_focus" then
+    return handle_apply_screen_focus(payload)
+  elseif action == "remove_screen_focus" then
+    return handle_remove_screen_focus(payload)
   elseif action == "export_frame_mask_stills" then
     return handle_export_frame_mask_stills(payload)
   elseif action == "get_image_anim_context" then
