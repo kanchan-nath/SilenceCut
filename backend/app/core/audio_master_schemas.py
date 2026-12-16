@@ -157,6 +157,9 @@ class AudioMasterTrackInfo(BaseModel):
 class AudioMasterScanRequest(BaseModel):
     settings: AudioMasterMixSettings = Field(default_factory=AudioMasterMixSettings)
     include_disabled_tracks: bool = True
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 class AudioMasterScanResponse(BaseModel):
@@ -165,6 +168,10 @@ class AudioMasterScanResponse(BaseModel):
     timeline_fps: float = 24.0
     timeline_duration_sec: float = 0.0
     audio_track_count: int = 0
+    has_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
+    scoped_to_mark_in_out: bool = False
     total_clips: int = 0
     measured_clips: int = 0
     vo_anchor_lufs: float | None = None
@@ -187,6 +194,9 @@ class AudioMasterRenderRequest(BaseModel):
     tracks: list[AudioMasterTrackInfo]
     settings: AudioMasterMixSettings = Field(default_factory=AudioMasterMixSettings)
     clip_overrides: list[AudioMasterClipOverride] = Field(default_factory=list)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
 
 
 class AudioMasterClipArtifact(BaseModel):
@@ -243,6 +253,9 @@ class AudioMasterApplyRequest(BaseModel):
     mute_source_tracks: bool = True
     replace_existing: bool = True
     source_track_indices: list[int] = Field(default_factory=list)
+    use_mark_in_out: bool = False
+    mark_in_sec: float | None = None
+    mark_out_sec: float | None = None
     rendered_clips: list[AudioMasterClipArtifact] = Field(default_factory=list)
     stems: list[AudioMasterStemArtifact] = Field(default_factory=list)
     final_mix: AudioMasterStemArtifact | None = None
