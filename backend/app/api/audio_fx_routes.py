@@ -14,6 +14,7 @@ from app.bridge.manager import (
     bridge_manager,
 )
 from app.core.media_storage import find_job_media_file, get_project_media_dir
+from app.core.range_scope import filter_items_by_range, resolve_effective_range
 from app.core.audio_fx_engine import (
     AUDIO_FX_PRESETS,
     apply_audio_fx_to_wav,
@@ -41,8 +42,11 @@ async def list_audio_fx_presets() -> list[AudioFxPresetInfo]:
 @router.get("/clips", response_model=AudioFxClipsResponse)
 async def list_resolve_audio_clips(
     track_index: int = Query(default=1, ge=1, le=16),
+    use_mark_in_out: bool = Query(default=False),
+    mark_in_sec: float | None = Query(default=None),
+    mark_out_sec: float | None = Query(default=None),
 ) -> AudioFxClipsResponse:
-    """Inspect all clips on a DaVinci Resolve audio track so users can target specific clips."""
+    """Inspect clips on a DaVinci Resolve audio track (optionally filtered to Mark In/Out)."""
     if not bridge_manager.is_connected():
         return AudioFxClipsResponse(connected=False, track_index=track_index)
 
@@ -58,6 +62,20 @@ async def list_resolve_audio_clips(
 
     tl_fps = float(snap.get("timeline_fps") or 24.0)
     raw_items = snap.get("items") or []
+    snap_has_mark = bool(snap.get("has_mark_in_out"))
+    snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+    snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+
+    try:
+        r_in, r_out = resolve_effective_range(
+            use_mark_in_out, mark_in_sec, mark_out_sec, snap_mark_in, snap_mark_out
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if r_in is not None and r_out is not None:
+        raw_items = filter_items_by_range(raw_items, r_in, r_out, start_key="tl_start", end_key="tl_end")
+
     clips: list[TimelineAudioClipInfo] = []
     for idx, it in enumerate(raw_items):
         tl_start = max(0.0, float(it.get("tl_start") or 0.0))
@@ -82,6 +100,9 @@ async def list_resolve_audio_clips(
         timeline_fps=tl_fps,
         track_index=int(snap.get("track_index") or track_index),
         audio_track_count=max(1, int(snap.get("audio_track_count") or 1)),
+        has_mark_in_out=snap_has_mark,
+        mark_in_sec=float(snap_mark_in) if snap_mark_in is not None else None,
+        mark_out_sec=float(snap_mark_out) if snap_mark_out is not None else None,
         clips=clips,
     )
 
@@ -158,6 +179,20 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
 
         tl_fps = float(snap.get("timeline_fps") or payload.timeline_fps or 24.0)
         raw_items = snap.get("items") or []
+        snap_has_mark = bool(snap.get("has_mark_in_out"))
+        snap_mark_in = snap.get("mark_in_sec") if snap_has_mark else None
+        snap_mark_out = snap.get("mark_out_sec") if snap_has_mark else None
+        try:
+            r_in, r_out = resolve_effective_range(
+                payload.use_mark_in_out,
+                payload.mark_in_sec,
+                payload.mark_out_sec,
+                snap_mark_in,
+                snap_mark_out,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         if not raw_items:
             raise HTTPException(
                 status_code=404,
@@ -165,12 +200,20 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
             )
 
         if payload.source_mode == "resolve_clips":
-            if not payload.selected_clip_indices:
-                raise HTTPException(status_code=400, detail="Select at least one clip to process.")
-            selected_set = set(payload.selected_clip_indices)
-            matched = [it for idx, it in enumerate(raw_items) if int(it.get("clip_index", idx)) in selected_set]
+            if r_in is not None and r_out is not None:
+                in_range_items = filter_items_by_range(raw_items, r_in, r_out, start_key="tl_start", end_key="tl_end")
+                if payload.selected_clip_indices:
+                    selected_set = set(payload.selected_clip_indices)
+                    matched = [it for idx, it in enumerate(in_range_items) if int(it.get("clip_index", idx)) in selected_set]
+                else:
+                    matched = in_range_items
+            else:
+                if not payload.selected_clip_indices:
+                    raise HTTPException(status_code=400, detail="Select at least one clip to process.")
+                selected_set = set(payload.selected_clip_indices)
+                matched = [it for idx, it in enumerate(raw_items) if int(it.get("clip_index", idx)) in selected_set]
             if not matched:
-                raise HTTPException(status_code=404, detail="None of the selected clip indices were found on the track.")
+                raise HTTPException(status_code=404, detail="None of the selected clip indices were found in range on the track.")
 
             for it in matched:
                 c_idx = int(it.get("clip_index", 0))
@@ -224,8 +267,10 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
             if not rendered_clips:
                 raise HTTPException(status_code=404, detail="Selected clips could not be decoded from disk.")
         else:
-            # resolve_range: stitch active track and slice [range_start_sec, range_end_sec]
-            if payload.range_end_sec <= payload.range_start_sec:
+            # resolve_range: stitch active track and slice [eff_range_start, eff_range_end]
+            eff_range_start = r_in if (r_in is not None and r_out is not None) else payload.range_start_sec
+            eff_range_end = r_out if (r_in is not None and r_out is not None) else payload.range_end_sec
+            if eff_range_end <= eff_range_start:
                 raise HTTPException(status_code=400, detail="range_end_sec must be greater than range_start_sec.")
 
             tl_clips: list[TimelineAudioClip] = []
@@ -265,8 +310,8 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
                 extract_audio_segment_wav(
                     stitched_wav,
                     raw_wav,
-                    start_sec=payload.range_start_sec,
-                    duration_sec=payload.range_end_sec - payload.range_start_sec,
+                    start_sec=eff_range_start,
+                    duration_sec=eff_range_end - eff_range_start,
                 )
                 res = apply_audio_fx_to_wav(raw_wav, out_wav, payload.settings)
             except (FileNotFoundError, ValueError, RuntimeError) as exc:
@@ -274,12 +319,12 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
             finally:
                 stitched_wav.unlink(missing_ok=True)
 
-            label = f"Range {payload.range_start_sec:.1f}s–{payload.range_end_sec:.1f}s"
+            label = f"Range {eff_range_start:.1f}s–{eff_range_end:.1f}s"
             rendered_clips.append(
                 AudioFxRenderedClipResult(
                     clip_index=None,
                     label=label,
-                    offset_sec=round(payload.range_start_sec, 3),
+                    offset_sec=round(eff_range_start, 3),
                     duration_sec=res.duration_sec,
                     output_wav_path=res.output_wav_path,
                     preview_url=f"/api/audio-fx/audio/{resolved_job_id}/{fx_name}",
@@ -292,7 +337,7 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
             resolve_clips_payload.append(
                 {
                     "filePath": res.output_wav_path,
-                    "offsetSec": round(payload.range_start_sec, 4),
+                    "offsetSec": round(eff_range_start, 4),
                     "durationMs": int(round(res.duration_sec * 1000.0)),
                     "durationFrames": max(1, int(round(res.duration_sec * tl_fps))),
                     "label": label,
@@ -308,6 +353,9 @@ async def process_audio_fx(payload: AudioFxProcessRequest) -> AudioFxProcessResp
         "muteOriginalClips": payload.mute_original_clips,
         "muteClipIndices": mute_indices,
         "clips": resolve_clips_payload,
+        "useMarkInOut": payload.use_mark_in_out,
+        "markInSec": payload.mark_in_sec,
+        "markOutSec": payload.mark_out_sec,
     }
 
     dispatched = False
