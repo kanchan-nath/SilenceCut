@@ -4410,12 +4410,16 @@ local function handle_get_all_audio_tracks_snapshot(payload)
     }
   end
 
+  local mio = _get_mark_in_out_info(tl, tl_fps, tl_start_frame)
   return {
     project_name = safe_str(proj:GetName(), ""),
     timeline_name = safe_str(tl:GetName(), ""),
     timeline_fps = tl_fps,
     timeline_start_frame = tl_start_frame,
     audio_track_count = audio_track_count,
+    has_mark_in_out = mio.has_mark_in_out,
+    mark_in_sec = mio.mark_in_sec,
+    mark_out_sec = mio.mark_out_sec,
     tracks = tracks,
   }
 end
