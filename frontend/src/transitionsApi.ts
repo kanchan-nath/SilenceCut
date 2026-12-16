@@ -109,6 +109,9 @@ export interface TransitionApplyRequest {
   use_playhead: boolean;
   timeline_fps: number;
   dispatch_to_resolve: boolean;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }
 
 export interface TransitionApplyResponse {
@@ -173,13 +176,19 @@ export function fetchTransitionPresets(): Promise<TransitionPresetInfo[]> {
 export function fetchTimelineCuts(
   trackIndex = 1,
   detectionMode: CutDetectionMode = "adjacent_cuts",
-  minClipDurationSec = 0
+  minClipDurationSec = 0,
+  range?: { use_mark_in_out?: boolean; mark_in_sec?: number | null; mark_out_sec?: number | null }
 ): Promise<TransitionsCutsResponse> {
   const params = new URLSearchParams({
     track_index: String(trackIndex),
     detection_mode: detectionMode,
     min_clip_duration_sec: String(minClipDurationSec),
   });
+  if (range?.use_mark_in_out) {
+    params.set("use_mark_in_out", "true");
+    if (range.mark_in_sec != null) params.set("mark_in_sec", String(range.mark_in_sec));
+    if (range.mark_out_sec != null) params.set("mark_out_sec", String(range.mark_out_sec));
+  }
   return requestJson<TransitionsCutsResponse>(`/api/transitions/cuts?${params.toString()}`);
 }
 
