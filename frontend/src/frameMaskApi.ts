@@ -81,6 +81,7 @@ export interface FrameMaskContextResponse {
   clips: FrameMaskClipInfo[];
   bg_clip_name: string | null;
   bg_clip_file_path: string | null;
+  auto_restored_clips?: number;
 }
 
 export interface FrameMaskPreviewResponse {
@@ -101,6 +102,7 @@ export interface FrameMaskApplyResponse {
   applied_clips: number;
   skipped_clips: number;
   scoped_to_mark_in_out: boolean;
+  project_saved?: boolean | null;
   bridge_result: Record<string, unknown>;
   message: string;
 }
@@ -108,6 +110,7 @@ export interface FrameMaskApplyResponse {
 export interface FrameMaskRemoveResponse {
   track_index: number;
   removed_clips: number;
+  project_saved?: boolean | null;
   bridge_result: Record<string, unknown>;
   message: string;
 }
