@@ -198,8 +198,19 @@ export function fetchImageAnimSfxCatalog(): Promise<ImageAnimSfxCatalogResponse>
   return reqJson<ImageAnimSfxCatalogResponse>("/api/image-anim/sfx-catalog");
 }
 
-export function fetchImageAnimContext(): Promise<ImageAnimContextResponse> {
-  return reqJson<ImageAnimContextResponse>("/api/image-anim/context");
+export function fetchImageAnimContext(range?: {
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
+}): Promise<ImageAnimContextResponse> {
+  const params = new URLSearchParams();
+  if (range?.use_mark_in_out) {
+    params.set("use_mark_in_out", "true");
+    if (range.mark_in_sec != null) params.set("mark_in_sec", String(range.mark_in_sec));
+    if (range.mark_out_sec != null) params.set("mark_out_sec", String(range.mark_out_sec));
+  }
+  const qs = params.toString();
+  return reqJson<ImageAnimContextResponse>(`/api/image-anim/context${qs ? `?${qs}` : ""}`);
 }
 
 export function fetchImageAnimPreviewFrame(payload: {
@@ -259,6 +270,9 @@ export function applyImageAnimBatch(payload: {
   sfx_enabled: boolean;
   sfx_gain_offset_db: number;
   audio_track_index: number;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<ImageAnimBatchApplyResponse> {
   return reqJson<ImageAnimBatchApplyResponse>("/api/image-anim/apply-batch", {
     method: "POST",
@@ -270,6 +284,9 @@ export function applyImageAnimBatch(payload: {
 export function removeImageAnimBatch(payload: {
   track_index: number;
   audio_track_index?: number | null;
+  use_mark_in_out?: boolean;
+  mark_in_sec?: number | null;
+  mark_out_sec?: number | null;
 }): Promise<ImageAnimBatchRemoveResponse> {
   return reqJson<ImageAnimBatchRemoveResponse>("/api/image-anim/remove-batch", {
     method: "POST",
