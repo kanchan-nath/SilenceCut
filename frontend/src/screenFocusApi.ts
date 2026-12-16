@@ -1,4 +1,5 @@
 export type EmphasisMode = "zoom_only" | "spotlight_dim" | "highlight_box";
+export type FocusBoxShape = "rect" | "square" | "circle";
 export type ScreenFocusSourceMode = "timeline_clip" | "attached_image";
 export type SfxPresetId =
   | "soft_whoosh"
@@ -13,6 +14,11 @@ export interface FocusWaypoint {
   y: number;
   zoom: number;
   hold_sec: number;
+  box_width?: number | null;
+  box_height?: number | null;
+  box_shape?: FocusBoxShape | null;
+  box_corner_radius?: number | null;
+  emphasis_mode?: EmphasisMode | null;
 }
 
 export interface ScreenFocusParams {
