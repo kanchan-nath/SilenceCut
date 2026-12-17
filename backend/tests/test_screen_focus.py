@@ -884,3 +884,79 @@ def test_screen_focus_panel_svg_polyline_uses_numeric_viewbox() -> None:
     assert 'viewBox="0 0 100 100"' in tsx
     assert 'vectorEffect="non-scaling-stroke"' in tsx
     assert "${wp.x * 100}%,${wp.y * 100}%" not in tsx
+
+
+def test_lua_screen_focus_splices_upstream_of_frame_mask_cutout() -> None:
+    """When Frame & Mask is present, Screen Focus must splice upstream of SilenceCut_FM_Cutout Foreground (input 2)
+    so zoom, spotlight dim, and highlight box stay strictly clipped inside the macOS screen frame."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    sf_start = lua_src.index("local function handle_apply_screen_focus")
+    sf_end = lua_src.index("local function handle_remove_screen_focus", sf_start)
+    sf_block = lua_src[sf_start:sf_end]
+
+    assert 'comp:FindTool("SilenceCut_FM_Cutout")' in sf_block
+    assert "fm_cutout:FindMainInput(2)" in sf_block
+    assert "target_downstream_in:ConnectTo(final_out)" in sf_block
+    assert "m_out_in:ConnectTo(final_out)" not in sf_block
+
+
+def test_lua_screen_focus_dim_and_border_bg_match_upstream_source_dimensions() -> None:
+    """DimBG and BorderBG must match the upstream source/crop resolution (sf_w x sf_h) so Retina screenshots
+    and cropped OBS recordings are covered edge-to-edge inside Frame & Mask without partial dim boxes."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    sf_start = lua_src.index("local function handle_apply_screen_focus")
+    sf_end = lua_src.index("local function handle_remove_screen_focus", sf_start)
+    sf_block = lua_src[sf_start:sf_end]
+
+    assert 'comp:FindTool("SilenceCut_FM_SourceCrop")' in sf_block
+    assert 'dim_bg:SetInput("Width", sf_w)' in sf_block
+    assert 'dim_bg:SetInput("Height", sf_h)' in sf_block
+    assert 'b_bg:SetInput("Width", sf_w)' in sf_block
+    assert 'b_bg:SetInput("Height", sf_h)' in sf_block
+
+
+def test_lua_remove_screen_focus_preserves_frame_mask_wiring() -> None:
+    """Removing Screen Focus must reconnect downstream inputs (e.g. SilenceCut_FM_Cutout input 2)
+    to SF's upstream via _find_downstream_inputs rather than blindly rewiring MediaOut1."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    rm_start = lua_src.index("local function _remove_screen_focus_nodes")
+    rm_end = lua_src.index("local function _set_smooth_spline_keyframes", rm_start)
+    rm_block = lua_src[rm_start:rm_end]
+
+    assert "_find_downstream_inputs(comp, tail_sf)" in rm_block
+    assert "d_in:ConnectTo(raw_up)" in rm_block
+
+
+def test_lua_frame_mask_preserves_and_wraps_existing_screen_focus_nodes() -> None:
+    """Frame & Mask tail detection, removal, and re-apply must preserve Screen Focus nodes cleanly
+    inside the golden topology: FM_InnerXF -> [SilenceCut_SF_*] -> FM_Cutout -> ... -> MediaOut1."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+
+    tail_start = lua_src.index("local function _find_frame_mask_tail")
+    tail_end = lua_src.index("local function _remove_frame_mask_nodes", tail_start)
+    tail_block = lua_src[tail_start:tail_end]
+    assert tail_block.index('"SilenceCut_FM_Shadow"') < tail_block.index('"SilenceCut_FM_PlaceXF"')
+
+    rm_fm_start = lua_src.index("local function _remove_frame_mask_nodes")
+    rm_fm_end = lua_src.index("local function _get_edit_transform", rm_fm_start)
+    rm_fm_block = lua_src[rm_fm_start:rm_fm_end]
+    assert "SilenceCut_SF_" in rm_fm_block
+
+    apply_fm_start = lua_src.index("local function handle_apply_frame_mask")
+    apply_fm_end = lua_src.index("local function handle_remove_frame_mask", apply_fm_start)
+    apply_fm_block = lua_src[apply_fm_start:apply_fm_end]
+    assert "SilenceCut_SF_ZoomXF" in apply_fm_block
+
+
+def test_lua_export_screen_focus_video_preview_bypasses_frame_mask_and_screen_focus() -> None:
+    """Video preview render must temporarily bypass Frame & Mask outer placement and existing Screen Focus
+    nodes (and restore them after) so preview coordinates align 1:1 with the macOS screen content."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    fn_start = lua_src.index("local function handle_export_screen_focus_video_preview")
+    fn_end = lua_src.index("local function handle_apply_screen_focus", fn_start)
+    fn_block = lua_src[fn_start:fn_end]
+
+    assert "bypassed_comps" in fn_block
+    assert "SilenceCut_FM_InnerXF" in fn_block
+    assert "_find_screen_focus_tools" in fn_block
+    assert "_restore_bypassed" in fn_block
