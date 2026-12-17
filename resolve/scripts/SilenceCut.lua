@@ -7326,8 +7326,64 @@ local function handle_export_screen_focus_video_preview(payload)
   local pid = nil
   local rendered_path = ""
   local render_err = nil
+  local bypassed_comps = {}
+  local function _restore_bypassed()
+    for _, rec in ipairs(bypassed_comps) do
+      pcall(function()
+        rec.comp:Lock()
+        rec.m_in:ConnectTo(rec.prev_out)
+        rec.comp:Unlock()
+      end)
+    end
+    bypassed_comps = {}
+  end
 
   local ok_run, run_err = pcall(function()
+    -- Temporarily bypass Frame & Mask outer placement (FM_Cutout..FM_Shadow) and existing Screen Focus
+    -- nodes on clips inside the marked range so the preview video matches the 1:1 unmasked macOS screen
+    -- content entering SilenceCut_SF_* (preserving FM_SourceCrop / FM_InnerXF if present).
+    local track_items = tl:GetItemListInTrack("video", track_idx) or {}
+    for _, it in ipairs(track_items) do
+      local sf = safe_num(it:GetStart(), tl_start_frame)
+      local ef = safe_num(it:GetEnd(), tl_start_frame)
+      if ef > mark_in and sf < mark_out then
+        local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+        if ok_cc and type(cc) == "number" and cc > 0 then
+          local comp = _get_best_fusion_comp(it)
+          if comp and (#_find_frame_mask_tools(comp) > 0 or #_find_screen_focus_tools(comp) > 0) then
+            local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
+            local m_in = media_out and media_out:FindMainInput(1) or nil
+            local prev_out = m_in and m_in:GetConnectedOutput() or nil
+            local fm_inner = comp:FindTool("SilenceCut_FM_InnerXF")
+            local raw_up = nil
+            if fm_inner then
+              raw_up = fm_inner:FindMainOutput(1)
+            else
+              local first_sf = comp:FindTool("SilenceCut_SF_DimMerge")
+                or comp:FindTool("SilenceCut_SF_BorderMerge")
+                or comp:FindTool("SilenceCut_SF_ZoomXF")
+                or comp:FindTool("SilenceCut_SF_RangeMix")
+              if first_sf then
+                local fin = first_sf:FindMainInput(1)
+                raw_up = fin and fin:GetConnectedOutput() or nil
+              end
+              if not raw_up then
+                raw_up = _find_frame_mask_upstream(comp)
+              end
+            end
+            if m_in and prev_out and raw_up and prev_out ~= raw_up then
+              pcall(function()
+                comp:Lock()
+                m_in:ConnectTo(raw_up)
+                comp:Unlock()
+              end)
+              bypassed_comps[#bypassed_comps + 1] = { comp = comp, m_in = m_in, prev_out = prev_out }
+            end
+          end
+        end
+      end
+    end
+
     -- Solo the selected track so compound clips / multi-image tracks render cleanly
     for i = 1, v_count do
       pcall(function() tl:SetTrackEnable("video", i, i == track_idx) end)
@@ -7402,6 +7458,7 @@ local function handle_export_screen_focus_video_preview(payload)
     end
   end)
 
+  _restore_bypassed()
   if pid and #pid > 0 then
     pcall(function() proj:DeleteRenderJob(pid) end)
   end
