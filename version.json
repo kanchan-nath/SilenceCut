@@ -1,5 +1,5 @@
 {
-  "version": "2.5.3",
+  "version": "2.5.4",
   "updated_at": "2026-12-17",
-  "summary": "Frame & Mask image crop parity fix: strip synthetic Resolve pillarbox/letterbox bars from exported stills so Preview matches Fusion MediaIn1 1:1, plus auto-reset stale crop on clip switch and always-visible Reset Crop button"
+  "summary": "Screen Focus strict Frame & Mask containment: splice Screen Focus upstream of SilenceCut_FM_Cutout so zoom, spotlight dim, and highlight boxes stay strictly inside the macOS screen frame without bleeding onto the wallpaper"
 }
