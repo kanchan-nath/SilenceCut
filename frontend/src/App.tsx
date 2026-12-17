@@ -23,6 +23,7 @@ import {
   Upload,
   Volume2,
   Wand2,
+  Workflow,
   X,
   Zap,
 } from "lucide-react";
@@ -64,11 +65,30 @@ import { SpeedPacingPanel } from "./components/SpeedPacingPanel";
 import { TransitionsPanel } from "./components/TransitionsPanel";
 import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
 import { WaveformViewer } from "./components/WaveformViewer";
+import { FeatureConnectionBar } from "./components/FeatureConnectionBar";
+import { WorkflowsPanel } from "./components/WorkflowsPanel";
 import {
   WORKFLOW_STEPS,
   WorkflowStepper,
   type TabId,
 } from "./components/WorkflowStepper";
+import {
+  createWorkflowApi,
+  fetchWorkflowCatalog,
+  fetchWorkflows,
+  runWorkflowApi,
+  upsertWorkflowStepApi,
+  type CustomWorkflow,
+  type StepRangeMode,
+  type WorkflowFeatureCatalogItem,
+  type WorkflowStepConfig,
+} from "./workflowApi";
+import {
+  WorkflowCaptureProvider,
+  useWorkflowCaptureContext,
+  type PausedWorkflowRun,
+  type WorkflowCaptureSession,
+} from "./workflowContext";
 import versionMeta from "../../version.json";
 import { applyCorrectedSrtToCues, exportCuesToSrt } from "./srtUtils";
 import type {
@@ -172,6 +192,28 @@ function estimateWordWeight(word: string): number {
   return Math.max(0.7, syllables * 0.65 + cleaned.length * 0.14);
 }
 
+function WorkflowReaderBridge({
+  readerRef,
+}: {
+  readerRef: React.MutableRefObject<
+    | ((featureId: string) => {
+        params: Record<string, unknown>;
+        summary: string;
+        trackIndex: number | null;
+      })
+    | null
+  >;
+}) {
+  const { readFeatureConfig } = useWorkflowCaptureContext();
+  useEffect(() => {
+    readerRef.current = readFeatureConfig;
+    return () => {
+      readerRef.current = null;
+    };
+  }, [readFeatureConfig, readerRef]);
+  return null;
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabId>("silence");
   const [completedTabs, setCompletedTabs] = useState<Set<TabId>>(() =>
@@ -234,6 +276,23 @@ export default function App() {
   const [sfxVolumeDb, setSfxVolumeDb] = useState(-12);
   const selectiveSrtFileRef = useRef<HTMLInputElement | null>(null);
 
+  // Custom Workflows (Global & Permanent) state
+  const [workflows, setWorkflows] = useState<CustomWorkflow[]>([]);
+  const [workflowCatalog, setWorkflowCatalog] = useState<WorkflowFeatureCatalogItem[]>([]);
+  const [showWorkflowsView, setShowWorkflowsView] = useState(false);
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(null);
+  const [captureSession, setCaptureSession] = useState<WorkflowCaptureSession | null>(null);
+  const [pausedRun, setPausedRun] = useState<PausedWorkflowRun | null>(null);
+  const [savingWorkflowStep, setSavingWorkflowStep] = useState(false);
+  const readFeatureConfigRef = useRef<
+    | ((featureId: string) => {
+        params: Record<string, unknown>;
+        summary: string;
+        trackIndex: number | null;
+      })
+    | null
+  >(null);
+
   // UX feedback
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -259,13 +318,201 @@ export default function App() {
     }
   }, []);
 
+  const refreshWorkflows = useCallback(async () => {
+    try {
+      const [wfList, cat] = await Promise.all([fetchWorkflows(), fetchWorkflowCatalog()]);
+      setWorkflows(wfList);
+      setWorkflowCatalog(cat);
+      setSelectedWorkflowId((prev) => {
+        if (prev && wfList.some((w) => w.id === prev)) return prev;
+        return wfList[0]?.id ?? null;
+      });
+    } catch {
+      // Backend may be starting up
+    }
+  }, []);
+
   useEffect(() => {
     void pollHealth();
+    void refreshWorkflows();
     const timer = window.setInterval(() => {
       void pollHealth();
     }, 3500);
     return () => window.clearInterval(timer);
-  }, [pollHealth]);
+  }, [pollHealth, refreshWorkflows]);
+
+  const handleSelectTabFromStepper = useCallback(
+    (nextTab: TabId) => {
+      setTab(nextTab);
+      setShowWorkflowsView(false);
+      if (captureSession && captureSession.featureId !== nextTab) {
+        setCaptureSession(null);
+      }
+    },
+    [captureSession]
+  );
+
+  const handleConfigureStepInFeature = useCallback(
+    (
+      workflow: CustomWorkflow,
+      feature: WorkflowFeatureCatalogItem,
+      existingStep?: WorkflowStepConfig | null
+    ) => {
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      setSelectedWorkflowId(workflow.id);
+      setCaptureSession({
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        stepId: existingStep?.id ?? null,
+        featureId: feature.feature_id,
+        featureLabel: existingStep?.label || feature.title,
+        stepRangeMode: existingStep?.range_mode ?? "marked_range",
+        initialConfig: existingStep?.params ?? null,
+      });
+      setTab(feature.feature_id as TabId);
+      setShowWorkflowsView(false);
+    },
+    []
+  );
+
+  const handleStartCaptureForWorkflow = useCallback(
+    (workflowId: string, rangeMode: StepRangeMode) => {
+      const wf = workflows.find((w) => w.id === workflowId);
+      if (!wf) return;
+      const featTitle =
+        workflowCatalog.find((c) => c.feature_id === tab)?.title ||
+        WORKFLOW_STEPS.find((s) => s.id === tab)?.title ||
+        tab;
+      setSelectedWorkflowId(wf.id);
+      setCaptureSession({
+        workflowId: wf.id,
+        workflowName: wf.name,
+        stepId: null,
+        featureId: tab,
+        featureLabel: featTitle,
+        stepRangeMode: rangeMode,
+        initialConfig: null,
+      });
+    },
+    [workflows, workflowCatalog, tab]
+  );
+
+  const handleCreateWorkflowAndCapture = useCallback(
+    async (name: string, rangeMode: StepRangeMode) => {
+      setErrorMsg(null);
+      try {
+        const created = await createWorkflowApi({
+          name,
+          range_mode: rangeMode === "marked_range" ? "marked_range" : "entire_track",
+        });
+        await refreshWorkflows();
+        setSelectedWorkflowId(created.id);
+        const featTitle =
+          workflowCatalog.find((c) => c.feature_id === tab)?.title ||
+          WORKFLOW_STEPS.find((s) => s.id === tab)?.title ||
+          tab;
+        setCaptureSession({
+          workflowId: created.id,
+          workflowName: created.name,
+          stepId: null,
+          featureId: tab,
+          featureLabel: featTitle,
+          stepRangeMode: rangeMode,
+          initialConfig: null,
+        });
+        setSuccessMsg(
+          `Created workflow "${created.name}" and connected ${featTitle} in Workflow Mode.`
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [refreshWorkflows, workflowCatalog, tab]
+  );
+
+  const handleSaveStepToWorkflow = useCallback(async () => {
+    if (!captureSession) return;
+    setSavingWorkflowStep(true);
+    setErrorMsg(null);
+    try {
+      const live = readFeatureConfigRef.current?.(captureSession.featureId) ?? {
+        params: {},
+        summary: "Saved feature settings",
+        trackIndex: null,
+      };
+      await upsertWorkflowStepApi(captureSession.workflowId, {
+        step_id: captureSession.stepId ?? null,
+        feature_id: captureSession.featureId,
+        label: captureSession.featureLabel,
+        enabled: true,
+        range_mode: captureSession.stepRangeMode,
+        track_index: live.trackIndex,
+        summary: live.summary,
+        params: live.params,
+      });
+      await refreshWorkflows();
+      const wfName = captureSession.workflowName;
+      const featLabel = captureSession.featureLabel;
+      setSelectedWorkflowId(captureSession.workflowId);
+      setCaptureSession(null);
+      setShowWorkflowsView(true);
+      setSuccessMsg(`Saved "${featLabel}" step into workflow "${wfName}".`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingWorkflowStep(false);
+    }
+  }, [captureSession, refreshWorkflows]);
+
+  const handlePausedAtInteractiveStep = useCallback((paused: PausedWorkflowRun) => {
+    setPausedRun(paused);
+    setTab(paused.featureId as TabId);
+    setShowWorkflowsView(false);
+  }, []);
+
+  const handleResumePausedWorkflow = useCallback(async () => {
+    if (!pausedRun) return;
+    const current = pausedRun;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setBusyLabel(`Continuing workflow "${current.workflowName}" from Step ${current.pausedStepIndex + 2}...`);
+    try {
+      const res = await runWorkflowApi(current.workflowId, {
+        start_from_step_index: current.pausedStepIndex + 1,
+        timeline_fps: fps,
+      });
+      await refreshWorkflows();
+      if (res.status === "paused" && res.paused_step_index !== null) {
+        const nextStep = res.steps.find((s) => s.step_index === res.paused_step_index);
+        if (nextStep) {
+          setPausedRun({
+            workflowId: current.workflowId,
+            workflowName: current.workflowName,
+            pausedStepIndex: res.paused_step_index,
+            featureId: nextStep.feature_id,
+            featureLabel: nextStep.label,
+            savedParams: (nextStep.detail?.params as Record<string, unknown>) ?? {},
+          });
+          setTab(nextStep.feature_id as TabId);
+        }
+        setSuccessMsg(res.message);
+      } else {
+        setPausedRun(null);
+        setSelectedWorkflowId(current.workflowId);
+        setShowWorkflowsView(true);
+        if (res.status === "completed") {
+          setSuccessMsg(res.message);
+        } else {
+          setErrorMsg(res.message);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
+    }
+  }, [pausedRun, fps, refreshWorkflows]);
 
   // Animated stage cycling while silence analysis runs
   useEffect(() => {
@@ -1028,6 +1275,28 @@ ZERO CLOUD COST`;
             </div>
             <button
               type="button"
+              onClick={() => setShowWorkflowsView((prev) => !prev)}
+              title="Open Custom Workflows Studio (permanent multi-feature automations)"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                showWorkflowsView || captureSession
+                  ? "border-amber-400 bg-amber-500 text-zinc-950 shadow-[0_0_16px_rgba(245,158,11,0.28)]"
+                  : "border-amber-500/40 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20"
+              }`}
+            >
+              <Workflow className="h-3.5 w-3.5" />
+              Workflows
+              <span
+                className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
+                  showWorkflowsView || captureSession
+                    ? "bg-zinc-950/20 text-zinc-950"
+                    : "bg-amber-500/20 text-amber-300"
+                }`}
+              >
+                {workflows.length}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowCleanModal(true)}
               title="Clean Resolve timelines, Media Pool, cache, and SilenceCut project files"
               className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 hover:text-red-200"
@@ -1099,53 +1368,98 @@ ZERO CLOUD COST`;
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto w-full max-w-7xl flex-1 space-y-5 px-5 py-5">
-        {/* Stepped Workflow Order (1 → 10) + Source Selector */}
-        <WorkflowStepper
-          activeTab={tab}
-          onSelectTab={setTab}
-          completedTabs={completedTabs}
-          onToggleCompleted={handleToggleStepCompleted}
-          onCompleteAndNext={handleCompleteAndNext}
-          onResetProgress={handleResetWorkflow}
-          sourceMode={sourceMode}
-          onSourceModeChange={setSourceMode}
-          filePath={filePath}
-          onFilePathChange={setFilePath}
-          projectName={health?.bridge.project_name}
-        />
+      <WorkflowCaptureProvider captureSession={captureSession} pausedRun={pausedRun}>
+        <WorkflowReaderBridge readerRef={readFeatureConfigRef} />
+        <main className="mx-auto w-full max-w-7xl flex-1 space-y-5 px-5 py-5">
+          {/* Stepped Workflow Order (1 → 20) + Source Selector */}
+          {!showWorkflowsView && (
+            <WorkflowStepper
+              activeTab={tab}
+              onSelectTab={handleSelectTabFromStepper}
+              completedTabs={completedTabs}
+              onToggleCompleted={handleToggleStepCompleted}
+              onCompleteAndNext={handleCompleteAndNext}
+              onResetProgress={handleResetWorkflow}
+              sourceMode={sourceMode}
+              onSourceModeChange={setSourceMode}
+              filePath={filePath}
+              onFilePathChange={setFilePath}
+              projectName={health?.bridge.project_name}
+            />
+          )}
 
-        {/* Outdated Backend Guard */}
-        {health && health.version !== versionMeta.version && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-sm text-amber-200">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            Backend is still running v{health.version} while the UI is on v{versionMeta.version}.
-            Restart the SilenceCut backend process to activate the latest changes.
-          </div>
-        )}
-
-        {/* Alerts */}
-        {busyLabel && (
-          <div className="relative overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
-            <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-amber-400/15 to-transparent animate-shimmer" />
-            <div className="relative flex items-center gap-2.5">
-              <Activity className="h-4 w-4 animate-spin text-amber-400" />
-              <span>{busyLabel}</span>
+          {/* Outdated Backend Guard */}
+          {health && health.version !== versionMeta.version && (
+            <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-3 text-sm text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              Backend is still running v{health.version} while the UI is on v{versionMeta.version}.
+              Restart the SilenceCut backend process to activate the latest changes.
             </div>
-          </div>
-        )}
-        {errorMsg && (
-          <div className="flex items-center gap-2.5 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            {errorMsg}
-          </div>
-        )}
-        {successMsg && (
-          <div className="animate-card-reveal flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            {successMsg}
-          </div>
-        )}
+          )}
+
+          {/* Alerts */}
+          {busyLabel && (
+            <div className="relative overflow-hidden rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+              <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-amber-400/15 to-transparent animate-shimmer" />
+              <div className="relative flex items-center gap-2.5">
+                <Activity className="h-4 w-4 animate-spin text-amber-400" />
+                <span>{busyLabel}</span>
+              </div>
+            </div>
+          )}
+          {errorMsg && (
+            <div className="flex items-center gap-2.5 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              {errorMsg}
+            </div>
+          )}
+          {successMsg && (
+            <div className="animate-card-reveal flex items-center gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-200">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              {successMsg}
+            </div>
+          )}
+
+          {showWorkflowsView ? (
+            <WorkflowsPanel
+              workflows={workflows}
+              catalog={workflowCatalog}
+              selectedWorkflowId={selectedWorkflowId}
+              onSelectWorkflowId={setSelectedWorkflowId}
+              onRefreshWorkflows={refreshWorkflows}
+              onConfigureStepInFeature={handleConfigureStepInFeature}
+              onPausedAtInteractiveStep={handlePausedAtInteractiveStep}
+              onClose={() => setShowWorkflowsView(false)}
+              bridgeConnected={bridgeConnected}
+              fps={fps}
+              busyLabel={busyLabel}
+              onBusyChange={setBusyLabel}
+              onError={setErrorMsg}
+              onSuccess={setSuccessMsg}
+            />
+          ) : (
+            <>
+              <FeatureConnectionBar
+                featureId={tab}
+                featureTitle={
+                  workflowCatalog.find((c) => c.feature_id === tab)?.title ||
+                  WORKFLOW_STEPS.find((s) => s.id === tab)?.title ||
+                  tab
+                }
+                workflows={workflows}
+                captureSession={captureSession}
+                pausedRun={pausedRun}
+                onStartCaptureForWorkflow={handleStartCaptureForWorkflow}
+                onCreateWorkflowAndCapture={handleCreateWorkflowAndCapture}
+                onChangeCaptureRangeMode={(mode) =>
+                  setCaptureSession((prev) => (prev ? { ...prev, stepRangeMode: mode } : null))
+                }
+                onSaveStepToWorkflow={handleSaveStepToWorkflow}
+                onCancelCapture={() => setCaptureSession(null)}
+                onResumePausedWorkflow={handleResumePausedWorkflow}
+                onDismissPausedWorkflow={() => setPausedRun(null)}
+                saving={savingWorkflowStep}
+              />
 
         {/* TAB 1: SILENCE REMOVAL */}
         {tab === "silence" && (
@@ -2679,7 +2993,10 @@ ZERO CLOUD COST`;
             onApplied={() => markStepDone("screen_focus")}
           />
         )}
-      </main>
+            </>
+          )}
+        </main>
+      </WorkflowCaptureProvider>
 
       {/* MacBook M2 Health Footer */}
       <footer className="border-t border-zinc-800/80 bg-zinc-950 px-5 py-2.5 text-xs text-zinc-400">
