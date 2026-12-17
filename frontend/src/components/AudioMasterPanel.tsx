@@ -54,15 +54,15 @@ const DEFAULT_SETTINGS: AudioMasterMixSettings = {
   keep_vo_untouched: true,
   voiceover_target_lufs: -14.0,
   script_sfx_rel_db: -6.0,
-  icon_sfx_rel_db: -8.5,
-  broll_sfx_rel_db: -12.0,
-  ambience_rel_db: -18.0,
-  bgm_rel_db: -13.0,
-  broll_sfx_duck_under_vo_db: 6.0,
-  ambience_duck_under_vo_db: 5.0,
-  bgm_duck_under_vo_db: 5.0,
-  bgm_duck_under_sfx_db: 2.5,
-  bgm_vocal_pocket_db: 3.5,
+  icon_sfx_rel_db: -8.0,
+  broll_sfx_rel_db: -7.5,
+  ambience_rel_db: -15.0,
+  bgm_rel_db: -8.5,
+  broll_sfx_duck_under_vo_db: 3.0,
+  ambience_duck_under_vo_db: 3.5,
+  bgm_duck_under_vo_db: 3.0,
+  bgm_duck_under_sfx_db: 1.5,
+  bgm_vocal_pocket_db: 2.5,
   duck_attack_ms: 45.0,
   duck_release_ms: 320.0,
   max_clip_boost_db: 18.0,
@@ -154,7 +154,11 @@ function previewClipGain(
   let finalGain = autoGain + clip.user_trim_db;
   const maxSafe = settings.ceiling_dbfs - clip.raw_peak_dbfs;
   const allowance =
-    role === "voiceover" || role === "script_sfx" || role === "icon_sfx" ? 2.5 : 0.5;
+    role === "voiceover" || role === "script_sfx" || role === "icon_sfx"
+      ? 2.5
+      : role === "broll_sfx"
+        ? 2.0
+        : 1.0;
   if (finalGain > maxSafe + allowance) {
     finalGain = maxSafe + allowance;
   }
@@ -227,7 +231,7 @@ export function AudioMasterPanel({
       ambience_duck_under_vo_db: p.ambience_duck_under_vo_db,
       bgm_duck_under_vo_db: p.bgm_duck_under_vo_db,
       bgm_duck_under_sfx_db: p.bgm_duck_under_sfx_db,
-      bgm_vocal_pocket_db: p.bgm_vocal_pocket_db ?? 3.5,
+      bgm_vocal_pocket_db: p.bgm_vocal_pocket_db ?? 2.5,
       ceiling_dbfs: p.ceiling_dbfs,
     }));
   };
