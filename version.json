@@ -1,5 +1,5 @@
 {
-  "version": "2.5.2",
+  "version": "2.5.3",
   "updated_at": "2026-12-17",
-  "summary": "Screen Focus fixes: numeric SVG viewBox polyline waypoints, even-dimension H.264 scaling, and macOS screenshot EPERM auto-fallback to Resolve video/still preview"
+  "summary": "Frame & Mask image crop parity fix: strip synthetic Resolve pillarbox/letterbox bars from exported stills so Preview matches Fusion MediaIn1 1:1, plus auto-reset stale crop on clip switch and always-visible Reset Crop button"
 }
