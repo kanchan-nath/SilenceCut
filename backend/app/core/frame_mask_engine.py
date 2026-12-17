@@ -651,6 +651,116 @@ def extract_preview_frame_jpg(
     return output_path
 
 
+def strip_timeline_letterbox_jpg(
+    image_path: Path,
+    source_width: int | None,
+    source_height: int | None,
+    timeline_width: int = 1920,
+    timeline_height: int = 1080,
+) -> bool:
+    """Strip synthetic pillarbox/letterbox bars added by Resolve's ExportCurrentFrameAsStill.
+
+    Resolve exports timeline-sized stills (e.g. 1920x1080) with black bars around non-16:9
+    sources (such as 2940x1912 or 2560x1664 macOS screenshots), whereas Fusion's MediaIn1
+    receives the raw un-padded source image. Stripping those synthetic bars makes the
+    SilenceCut preview match Fusion MediaIn1 1:1.
+    """
+    if not source_width or not source_height or source_width <= 0 or source_height <= 0:
+        return False
+    if not image_path.is_file():
+        return False
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg:
+        return False
+
+    img_w = max(16, int(timeline_width))
+    img_h = max(16, int(timeline_height))
+    if ffprobe:
+        probe = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+                str(image_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if probe.returncode == 0:
+            raw_dims = probe.stdout.strip().splitlines()[0] if probe.stdout.strip() else ""
+            if "x" in raw_dims:
+                try:
+                    pw, ph = raw_dims.split("x", 1)
+                    if int(pw) > 0 and int(ph) > 0:
+                        img_w, img_h = int(pw), int(ph)
+                except ValueError:
+                    pass
+
+    img_aspect = img_w / max(1.0, float(img_h))
+    src_aspect = float(source_width) / max(1.0, float(source_height))
+    if abs(src_aspect - img_aspect) <= 0.01:
+        return False
+
+    if src_aspect < img_aspect:
+        # Pillarboxed (e.g. 2940x1912 screenshot inside 1920x1080 timeline)
+        crop_w = max(16, min(img_w, int(round(img_h * src_aspect))))
+        if crop_w > 16 and crop_w % 2 == 1:
+            crop_w -= 1
+        crop_h = img_h
+        x_off = max(0, (img_w - crop_w) // 2)
+        y_off = 0
+    else:
+        # Letterboxed (e.g. 3840x1080 ultrawide clip inside 1920x1080 timeline)
+        crop_w = img_w
+        crop_h = max(16, min(img_h, int(round(img_w / src_aspect))))
+        if crop_h > 16 and crop_h % 2 == 1:
+            crop_h -= 1
+        x_off = 0
+        y_off = max(0, (img_h - crop_h) // 2)
+
+    if crop_w >= img_w and crop_h >= img_h:
+        return False
+
+    tmp_path = image_path.with_name(f"{image_path.stem}_unpadded{image_path.suffix}")
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(image_path),
+            "-vf",
+            f"crop={crop_w}:{crop_h}:{x_off}:{y_off}",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+        tmp_path.replace(image_path)
+        return True
+    tmp_path.unlink(missing_ok=True)
+    return False
+
+
 _MINIMAL_RESOLVE_BASE_COMP = """Composition {
 \tCurrentTime = 0,
 \tRenderRange = { 0, 1000000 },
