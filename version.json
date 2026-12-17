@@ -1,5 +1,5 @@
 {
-  "version": "2.5.4",
+  "version": "2.5.5",
   "updated_at": "2026-12-17",
-  "summary": "Screen Focus strict Frame & Mask containment: splice Screen Focus upstream of SilenceCut_FM_Cutout so zoom, spotlight dim, and highlight boxes stay strictly inside the macOS screen frame without bleeding onto the wallpaper"
+  "summary": "Screen Focus 1:1 preview-to-Resolve coordinate parity: strip synthetic Resolve pillarbox/letterbox bars from preview stills/videos and size the Interactive Focus Stage to the exact loaded media aspect ratio"
 }
