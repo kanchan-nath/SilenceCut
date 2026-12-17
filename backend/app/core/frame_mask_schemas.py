@@ -90,6 +90,7 @@ class FrameMaskClipInfo(BaseModel):
     in_marked_range: bool = True
     has_fusion_comp: bool = False
     has_frame_mask: bool = False
+    is_image: bool = False
 
 
 class FrameMaskContextResponse(BaseModel):
