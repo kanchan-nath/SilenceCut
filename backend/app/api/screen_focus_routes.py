@@ -755,6 +755,9 @@ async def apply_screen_focus(req: ScreenFocusApplyRequest) -> ScreenFocusApplyRe
         total_duration_sec=est_duration,
         volume_db=req.params.sfx_volume_db,
         muted=req.params.sfx_muted,
+        zoom_in_start_sec=kf_plan["zoom_in_start_sec"],
+        pan_start_sec=kf_plan["pan_start_sec"],
+        zoom_out_start_sec=kf_plan["zoom_out_start_sec"],
     )
 
     payload: dict[str, Any] = {
