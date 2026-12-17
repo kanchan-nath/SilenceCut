@@ -190,6 +190,8 @@ async def get_screen_focus_context(
                 tl_start=tl_start,
                 tl_end=tl_end,
                 source_start_sec=float(raw.get("source_start_sec", 0.0) or 0.0),
+                source_width=int(raw["source_width"]) if raw.get("source_width") else None,
+                source_height=int(raw["source_height"]) if raw.get("source_height") else None,
                 duration_sec=max(0.0, tl_end - tl_start),
                 in_marked_range=bool(raw.get("in_marked_range", True)),
                 has_screen_focus=bool(raw.get("has_screen_focus", False)),
