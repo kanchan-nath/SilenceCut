@@ -19,6 +19,8 @@ from app.core.frame_mask_engine import (
     compute_fusion_mask_payload,
     ensure_base_fusion_comp,
     extract_preview_frame_jpg,
+    is_readable_local_file,
+    is_still_image_path,
     load_applied_frame_mask_state,
     remove_applied_frame_mask_records,
     save_applied_frame_mask_records,
@@ -157,11 +159,13 @@ async def get_frame_mask_context(
     for idx, it in enumerate(raw_items):
         tl_start = max(0.0, float(it.get("tl_start") or 0.0))
         tl_end = max(tl_start, float(it.get("tl_end") or tl_start))
+        fp_str = str(it.get("file_path") or "")
+        c_name = str(it.get("name") or f"Clip {idx + 1}")
         clips.append(
             FrameMaskClipInfo(
                 clip_index=int(it.get("clip_index", idx)),
-                name=str(it.get("name") or f"Clip {idx + 1}"),
-                file_path=str(it.get("file_path") or ""),
+                name=c_name,
+                file_path=fp_str,
                 tl_start=round(tl_start, 3),
                 tl_end=round(tl_end, 3),
                 duration_sec=round(max(0.0, tl_end - tl_start), 3),
@@ -173,6 +177,7 @@ async def get_frame_mask_context(
                 in_marked_range=bool(it.get("in_marked_range", True)),
                 has_fusion_comp=bool(it.get("has_fusion_comp", False)),
                 has_frame_mask=bool(it.get("has_frame_mask", False)),
+                is_image=bool(it.get("is_image", False)) or is_still_image_path(fp_str) or is_still_image_path(c_name),
             )
         )
 
@@ -295,7 +300,7 @@ async def generate_frame_mask_preview(
     fg_out_path = work_dir / fg_name
 
     fg_file_path_str = str(fg_item.get("file_path") or "").strip()
-    fg_has_local_file = bool(fg_file_path_str and Path(fg_file_path_str).is_file())
+    fg_has_local_file = bool(fg_file_path_str and is_readable_local_file(Path(fg_file_path_str)))
 
     bg_info = snap.get("bg_clip") if isinstance(snap.get("bg_clip"), dict) else None
     want_bg = bool(
@@ -305,16 +310,44 @@ async def generate_frame_mask_preview(
         and bg_info is not None
     )
     bg_file_path_str = str(bg_info.get("file_path") or "").strip() if bg_info else ""
-    bg_has_local_file = bool(want_bg and bg_file_path_str and Path(bg_file_path_str).is_file())
+    bg_has_local_file = bool(want_bg and bg_file_path_str and is_readable_local_file(Path(bg_file_path_str)))
 
     bg_name = f"bg_{tag}.jpg"
     bg_out_path = work_dir / bg_name
     bg_preview_url: str | None = None
     bg_clip_name: str | None = None
 
-    # Use native DaVinci Resolve ExportCurrentFrameAsStill for Compound Clips / Fusion Clips (no local file_path)
+    # Try fast local FFmpeg/sips extraction first when the file is readable by this process;
+    # automatically fall back to Resolve's native ExportCurrentFrameAsStill for Compound Clips,
+    # macOS TCC-sandboxed screenshots (NSIRD_screencaptureui_*), or any unreadable/unsupported file.
     need_resolve_fg = not fg_has_local_file
     need_resolve_bg = want_bg and not bg_has_local_file
+
+    if fg_has_local_file:
+        fg_fps = float(fg_item.get("clip_fps") or tl_fps)
+        if fg_fps <= 0:
+            fg_fps = tl_fps
+        fg_src_base = max(0.0, float(fg_item.get("src_start_frame") or 0.0) / fg_fps)
+        fg_src_sec = fg_src_base + max(0.0, sample_tl_sec - fg_tl_start)
+        try:
+            extract_preview_frame_jpg(Path(fg_file_path_str), fg_src_sec, fg_out_path)
+        except (OSError, PermissionError, RuntimeError):
+            need_resolve_fg = True
+
+    if bg_has_local_file and bg_info is not None:
+        bg_tl_start = float(bg_info.get("tl_start") or 0.0)
+        bg_fps = float(bg_info.get("clip_fps") or tl_fps)
+        if bg_fps <= 0:
+            bg_fps = tl_fps
+        bg_src_base = max(0.0, float(bg_info.get("src_start_frame") or 0.0) / bg_fps)
+        bg_src_sec = bg_src_base + max(0.0, sample_tl_sec - bg_tl_start)
+        try:
+            extract_preview_frame_jpg(Path(bg_file_path_str), bg_src_sec, bg_out_path)
+            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}?v={cache_bust}"
+            bg_clip_name = str(bg_info.get("name") or "")
+        except (OSError, PermissionError, RuntimeError):
+            need_resolve_bg = True
+
     if need_resolve_fg or need_resolve_bg:
         try:
             still_res = await bridge_manager.execute_command(
@@ -332,8 +365,8 @@ async def generate_frame_mask_preview(
                 raise HTTPException(
                     status_code=502,
                     detail=(
-                        f"Selected clip '{fg_item.get('name', 'Clip')}' is a Compound/Fusion clip and "
-                        f"Resolve still export failed: {exc}"
+                        f"Could not read '{fg_item.get('name', 'Clip')}' directly (macOS screenshot sandbox or Compound Clip) "
+                        f"and Resolve still export failed: {exc}"
                     ),
                 ) from exc
             still_res = {}
@@ -342,38 +375,13 @@ async def generate_frame_mask_preview(
             raise HTTPException(
                 status_code=500,
                 detail=(
-                    f"Could not export live frame for Compound Clip '{fg_item.get('name', 'Clip')}' "
+                    f"Could not export live frame for '{fg_item.get('name', 'Clip')}' "
                     f"from DaVinci Resolve. Re-run Workspace → Scripts → SilenceCut after updating the bridge."
                 ),
             )
         if need_resolve_bg and still_res.get("bg_exported") and bg_out_path.is_file():
             bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}?v={cache_bust}"
             bg_clip_name = str(bg_info.get("name") or "") if bg_info else None
-
-    if fg_has_local_file:
-        fg_fps = float(fg_item.get("clip_fps") or tl_fps)
-        if fg_fps <= 0:
-            fg_fps = tl_fps
-        fg_src_base = max(0.0, float(fg_item.get("src_start_frame") or 0.0) / fg_fps)
-        fg_src_sec = fg_src_base + max(0.0, sample_tl_sec - fg_tl_start)
-        try:
-            extract_preview_frame_jpg(Path(fg_file_path_str), fg_src_sec, fg_out_path)
-        except (FileNotFoundError, RuntimeError) as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    if bg_has_local_file and bg_info is not None:
-        bg_tl_start = float(bg_info.get("tl_start") or 0.0)
-        bg_fps = float(bg_info.get("clip_fps") or tl_fps)
-        if bg_fps <= 0:
-            bg_fps = tl_fps
-        bg_src_base = max(0.0, float(bg_info.get("src_start_frame") or 0.0) / bg_fps)
-        bg_src_sec = bg_src_base + max(0.0, sample_tl_sec - bg_tl_start)
-        try:
-            extract_preview_frame_jpg(Path(bg_file_path_str), bg_src_sec, bg_out_path)
-            bg_preview_url = f"/api/frame-mask/preview/{resolved_job_id}/{bg_name}?v={cache_bust}"
-            bg_clip_name = str(bg_info.get("name") or "")
-        except (FileNotFoundError, RuntimeError):
-            bg_preview_url = None
 
     fg_src_w = int(fg_item["source_width"]) if fg_item.get("source_width") else None
     fg_src_h = int(fg_item["source_height"]) if fg_item.get("source_height") else None
