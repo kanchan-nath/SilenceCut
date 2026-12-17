@@ -7100,6 +7100,9 @@ local function _remove_screen_focus_nodes(comp)
   local tools = _find_screen_focus_tools(comp)
   if #tools == 0 then return false end
 
+  local sf_set = {}
+  for _, t in ipairs(tools) do sf_set[t] = true end
+
   local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
   local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
   local m_out_in = media_out and media_out:FindMainInput(1) or nil
@@ -7108,14 +7111,40 @@ local function _remove_screen_focus_nodes(comp)
   local first_sf = comp:FindTool("SilenceCut_SF_DimMerge")
     or comp:FindTool("SilenceCut_SF_BorderMerge")
     or comp:FindTool("SilenceCut_SF_ZoomXF")
+    or comp:FindTool("SilenceCut_SF_RangeMix")
   if first_sf then
     local f_in = first_sf:FindMainInput(1)
     local f_up = f_in and f_in:GetConnectedOutput() or nil
     if f_up then raw_up = f_up end
   end
 
-  if m_out_in and raw_up then
-    pcall(function() m_out_in:ConnectTo(raw_up) end)
+  local tail_sf = comp:FindTool("SilenceCut_SF_RangeMix")
+    or comp:FindTool("SilenceCut_SF_ZoomXF")
+    or comp:FindTool("SilenceCut_SF_BorderMerge")
+    or comp:FindTool("SilenceCut_SF_DimMerge")
+
+  local reconnected = false
+  if raw_up and tail_sf then
+    local downstream_inputs = _find_downstream_inputs(comp, tail_sf)
+    for _, d_in in ipairs(downstream_inputs) do
+      local ok_dt, d_tool = pcall(function() return d_in:GetTool() end)
+      if not (ok_dt and d_tool and sf_set[d_tool]) then
+        pcall(function() d_in:ConnectTo(raw_up) end)
+        reconnected = true
+      end
+    end
+  end
+
+  if m_out_in and raw_up and not reconnected then
+    local cur_up = m_out_in:GetConnectedOutput()
+    local cur_tool = nil
+    if cur_up then
+      local ok_ct, ct = pcall(function() return cur_up:GetTool() end)
+      if ok_ct then cur_tool = ct end
+    end
+    if (not cur_tool) or sf_set[cur_tool] then
+      pcall(function() m_out_in:ConnectTo(raw_up) end)
+    end
   end
   for _, t in ipairs(tools) do
     pcall(function() t:Delete() end)
