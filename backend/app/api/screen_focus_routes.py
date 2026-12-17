@@ -341,16 +341,18 @@ async def extract_screen_focus_video_preview(
 
     src_str = str(chosen.get("file_path", "")).strip()
     src_path = Path(src_str) if src_str else None
-    is_single_local_file = bool(
+    is_single_readable_local_file = bool(
         src_path is not None
-        and src_path.is_file()
+        and is_readable_local_file(src_path)
         and (req.clip_index is not None or len(marked_items) <= 1)
     )
-    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
+    even_scale_vf = "scale='trunc(min(1280,iw)/2)*2':-2"
+    preview_ready = False
+    last_err = ""
 
-    if is_single_local_file and src_path is not None:
-        if src_path.suffix.lower() in image_exts:
-            # Tier 2: Still image clip on timeline -> fast video loop of exact marked duration
+    if is_single_readable_local_file and src_path is not None:
+        if is_still_image_path(src_path):
+            # Tier 2: Readable still image clip on timeline -> fast video loop of exact marked duration
             cmd = [
                 ffmpeg_bin,
                 "-y",
@@ -372,7 +374,7 @@ async def extract_screen_focus_video_preview(
                 "-pix_fmt",
                 "yuv420p",
                 "-vf",
-                "scale='min(1280,iw)':-2",
+                even_scale_vf,
                 "-movflags",
                 "+faststart",
                 str(out_path),
@@ -398,7 +400,7 @@ async def extract_screen_focus_video_preview(
                 "-pix_fmt",
                 "yuv420p",
                 "-vf",
-                "scale='min(1280,iw)':-2",
+                even_scale_vf,
                 "-movflags",
                 "+faststart",
                 str(out_path),
@@ -411,16 +413,29 @@ async def extract_screen_focus_video_preview(
                 text=True,
                 timeout=90,
             )
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                preview_ready = True
+            else:
+                last_err = (proc.stderr or "")[-300:]
+                logger.warning(
+                    "Local FFmpeg Screen Focus preview failed for %s; falling back to Resolve export: %s",
+                    src_path.name,
+                    last_err,
+                )
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Video preview extraction failed: {exc}") from exc
+            last_err = str(exc)
+            logger.warning(
+                "Local FFmpeg Screen Focus preview raised for %s; falling back to Resolve export: %s",
+                src_path.name,
+                exc,
+            )
 
-        if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-            err_tail = (proc.stderr or "")[-300:]
-            raise HTTPException(status_code=500, detail=f"FFmpeg video preview failed: {err_tail}")
-    else:
-        # Tier 3: Compound clip (e.g. 5-image compound clip), generator, or multi-clip range ->
+    if not preview_ready:
+        # Tier 3: Compound clip (e.g. 5-image compound clip), macOS TCC-protected screenshot
+        # (NSIRD_screencaptureui_*), generator, or multi-clip range ->
         # render fast 720p video-only preview via Resolve Deliver bridge
         custom_name = f"sf_resolve_{job_id}"
+        rendered_raw: Path | None = None
         try:
             render_res = await bridge_manager.execute_command(
                 "export_screen_focus_video_preview",
@@ -432,75 +447,137 @@ async def extract_screen_focus_video_preview(
                     "customName": custom_name,
                 },
             )
+            candidate = Path(str(render_res.get("video_path", "")).strip())
+            if not candidate.is_file() or candidate.stat().st_size == 0:
+                matches = sorted(previews_dir.glob(f"{custom_name}*"))
+                candidate = matches[0] if matches else candidate
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                rendered_raw = candidate
         except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Resolve compound clip video preview render failed: {exc}",
-            ) from exc
+            last_err = f"Resolve video preview render failed: {exc}"
+            logger.warning("Resolve export_screen_focus_video_preview failed; trying live-still fallback: %s", exc)
 
-        rendered_raw = Path(str(render_res.get("video_path", "")).strip())
-        if not rendered_raw.is_file() or rendered_raw.stat().st_size == 0:
-            matches = sorted(previews_dir.glob(f"{custom_name}*"))
-            rendered_raw = matches[0] if matches else rendered_raw
-
-        if not rendered_raw.is_file() or rendered_raw.stat().st_size == 0:
-            raise HTTPException(
-                status_code=500,
-                detail="Resolve did not output the compound clip preview video file.",
+        if rendered_raw is not None:
+            # Ensure browser-safe faststart H.264 MP4 with zero audio
+            if rendered_raw.suffix.lower() == ".mp4":
+                remux_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(rendered_raw),
+                    "-an",
+                    "-c:v",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            else:
+                remux_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(rendered_raw),
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "23",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-vf",
+                    even_scale_vf,
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                remux_cmd,
+                capture_output=True,
+                text=True,
+                timeout=90,
             )
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                preview_ready = True
+                try:
+                    if rendered_raw.resolve() != out_path.resolve():
+                        rendered_raw.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            elif rendered_raw.suffix.lower() == ".mp4":
+                vid_name = rendered_raw.name
+                preview_ready = True
+            else:
+                last_err = (proc.stderr or "")[-300:]
 
-        # Ensure browser-safe faststart H.264 MP4 with zero audio
-        if rendered_raw.suffix.lower() == ".mp4":
-            remux_cmd = [
+    if not preview_ready:
+        # Tier 4: Live still from Resolve -> FFmpeg video loop of exact marked duration
+        # Guarantees scrubbable video preview even on macOS sandboxed screenshots or generators
+        still_path = previews_dir / f"sf_still_{job_id}.jpg"
+        sample_sec = (eff_in + eff_out) / 2.0
+        try:
+            still_res = await bridge_manager.execute_command(
+                "export_frame_mask_stills",
+                {
+                    "trackIndex": req.track_index,
+                    "bgTrackIndex": 0,
+                    "sampleTimeSec": round(sample_sec, 4),
+                    "fgPath": str(still_path),
+                    "bgPath": "",
+                },
+            )
+        except Exception as exc:
+            last_err = f"Resolve live-still fallback failed: {exc}"
+            still_res = {}
+
+        if still_res.get("fg_exported") and still_path.is_file() and still_path.stat().st_size > 0:
+            loop_cmd = [
                 ffmpeg_bin,
                 "-y",
+                "-loop",
+                "1",
+                "-framerate",
+                f"{max(12.0, min(60.0, fps)):.2f}",
                 "-i",
-                str(rendered_raw),
-                "-an",
-                "-c:v",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(out_path),
-            ]
-        else:
-            remux_cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(rendered_raw),
+                str(still_path),
+                "-t",
+                f"{seg_dur:.4f}",
                 "-an",
                 "-c:v",
                 "libx264",
                 "-preset",
                 "ultrafast",
                 "-crf",
-                "23",
+                "22",
                 "-pix_fmt",
                 "yuv420p",
+                "-vf",
+                even_scale_vf,
                 "-movflags",
                 "+faststart",
                 str(out_path),
             ]
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            remux_cmd,
-            capture_output=True,
-            text=True,
-            timeout=90,
-        )
-        if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-            if rendered_raw.suffix.lower() == ".mp4":
-                vid_name = rendered_raw.name
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                loop_cmd,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            still_path.unlink(missing_ok=True)
+            if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                preview_ready = True
             else:
-                err_tail = (proc.stderr or "")[-300:]
-                raise HTTPException(status_code=500, detail=f"Preview transcode failed: {err_tail}")
-        else:
-            try:
-                if rendered_raw.resolve() != out_path.resolve():
-                    rendered_raw.unlink(missing_ok=True)
-            except Exception:
-                pass
+                last_err = (proc.stderr or "")[-300:]
+
+    if not preview_ready:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not generate Screen Focus video preview: {last_err or 'unknown error'}",
+        )
 
     cache_v = int(time.time() * 1000)
     clip_label = (
