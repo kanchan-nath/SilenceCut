@@ -78,69 +78,69 @@ AUDIO_MASTER_PRESETS: dict[AudioMasterPresetId, AudioMasterPresetInfo] = {
     "youtube_punchy": AudioMasterPresetInfo(
         id="youtube_punchy",
         name="YouTube Punchy",
-        description="Voiceover-first mix with always-audible BGM (-18 dB under VO, -13 dB in pauses) + 1.8 kHz vocal pocket carve.",
+        description="Voiceover-first mix with clearly hearable BGM (-11.5 dB under VO, -8.5 dB in pauses) & balanced B-Roll SFX (-10.5 dB under VO).",
         voiceover_target_lufs=-14.0,
         script_sfx_rel_db=-6.0,
-        icon_sfx_rel_db=-8.5,
-        broll_sfx_rel_db=-12.0,
-        ambience_rel_db=-18.0,
-        bgm_rel_db=-13.0,
-        broll_sfx_duck_under_vo_db=6.0,
-        ambience_duck_under_vo_db=5.0,
-        bgm_duck_under_vo_db=5.0,
-        bgm_duck_under_sfx_db=2.5,
-        bgm_vocal_pocket_db=3.5,
+        icon_sfx_rel_db=-8.0,
+        broll_sfx_rel_db=-7.5,
+        ambience_rel_db=-15.0,
+        bgm_rel_db=-8.5,
+        broll_sfx_duck_under_vo_db=3.0,
+        ambience_duck_under_vo_db=3.5,
+        bgm_duck_under_vo_db=3.0,
+        bgm_duck_under_sfx_db=1.5,
+        bgm_vocal_pocket_db=2.5,
         ceiling_dbfs=-1.0,
     ),
     "shorts_energetic": AudioMasterPresetInfo(
         id="shorts_energetic",
         name="Shorts / Reels Energetic",
-        description="Upfront Script & Icon SFX with energetic, clearly hearable BGM (-16 dB under VO, -11.5 dB in pauses).",
+        description="Upfront Script & B-Roll SFX with energetic, present BGM (-10.5 dB under VO, -7.5 dB in pauses).",
         voiceover_target_lufs=-13.0,
         script_sfx_rel_db=-4.5,
         icon_sfx_rel_db=-6.5,
-        broll_sfx_rel_db=-11.0,
-        ambience_rel_db=-17.0,
-        bgm_rel_db=-11.5,
-        broll_sfx_duck_under_vo_db=7.0,
-        ambience_duck_under_vo_db=6.0,
-        bgm_duck_under_vo_db=4.5,
-        bgm_duck_under_sfx_db=2.5,
-        bgm_vocal_pocket_db=3.5,
+        broll_sfx_rel_db=-6.5,
+        ambience_rel_db=-14.0,
+        bgm_rel_db=-7.5,
+        broll_sfx_duck_under_vo_db=3.0,
+        ambience_duck_under_vo_db=4.0,
+        bgm_duck_under_vo_db=3.0,
+        bgm_duck_under_sfx_db=1.5,
+        bgm_vocal_pocket_db=2.5,
         ceiling_dbfs=-1.0,
     ),
     "cinematic_story": AudioMasterPresetInfo(
         id="cinematic_story",
         name="Cinematic Story",
-        description="Richer B-Roll atmosphere and warm, present BGM (-17 dB under VO, -12 dB swell in pauses).",
+        description="Rich B-Roll atmosphere (-9.5 dB under VO) and warm, cinematic BGM (-11.5 dB under VO, -8.0 dB swell).",
         voiceover_target_lufs=-15.0,
-        script_sfx_rel_db=-7.5,
-        icon_sfx_rel_db=-10.0,
-        broll_sfx_rel_db=-10.0,
-        ambience_rel_db=-16.0,
-        bgm_rel_db=-12.0,
-        broll_sfx_duck_under_vo_db=5.0,
-        ambience_duck_under_vo_db=4.0,
-        bgm_duck_under_vo_db=5.0,
-        bgm_duck_under_sfx_db=2.0,
-        bgm_vocal_pocket_db=3.0,
+        script_sfx_rel_db=-7.0,
+        icon_sfx_rel_db=-9.5,
+        broll_sfx_rel_db=-6.5,
+        ambience_rel_db=-13.5,
+        bgm_rel_db=-8.0,
+        broll_sfx_duck_under_vo_db=3.0,
+        ambience_duck_under_vo_db=3.0,
+        bgm_duck_under_vo_db=3.5,
+        bgm_duck_under_sfx_db=1.5,
+        bgm_vocal_pocket_db=2.0,
         ceiling_dbfs=-1.0,
     ),
     "podcast_clean": AudioMasterPresetInfo(
         id="podcast_clean",
         name="Podcast / Tutorial Clean",
-        description="Speech-first clarity with gentle, still-hearable BGM (-21 dB under VO, -16 dB in pauses).",
+        description="Speech-first clarity with gentle, always-audible BGM (-14.5 dB under VO, -11.0 dB in pauses).",
         voiceover_target_lufs=-16.0,
-        script_sfx_rel_db=-9.0,
-        icon_sfx_rel_db=-11.0,
-        broll_sfx_rel_db=-14.0,
-        ambience_rel_db=-22.0,
-        bgm_rel_db=-16.0,
-        broll_sfx_duck_under_vo_db=8.0,
-        ambience_duck_under_vo_db=6.0,
-        bgm_duck_under_vo_db=5.0,
-        bgm_duck_under_sfx_db=2.0,
-        bgm_vocal_pocket_db=4.0,
+        script_sfx_rel_db=-8.5,
+        icon_sfx_rel_db=-10.5,
+        broll_sfx_rel_db=-10.0,
+        ambience_rel_db=-18.0,
+        bgm_rel_db=-11.0,
+        broll_sfx_duck_under_vo_db=4.0,
+        ambience_duck_under_vo_db=4.0,
+        bgm_duck_under_vo_db=3.5,
+        bgm_duck_under_sfx_db=1.5,
+        bgm_vocal_pocket_db=3.0,
         ceiling_dbfs=-1.0,
     ),
 }
@@ -444,11 +444,50 @@ def decode_clip_span_to_stereo_float32(
     return stereo
 
 
+def _apply_itu_bs1770_k_weighting(stereo: np.ndarray, sample_rate: int = MASTER_SAMPLE_RATE) -> np.ndarray:
+    """Apply exact ITU-R BS.1770-4 K-weighting (pre-filter high-shelf + RLB high-pass) in chunked FFT."""
+    n = stereo.shape[0]
+    if n < 16:
+        return stereo
+
+    # Exact ITU-R BS.1770-4 48 kHz biquad coefficients
+    b1_0, b1_1, b1_2 = 1.53512485958697, -2.69169618940638, 1.19839281085285
+    a1_0, a1_1, a1_2 = 1.0, -1.69065929318241, 0.73248077421585
+    b2_0, b2_1, b2_2 = 1.0, -2.0, 1.0
+    a2_0, a2_1, a2_2 = 1.0, -1.99004745483398, 0.99007225036621
+
+    def _k_response(m: int) -> np.ndarray:
+        freqs = np.fft.rfftfreq(m, d=1.0 / float(max(1, sample_rate)))
+        omega = 2.0 * math.pi * np.minimum(freqs, 24000.0) / 48000.0
+        z1 = np.exp(-1j * omega)
+        z2 = z1 * z1
+        h1 = (b1_0 + b1_1 * z1 + b1_2 * z2) / (a1_0 + a1_1 * z1 + a1_2 * z2)
+        h2 = (b2_0 + b2_1 * z1 + b2_2 * z2) / (a2_0 + a2_1 * z1 + a2_2 * z2)
+        return (h1 * h2).astype(np.complex64)
+
+    chunk_len = min(n, max(4096, int(sample_rate * 4)))  # <= 4s chunks for low RAM
+    out = np.empty_like(stereo, dtype=np.float32)
+    cached_len = -1
+    cached_h: np.ndarray | None = None
+
+    pos = 0
+    while pos < n:
+        end = min(n, pos + chunk_len)
+        m = end - pos
+        if m != cached_len:
+            cached_h = _k_response(m)
+            cached_len = m
+        spec = np.fft.rfft(stereo[pos:end], axis=0)
+        out[pos:end] = np.fft.irfft(spec * cached_h[:, None], n=m, axis=0).astype(np.float32)
+        pos = end
+    return out
+
+
 def measure_stereo_loudness(
     stereo: np.ndarray,
     sample_rate: int = MASTER_SAMPLE_RATE,
 ) -> tuple[float, float, bool]:
-    """Measure gated integrated loudness (LUFS proxy) and sample peak (dBFS) on a stereo float32 buffer."""
+    """Measure ITU-R BS.1770 K-weighted gated integrated loudness (LUFS) and sample peak (dBFS)."""
     if stereo.size == 0 or stereo.shape[0] == 0:
         return SILENCE_FLOOR_LUFS, SILENCE_FLOOR_LUFS, False
 
@@ -458,7 +497,8 @@ def measure_stereo_loudness(
     peak_dbfs = round(max(SILENCE_FLOOR_LUFS, 20.0 * math.log10(peak_lin)), 2)
 
     dur_sec = stereo.shape[0] / float(sample_rate)
-    power = stereo[:, 0].astype(np.float64) ** 2 + stereo[:, 1].astype(np.float64) ** 2
+    weighted = _apply_itu_bs1770_k_weighting(stereo, sample_rate)
+    power = weighted[:, 0].astype(np.float64) ** 2 + weighted[:, 1].astype(np.float64) ** 2
 
     if dur_sec < 0.55:
         win = max(16, int(round(sample_rate * 0.02)))
@@ -559,7 +599,12 @@ def compute_clip_leveling(
     max_safe_gain = peak_ceiling - clip.raw_peak_dbfs
     peak_limited = False
     if desired_gain > max_safe_gain:
-        headroom_allowance = 2.5 if role in ("voiceover", "script_sfx", "icon_sfx") else 0.5
+        if role in ("voiceover", "script_sfx", "icon_sfx"):
+            headroom_allowance = 2.5
+        elif role == "broll_sfx":
+            headroom_allowance = 2.0
+        else:
+            headroom_allowance = 1.0
         if desired_gain > max_safe_gain + headroom_allowance:
             desired_gain = max_safe_gain + headroom_allowance
             peak_limited = True
@@ -1093,7 +1138,7 @@ def render_audio_master(
 
                 src_start_sec = max(0.0, clip.src_start_frame / max(1.0, clip.clip_fps))
                 bgm_eq_filter = (
-                    f"equalizer=f=1800:t=q:w=0.9:g=-{settings.bgm_vocal_pocket_db:.2f}"
+                    f"equalizer=f=1800:t=q:w=1.2:g=-{settings.bgm_vocal_pocket_db:.2f}"
                     if role == "bgm" and settings.bgm_vocal_pocket_db > 0.1
                     else None
                 )
