@@ -172,7 +172,7 @@ async def test_run_workflow_executes_frame_mask_then_dynamic_zoom_in_order_with_
                 "track_index": 3,
                 "scope": "entire_track",
                 "params": {
-                    "shape_type": "rectangle",
+                    "shape_type": "rounded_rect",
                     "pop_in_sec": 0.35,
                     "pop_out_sec": 0.0,
                 },
