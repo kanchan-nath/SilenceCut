@@ -15,8 +15,35 @@ from app.core.frame_mask_engine import (
     extract_preview_frame_jpg,
     is_readable_local_file,
     is_still_image_path,
+    strip_timeline_letterbox_jpg,
 )
 from app.main import app
+
+
+def _probe_dims(path: Path) -> tuple[int, int]:
+    ffprobe = shutil.which("ffprobe")
+    assert ffprobe, "ffprobe must be installed"
+    proc = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0
+    w_str, h_str = proc.stdout.strip().splitlines()[0].split("x", 1)
+    return int(w_str), int(h_str)
 
 
 def _write_test_png(path: Path, w: int = 320, h: int = 208) -> None:
@@ -80,11 +107,39 @@ def test_extract_preview_frame_jpg_handles_png_without_seek_failure(tmp_path: Pa
     assert out.is_file() and out.stat().st_size > 0
 
 
+def test_strip_timeline_letterbox_jpg_removes_resolve_pillarbox_and_letterbox(tmp_path: Path) -> None:
+    # 1. Pillarboxed 2940x1912 macOS screenshot exported by Resolve inside a 1920x1080 still
+    pillar_jpg = tmp_path / "pillar.jpg"
+    _write_test_png(pillar_jpg, 1920, 1080)
+    changed = strip_timeline_letterbox_jpg(pillar_jpg, 2940, 1912, 1920, 1080)
+    assert changed is True
+    w, h = _probe_dims(pillar_jpg)
+    assert h == 1080
+    assert abs((w / h) - (2940 / 1912)) < 0.005
+
+    # 2. Letterboxed 3840x1080 ultrawide clip exported inside a 1920x1080 still
+    letter_jpg = tmp_path / "letter.jpg"
+    _write_test_png(letter_jpg, 1920, 1080)
+    changed_lb = strip_timeline_letterbox_jpg(letter_jpg, 3840, 1080, 1920, 1080)
+    assert changed_lb is True
+    lw, lh = _probe_dims(letter_jpg)
+    assert lw == 1920
+    assert lh == 540
+
+    # 3. Native 16:9 clip inside 1920x1080 still should be left untouched
+    same_jpg = tmp_path / "same.jpg"
+    _write_test_png(same_jpg, 640, 360)
+    assert strip_timeline_letterbox_jpg(same_jpg, 1920, 1080, 1920, 1080) is False
+    assert _probe_dims(same_jpg) == (640, 360)
+
+
 def test_preview_frame_falls_back_to_resolve_still_on_macos_screenshot_eperm(tmp_path: Path) -> None:
     """When a dragged macOS screenshot lives in TemporaryItems/NSIRD_screencaptureui_* and triggers
-    Operation not permitted, Frame & Mask must fall back seamlessly to Resolve export_frame_mask_stills."""
+    Operation not permitted, Frame & Mask must fall back seamlessly to Resolve export_frame_mask_stills
+    AND strip the synthetic timeline pillarbox bars so Preview matches Fusion MediaIn1 1:1."""
     client = TestClient(app)
     sandboxed_path = "/var/folders/7k/fake/T/TemporaryItems/NSIRD_screencaptureui_zGPzyx/Screenshot 2026-12-17 at 13.01.23.png"
+    exported_fg_path: list[Path] = []
 
     async def _fake_execute(action: str, payload: dict):
         if action == "get_frame_mask_context":
@@ -122,6 +177,7 @@ def test_preview_frame_falls_back_to_resolve_still_on_macos_screenshot_eperm(tmp
             }
         if action == "export_frame_mask_stills":
             fg_path = Path(payload["fgPath"])
+            exported_fg_path.append(fg_path)
             _write_test_png(fg_path, 320, 180)
             return {"fg_exported": True, "bg_exported": False}
         raise AssertionError(f"Unexpected action: {action}")
@@ -139,7 +195,7 @@ def test_preview_frame_falls_back_to_resolve_still_on_macos_screenshot_eperm(tmp
         assert ctx_data["clips"][0]["source_width"] == 2560
         assert ctx_data["clips"][0]["source_height"] == 1664
 
-        # 2. Preview-frame falls back to Resolve still export instead of 500 Operation not permitted
+        # 2. Preview-frame falls back to Resolve still export AND strips synthetic 16:9 pillarbox bars
         prev_res = client.post(
             "/api/frame-mask/preview-frame",
             json={
@@ -153,6 +209,11 @@ def test_preview_frame_falls_back_to_resolve_still_on_macos_screenshot_eperm(tmp
         prev_data = prev_res.json()
         assert prev_data["fg_clip_name"] == "Screenshot 2026-12-17 at 13.01.23.png"
         assert prev_data["fg_preview_url"].startswith("/api/frame-mask/preview/")
+        assert len(exported_fg_path) == 1
+        w, h = _probe_dims(exported_fg_path[0])
+        assert h == 180
+        assert w < 320
+        assert abs((w / h) - (2560 / 1664)) < 0.02
 
 
 def test_lua_frame_mask_still_image_contract() -> None:
