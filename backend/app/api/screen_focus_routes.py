@@ -535,8 +535,15 @@ async def extract_screen_focus_video_preview(
             logger.warning("Resolve export_screen_focus_video_preview failed; trying live-still fallback: %s", exc)
 
         if rendered_raw is not None:
+            # Strip synthetic Resolve 16:9 pillarbox/letterbox bars for non-16:9 screenshots/crops
+            # so preview video matches Fusion MediaIn1 1:1 with zero horizontal offset.
+            src_w = int(chosen["source_width"]) if chosen.get("source_width") else None
+            src_h = int(chosen["source_height"]) if chosen.get("source_height") else None
+            crop_vf = await asyncio.to_thread(
+                _build_unpad_crop_vf, rendered_raw, src_w, src_h, 1280, 720
+            )
             # Ensure browser-safe faststart H.264 MP4 with zero audio
-            if rendered_raw.suffix.lower() == ".mp4":
+            if rendered_raw.suffix.lower() == ".mp4" and not crop_vf:
                 remux_cmd = [
                     ffmpeg_bin,
                     "-y",
@@ -550,6 +557,7 @@ async def extract_screen_focus_video_preview(
                     str(out_path),
                 ]
             else:
+                vf_arg = crop_vf or even_scale_vf
                 remux_cmd = [
                     ffmpeg_bin,
                     "-y",
@@ -561,11 +569,11 @@ async def extract_screen_focus_video_preview(
                     "-preset",
                     "ultrafast",
                     "-crf",
-                    "23",
+                    "22",
                     "-pix_fmt",
                     "yuv420p",
                     "-vf",
-                    even_scale_vf,
+                    vf_arg,
                     "-movflags",
                     "+faststart",
                     str(out_path),
@@ -584,7 +592,7 @@ async def extract_screen_focus_video_preview(
                         rendered_raw.unlink(missing_ok=True)
                 except Exception:
                     pass
-            elif rendered_raw.suffix.lower() == ".mp4":
+            elif rendered_raw.suffix.lower() == ".mp4" and not crop_vf:
                 vid_name = rendered_raw.name
                 preview_ready = True
             else:
@@ -611,6 +619,11 @@ async def extract_screen_focus_video_preview(
             still_res = {}
 
         if still_res.get("fg_exported") and still_path.is_file() and still_path.stat().st_size > 0:
+            src_w = int(chosen["source_width"]) if chosen.get("source_width") else None
+            src_h = int(chosen["source_height"]) if chosen.get("source_height") else None
+            await asyncio.to_thread(
+                strip_timeline_letterbox_jpg, still_path, src_w, src_h, tl_w, tl_h
+            )
             loop_cmd = [
                 ffmpeg_bin,
                 "-y",
