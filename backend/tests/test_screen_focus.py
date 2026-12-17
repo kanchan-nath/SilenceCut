@@ -1200,3 +1200,121 @@ def test_default_waypoint_zoom_is_1_60x_across_schema_presets_and_ui() -> None:
     )
     assert "{ x: 0.26, y: 0.34, zoom: 1.6, hold_sec: 0.35 }" in tsx
     assert "{ x: 0.72, y: 0.34, zoom: 1.6, hold_sec: 0.35 }" in tsx
+
+
+def test_sfx_offsets_sync_to_single_middle_pinned_waypoint(tmp_path: Path) -> None:
+    """A single waypoint pinned in the middle of a 10s clip must place Zoom-In and Zoom-Out SFX
+    right at the middle zoom-in/zoom-out timestamps — NOT at 0.0s and clip end."""
+    params = ScreenFocusParams(
+        timing_mode="timestamp_pinned",
+        waypoints=[
+            FocusWaypoint(x=0.5, y=0.5, zoom=1.6, hold_sec=0.35, time_sec=5.0),
+        ],
+        zoom_in_sec=0.5,
+        pan_sec=1.4,
+        zoom_out_sec=0.5,
+        sfx_preset="soft_whoosh",
+    )
+    plan = build_screen_focus_keyframes(params, clip_duration_sec=10.0, fps=24.0)
+
+    assert plan["zoom_in_start_sec"] == pytest.approx(4.5, abs=0.01)
+    assert plan["zoom_out_start_sec"] == pytest.approx(5.35, abs=0.01)
+    assert plan["pan_sec"] == pytest.approx(0.0, abs=0.01)
+
+    cues = ensure_screen_focus_sfx_files(
+        tmp_path / "sfx",
+        preset_id="soft_whoosh",
+        zoom_in_sec=plan["zoom_in_sec"],
+        pan_sec=plan["pan_sec"],
+        zoom_out_sec=plan["zoom_out_sec"],
+        total_duration_sec=10.0,
+        zoom_in_start_sec=plan["zoom_in_start_sec"],
+        pan_start_sec=plan["pan_start_sec"],
+        zoom_out_start_sec=plan["zoom_out_start_sec"],
+    )
+    phases = {c["phase"]: c for c in cues}
+    assert set(phases.keys()) == {"zoom_in", "zoom_out"}
+    assert phases["zoom_in"]["offset_sec"] == pytest.approx(4.5, abs=0.01)
+    assert phases["zoom_out"]["offset_sec"] == pytest.approx(5.35, abs=0.01)
+
+
+def test_sfx_offsets_sync_to_multi_middle_pinned_waypoints(tmp_path: Path) -> None:
+    """Two waypoints pinned in the middle (3.0s and 6.0s of a 10s clip) must align zoom_in, pan, and zoom_out SFX."""
+    params = ScreenFocusParams(
+        timing_mode="timestamp_pinned",
+        waypoints=[
+            FocusWaypoint(x=0.3, y=0.4, zoom=1.6, hold_sec=0.35, time_sec=3.0),
+            FocusWaypoint(x=0.7, y=0.6, zoom=1.6, hold_sec=0.35, time_sec=6.0),
+        ],
+        zoom_in_sec=0.5,
+        zoom_out_sec=0.5,
+        sfx_preset="soft_whoosh",
+    )
+    plan = build_screen_focus_keyframes(params, clip_duration_sec=10.0, fps=24.0)
+
+    assert plan["zoom_in_start_sec"] == pytest.approx(2.5, abs=0.01)
+    assert plan["pan_start_sec"] == pytest.approx(3.35, abs=0.01)
+    assert plan["zoom_out_start_sec"] == pytest.approx(6.35, abs=0.01)
+
+    cues = ensure_screen_focus_sfx_files(
+        tmp_path / "sfx",
+        preset_id="soft_whoosh",
+        zoom_in_sec=plan["zoom_in_sec"],
+        pan_sec=plan["pan_sec"],
+        zoom_out_sec=plan["zoom_out_sec"],
+        total_duration_sec=10.0,
+        zoom_in_start_sec=plan["zoom_in_start_sec"],
+        pan_start_sec=plan["pan_start_sec"],
+        zoom_out_start_sec=plan["zoom_out_start_sec"],
+    )
+    phases = {c["phase"]: c for c in cues}
+    assert set(phases.keys()) == {"zoom_in", "pan", "zoom_out"}
+    assert phases["zoom_in"]["offset_sec"] == pytest.approx(2.5, abs=0.01)
+    assert phases["pan"]["offset_sec"] == pytest.approx(3.35, abs=0.01)
+    assert phases["zoom_out"]["offset_sec"] == pytest.approx(6.35, abs=0.01)
+
+
+def test_apply_route_sends_middle_pinned_sfx_offsets_to_resolve(tmp_path: Path) -> None:
+    """POST /api/screen-focus/apply must pass exact middle-pinned SFX offsets (not 0.0 / clip end) to Resolve."""
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.status.return_value = {"timeline_fps": 24.0}
+        mock_bm.execute_command = AsyncMock(
+            return_value={
+                "status": "ok",
+                "applied_clips": 1,
+                "sfx_clips_added": 2,
+                "project_saved": True,
+            }
+        )
+
+        res = client.post(
+            "/api/screen-focus/apply",
+            json={
+                "source_mode": "timeline_clip",
+                "track_index": 2,
+                "audio_track_index": 3,
+                "use_mark_in_out": False,
+                "duration_sec": 10.0,
+                "params": {
+                    "timing_mode": "timestamp_pinned",
+                    "waypoints": [
+                        {"x": 0.5, "y": 0.5, "zoom": 1.6, "hold_sec": 0.35, "time_sec": 5.0}
+                    ],
+                    "zoom_in_sec": 0.5,
+                    "zoom_out_sec": 0.5,
+                    "sfx_preset": "soft_whoosh",
+                    "sfx_muted": False,
+                },
+            },
+        )
+        assert res.status_code == 200
+        sent = mock_bm.execute_command.call_args.args[1]
+        cues = {c["phase"]: c for c in sent["sfxCues"]}
+        assert set(cues.keys()) == {"zoom_in", "zoom_out"}
+        assert cues["zoom_in"]["offset_sec"] == pytest.approx(4.5, abs=0.01)
+        assert cues["zoom_out"]["offset_sec"] == pytest.approx(5.35, abs=0.01)
+
