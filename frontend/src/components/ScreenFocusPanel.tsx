@@ -1391,6 +1391,7 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
                   })}
                 </>
               )}
+              </div>
             </div>
 
             {/* Video Player Transport + Scrubber with Clickable & Draggable Waypoint Pins */}
