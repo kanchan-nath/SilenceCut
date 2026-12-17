@@ -54,8 +54,8 @@ const DEFAULT_PARAMS: ScreenFocusParams = {
   preset_id: "gmail_left_to_right",
   timing_mode: "auto_paced",
   waypoints: [
-    { x: 0.26, y: 0.34, zoom: 2.3, hold_sec: 0.35 },
-    { x: 0.72, y: 0.34, zoom: 2.3, hold_sec: 0.35 },
+    { x: 0.26, y: 0.34, zoom: 1.6, hold_sec: 0.35 },
+    { x: 0.72, y: 0.34, zoom: 1.6, hold_sec: 0.35 },
   ],
   zoom_in_sec: 0.5,
   pan_sec: 1.4,
