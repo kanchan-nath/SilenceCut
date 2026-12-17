@@ -7240,10 +7240,45 @@ local function handle_get_screen_focus_context(payload)
       in_range = (e_frame > in_abs and s_frame < out_abs)
     end
     local has_sf = false
+    local src_w, src_h = nil, nil
     local ok_cc, cc = pcall(function() return it:GetFusionCompCount() end)
+    local best_comp = nil
     if ok_cc and type(cc) == "number" and cc > 0 then
-      local c = _get_best_fusion_comp(it)
-      if c and #_find_screen_focus_tools(c) > 0 then has_sf = true end
+      best_comp = _get_best_fusion_comp(it)
+      if best_comp and #_find_screen_focus_tools(best_comp) > 0 then has_sf = true end
+      if best_comp then
+        local scrop = best_comp:FindTool("SilenceCut_FM_SourceCrop")
+        if scrop then
+          local ok_cw, cw = pcall(function() return scrop:GetInput("XSize") end)
+          local ok_ch, ch = pcall(function() return scrop:GetInput("YSize") end)
+          if ok_cw and ok_ch and tonumber(cw) and tonumber(ch) and tonumber(cw) > 0 and tonumber(ch) > 0 then
+            src_w = math.floor(tonumber(cw) + 0.5)
+            src_h = math.floor(tonumber(ch) + 0.5)
+          end
+        end
+      end
+    end
+    if not (src_w and src_h) and props["Resolution"] then
+      local rw, rh = tostring(props["Resolution"]):match("(%d+)%s*[xX×]%s*(%d+)")
+      local nw, nh = tonumber(rw), tonumber(rh)
+      if nw and nh and nw > 0 and nh > 0 then
+        src_w = math.floor(nw)
+        src_h = math.floor(nh)
+      end
+    end
+    if not (src_w and src_h) and best_comp then
+      local mi = best_comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(best_comp, "MediaIn")
+      if mi then
+        local ok_ma, mattrs = pcall(function() return mi:GetAttrs() end)
+        if ok_ma and type(mattrs) == "table" then
+          local nw = tonumber(mattrs.TOOLI_ImageWidth)
+          local nh = tonumber(mattrs.TOOLI_ImageHeight)
+          if nw and nh and nw > 0 and nh > 0 then
+            src_w = math.floor(nw)
+            src_h = math.floor(nh)
+          end
+        end
+      end
     end
     local left_off = 0
     local ok_lo, lo_val = pcall(function() return it:GetLeftOffset() end)
@@ -7258,6 +7293,8 @@ local function handle_get_screen_focus_context(payload)
       tl_start = math.max(0.0, (s_frame - tl_start_frame) / tl_fps),
       tl_end = math.max(0.0, (e_frame - tl_start_frame) / tl_fps),
       source_start_sec = source_start_sec,
+      source_width = src_w,
+      source_height = src_h,
       in_marked_range = in_range,
       has_screen_focus = has_sf,
     }
