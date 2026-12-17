@@ -36,6 +36,7 @@ import {
   type PopAnimationStyle,
   type TargetScope,
 } from "../frameMaskApi";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface FrameMaskPanelProps {
   resolveConnected: boolean;
@@ -125,6 +126,32 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
   const [includeBg, setIncludeBg] = useState<boolean>(true);
   const [scope, setScope] = useState<TargetScope>("marked_range");
   const [selectedClipIndices, setSelectedClipIndices] = useState<number[]>([]);
+
+  useWorkflowStepBinding("frame_mask", {
+    getConfig: () => ({
+      track_index: trackIndex,
+      params: { ...params },
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (cfg.params && typeof cfg.params === "object") {
+        setParams((prev) => ({ ...prev, ...(cfg.params as Partial<FrameMaskParams>) }));
+      }
+    },
+    getSummary: () => {
+      const shapeLabel =
+        params.shape_type === "rounded_rect"
+          ? "Rounded Rect"
+          : params.shape_type === "circle"
+            ? "Circle"
+            : params.shape_type;
+      const animLabel = params.animation_enabled
+        ? `Pop ${params.pop_in_sec.toFixed(2)}s/${params.pop_out_sec.toFixed(2)}s`
+        : "No Pop";
+      return `V${trackIndex} · ${shapeLabel} (${Math.round(params.outer_scale * 100)}%) · ${animLabel}`;
+    },
+    getTrackIndex: () => trackIndex,
+  });
 
   const [ctx, setCtx] = useState<FrameMaskContextResponse | null>(null);
   const [preview, setPreview] = useState<FrameMaskPreviewResponse | null>(null);
@@ -2094,7 +2121,7 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
                     </div>
                     <input
                       type="range"
-                      min={0.1}
+                      min={0}
                       max={1.2}
                       step={0.05}
                       value={params.pop_in_sec}
@@ -2109,7 +2136,7 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
                     </div>
                     <input
                       type="range"
-                      min={0.1}
+                      min={0}
                       max={1.2}
                       step={0.05}
                       value={params.pop_out_sec}
