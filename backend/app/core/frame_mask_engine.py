@@ -522,22 +522,105 @@ def compute_fusion_mask_payload(
     }
 
 
+_STILL_IMAGE_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".heif",
+    ".gif",
+}
+
+
+def is_still_image_path(path: Path | str | None) -> bool:
+    """Return True if path has a known still image file extension (macOS screenshots, PNG, JPG, HEIC, etc.)."""
+    if not path:
+        return False
+    return Path(str(path)).suffix.lower() in _STILL_IMAGE_EXTENSIONS
+
+
+def is_readable_local_file(path: Path) -> bool:
+    """Return True only if path exists AND this process can actually open/read it (catches macOS TCC/NSIRD EPERM)."""
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            fh.read(1)
+        return True
+    except OSError:
+        return False
+
+
 def extract_preview_frame_jpg(
     video_path: Path,
     sample_sec: float,
     output_path: Path,
     max_width: int = 1920,
 ) -> Path:
-    """Extract a single crisp JPEG preview frame from a local video file using FFmpeg."""
+    """Extract a single crisp JPEG preview frame from a local video or still image file using FFmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg binary not found in PATH.")
-    if not video_path.is_file():
-        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if not is_readable_local_file(video_path):
+        raise PermissionError(f"File not readable by local FFmpeg process: {video_path}")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    seek_sec = max(0.0, float(sample_sec))
+    scale_vf = f"scale='min({int(max_width)},iw)':-2"
 
+    if is_still_image_path(video_path):
+        # Still images (PNG/JPG/WEBP/HEIC macOS screenshots): never pass -ss seek before -i
+        cmd_img = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            scale_vf,
+            "-q:v",
+            "3",
+            str(output_path),
+        ]
+        proc_img = subprocess.run(cmd_img, capture_output=True, text=True, timeout=20, check=False)
+        if proc_img.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
+            return output_path
+
+        # macOS native sips fallback (handles HEIC/HEIF screenshots seamlessly)
+        sips = shutil.which("sips")
+        if sips:
+            proc_sips = subprocess.run(
+                [
+                    sips,
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-Z",
+                    str(int(max_width)),
+                    str(video_path),
+                    "--out",
+                    str(output_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if proc_sips.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
+                return output_path
+
+        raise RuntimeError(
+            f"FFmpeg image extraction failed for {video_path.name}: {proc_img.stderr.strip()}"
+        )
+
+    seek_sec = max(0.0, float(sample_sec))
     cmd = [
         ffmpeg,
         "-y",
@@ -551,7 +634,7 @@ def extract_preview_frame_jpg(
         "-vframes",
         "1",
         "-vf",
-        f"scale='min({int(max_width)},iw)':-2",
+        scale_vf,
         "-q:v",
         "3",
         str(output_path),
