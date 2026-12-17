@@ -855,11 +855,11 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
     const tick = (now: number) => {
       const elapsed = (now - tStart) / 1000;
       if (elapsed >= totalSec) {
-        setStaticAnimPose(evaluatePoseAtTime(0, totalSec, params, tlW, tlH));
+        setStaticAnimPose(evaluatePoseAtTime(0, totalSec, params, stageW, stageH));
         setPlayingStatic(false);
         return;
       }
-      setStaticAnimPose(evaluatePoseAtTime(elapsed, totalSec, params, tlW, tlH));
+      setStaticAnimPose(evaluatePoseAtTime(elapsed, totalSec, params, stageW, stageH));
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
