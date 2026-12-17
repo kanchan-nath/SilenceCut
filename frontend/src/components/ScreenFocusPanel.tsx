@@ -897,8 +897,8 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
         mark_out_sec: null,
         duration_sec: previewVideoUrl ? videoDuration : durationSec,
         timeline_fps: ctx?.timeline_fps ?? 24.0,
-        timeline_width: ctx?.timeline_width ?? 1920,
-        timeline_height: ctx?.timeline_height ?? 1080,
+        timeline_width: stageW,
+        timeline_height: stageH,
         params,
       });
       setStatusMsg(res.message);
@@ -938,13 +938,13 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
   const audioTracks = Array.from({ length: Math.max(4, ctx?.audio_track_count ?? 4) }, (_, i) => i + 1);
 
   const activeWp = params.waypoints[activeWpIdx] ?? params.waypoints[0];
-  const activeVisual = resolveWaypointVisual(activeWp, params, tlW, tlH);
+  const activeVisual = resolveWaypointVisual(activeWp, params, stageW, stageH);
 
   // Determine whether camera zoom is actively rendering on the stage
   const isLiveZoomRendered = (previewVideoUrl != null && viewMode === "live_zoom") || playingStatic;
   const activePose: EvaluatedPose = previewVideoUrl
     ? viewMode === "live_zoom"
-      ? evaluatePoseAtTime(videoCurrentTime, videoDuration, params, tlW, tlH)
+      ? evaluatePoseAtTime(videoCurrentTime, videoDuration, params, stageW, stageH)
       : {
           zoom: 1,
           fx: activeWp.x,
