@@ -27,6 +27,7 @@ import {
   type ZoomEdgeMode,
   type ZoomPattern,
 } from "../dynamicZoomApi";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface DynamicZoomPanelProps {
   fps: number;
@@ -177,6 +178,22 @@ export function DynamicZoomPanel({
   const [trackIndex, setTrackIndex] = useState<number>(1);
   const [scope, setScope] = useState<DynamicZoomScope>("marked_range");
   const [selectedClipIndices, setSelectedClipIndices] = useState<number[]>([]);
+
+  useWorkflowStepBinding("dynamic_zoom", {
+    getConfig: () => ({
+      track_index: trackIndex,
+      params: { ...params },
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (cfg.params && typeof cfg.params === "object") {
+        setParams((prev) => ({ ...prev, ...(cfg.params as Partial<DynamicZoomParams>) }));
+      }
+    },
+    getSummary: () =>
+      `V${trackIndex} · ${params.pattern === "continuous_breathe" ? "Subtle Breathe" : params.preset_id} (${params.min_zoom.toFixed(2)}×→${params.max_zoom.toFixed(2)}×, delay ${params.start_delay_sec.toFixed(1)}s)`,
+    getTrackIndex: () => trackIndex,
+  });
   const [context, setContext] = useState<DynamicZoomContextResponse | null>(null);
   const [fusionExpr, setFusionExpr] = useState<string>("");
   const [showExpr, setShowExpr] = useState(false);
