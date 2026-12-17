@@ -92,6 +92,8 @@ class ScreenFocusClipInfo(BaseModel):
     tl_start: float
     tl_end: float
     source_start_sec: float = 0.0
+    source_width: int | None = None
+    source_height: int | None = None
     duration_sec: float
     in_marked_range: bool = True
     has_screen_focus: bool = False
