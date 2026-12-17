@@ -1182,3 +1182,21 @@ def test_screen_focus_panel_sizes_stage_to_loaded_media_aspect_ratio() -> None:
     assert "naturalWidth" in tsx
     assert "aspectRatio: `${stageW} / ${stageH}`" in tsx
     assert "object-contain" not in tsx
+
+
+def test_default_waypoint_zoom_is_1_60x_across_schema_presets_and_ui() -> None:
+    """All default waypoints across FocusWaypoint, ScreenFocusParams, built-in presets, and UI must default to 1.60x."""
+    from app.core.screen_focus_engine import SCREEN_FOCUS_PRESETS
+
+    assert FocusWaypoint().zoom == pytest.approx(1.6, abs=1e-4)
+    for wp in ScreenFocusParams().waypoints:
+        assert wp.zoom == pytest.approx(1.6, abs=1e-4)
+    for preset in SCREEN_FOCUS_PRESETS:
+        for wp in preset.params.waypoints:
+            assert wp.zoom == pytest.approx(1.6, abs=1e-4), f"Preset {preset.id} waypoint zoom != 1.60x"
+
+    tsx = (REPO_ROOT / "frontend" / "src" / "components" / "ScreenFocusPanel.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "{ x: 0.26, y: 0.34, zoom: 1.6, hold_sec: 0.35 }" in tsx
+    assert "{ x: 0.72, y: 0.34, zoom: 1.6, hold_sec: 0.35 }" in tsx
