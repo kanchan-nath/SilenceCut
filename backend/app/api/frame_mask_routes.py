@@ -24,6 +24,7 @@ from app.core.frame_mask_engine import (
     load_applied_frame_mask_state,
     remove_applied_frame_mask_records,
     save_applied_frame_mask_records,
+    strip_timeline_letterbox_jpg,
 )
 from app.core.frame_mask_schemas import (
     FrameMaskApplyRequest,
@@ -385,6 +386,10 @@ async def generate_frame_mask_preview(
 
     fg_src_w = int(fg_item["source_width"]) if fg_item.get("source_width") else None
     fg_src_h = int(fg_item["source_height"]) if fg_item.get("source_height") else None
+    if need_resolve_fg and fg_src_w and fg_src_h and fg_out_path.is_file():
+        # Strip synthetic pillarbox/letterbox bars added by Resolve ExportCurrentFrameAsStill
+        # so the SilenceCut preview matches Fusion MediaIn1 1:1 (e.g. 2940x1912 macOS screenshots).
+        strip_timeline_letterbox_jpg(fg_out_path, fg_src_w, fg_src_h, tl_width, tl_height)
     # Compound/Fusion clips exported via Resolve ExportCurrentFrameAsStill always render at timeline resolution
     if need_resolve_fg and (fg_src_w is None or fg_src_h is None):
         fg_src_w = tl_width
