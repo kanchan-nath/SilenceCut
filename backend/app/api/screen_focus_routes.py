@@ -326,6 +326,10 @@ async def extract_screen_focus_preview(req: ScreenFocusPreviewRequest) -> Screen
     if not (res.get("fg_exported") and still_path.is_file() and still_path.stat().st_size > 0):
         raise HTTPException(status_code=500, detail="Resolve did not write the live preview frame.")
 
+    src_w = int(chosen["source_width"]) if chosen.get("source_width") else None
+    src_h = int(chosen["source_height"]) if chosen.get("source_height") else None
+    await asyncio.to_thread(strip_timeline_letterbox_jpg, still_path, src_w, src_h, tl_w, tl_h)
+
     cache_v = int(time.time() * 1000)
     return ScreenFocusPreviewResponse(
         job_id=job_id,
