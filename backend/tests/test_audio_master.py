@@ -763,7 +763,7 @@ def test_bgm_under_continuous_vo_is_clearly_audible_and_never_flatlined(tmp_path
             },
             {
                 "track_index": 4,
-                "track_name": "Audio 4",
+                "track_name": "BGM",
                 "enabled": True,
                 "items": [
                     {
