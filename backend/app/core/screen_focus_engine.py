@@ -38,8 +38,8 @@ SCREEN_FOCUS_PRESETS: list[ScreenFocusPresetInfo] = [
         params=ScreenFocusParams(
             preset_id="gmail_left_to_right",
             waypoints=[
-                FocusWaypoint(x=0.26, y=0.34, zoom=2.3, hold_sec=0.35),
-                FocusWaypoint(x=0.72, y=0.34, zoom=2.3, hold_sec=0.35),
+                FocusWaypoint(x=0.26, y=0.34, zoom=1.6, hold_sec=0.35),
+                FocusWaypoint(x=0.72, y=0.34, zoom=1.6, hold_sec=0.35),
             ],
             zoom_in_sec=0.50,
             pan_sec=1.40,
@@ -62,8 +62,8 @@ SCREEN_FOCUS_PRESETS: list[ScreenFocusPresetInfo] = [
         params=ScreenFocusParams(
             preset_id="code_highlight_pan",
             waypoints=[
-                FocusWaypoint(x=0.30, y=0.40, zoom=2.0, hold_sec=0.30),
-                FocusWaypoint(x=0.68, y=0.55, zoom=2.1, hold_sec=0.30),
+                FocusWaypoint(x=0.30, y=0.40, zoom=1.6, hold_sec=0.30),
+                FocusWaypoint(x=0.68, y=0.55, zoom=1.6, hold_sec=0.30),
             ],
             zoom_in_sec=0.45,
             pan_sec=1.30,
@@ -87,8 +87,8 @@ SCREEN_FOCUS_PRESETS: list[ScreenFocusPresetInfo] = [
         params=ScreenFocusParams(
             preset_id="clean_cinematic_zoom",
             waypoints=[
-                FocusWaypoint(x=0.35, y=0.42, zoom=2.1, hold_sec=0.40),
-                FocusWaypoint(x=0.65, y=0.42, zoom=2.1, hold_sec=0.40),
+                FocusWaypoint(x=0.35, y=0.42, zoom=1.6, hold_sec=0.40),
+                FocusWaypoint(x=0.65, y=0.42, zoom=1.6, hold_sec=0.40),
             ],
             zoom_in_sec=0.55,
             pan_sec=1.50,
@@ -108,9 +108,9 @@ SCREEN_FOCUS_PRESETS: list[ScreenFocusPresetInfo] = [
         params=ScreenFocusParams(
             preset_id="three_step_tour",
             waypoints=[
-                FocusWaypoint(x=0.18, y=0.45, zoom=2.2, hold_sec=0.25),
-                FocusWaypoint(x=0.52, y=0.26, zoom=2.3, hold_sec=0.25),
-                FocusWaypoint(x=0.80, y=0.65, zoom=2.1, hold_sec=0.30),
+                FocusWaypoint(x=0.18, y=0.45, zoom=1.6, hold_sec=0.25),
+                FocusWaypoint(x=0.52, y=0.26, zoom=1.6, hold_sec=0.25),
+                FocusWaypoint(x=0.80, y=0.65, zoom=1.6, hold_sec=0.30),
             ],
             zoom_in_sec=0.45,
             pan_sec=2.00,
