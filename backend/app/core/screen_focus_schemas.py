@@ -19,7 +19,7 @@ class FocusWaypoint(BaseModel):
 
     x: float = Field(default=0.30, ge=0.02, le=0.98)
     y: float = Field(default=0.35, ge=0.02, le=0.98)
-    zoom: float = Field(default=2.2, ge=1.0, le=5.0)
+    zoom: float = Field(default=1.6, ge=1.0, le=5.0)
     hold_sec: float = Field(default=0.35, ge=0.0, le=10.0)
     # Optional exact timestamp (seconds from marked segment start) used in timestamp_pinned mode
     time_sec: float | None = Field(default=None, ge=0.0, le=3600.0)
@@ -38,8 +38,8 @@ class ScreenFocusParams(BaseModel):
     timing_mode: TimingMode = "auto_paced"
     waypoints: list[FocusWaypoint] = Field(
         default_factory=lambda: [
-            FocusWaypoint(x=0.28, y=0.35, zoom=2.2, hold_sec=0.35),
-            FocusWaypoint(x=0.72, y=0.35, zoom=2.2, hold_sec=0.35),
+            FocusWaypoint(x=0.28, y=0.35, zoom=1.6, hold_sec=0.35),
+            FocusWaypoint(x=0.72, y=0.35, zoom=1.6, hold_sec=0.35),
         ],
         min_length=1,
         max_length=8,
