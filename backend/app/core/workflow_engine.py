@@ -652,25 +652,29 @@ async def _execute_single_step(
         return "completed", res.message, True, {"track_index": track_idx, "applied_clips": res.applied_clips}
 
     if step.feature_id == "image_anim":
-        from app.api.image_anim_routes import apply_image_anim
-        from app.core.image_anim_schemas import ImageAnimApplyRequest, ImageAnimParams
+        from app.api.image_anim_routes import apply_image_anim_batch
+        from app.core.image_anim_schemas import ImageAnimBatchApplyRequest
 
-        inner_params = ImageAnimParams.model_validate(cfg.get("params") or {})
-        req = ImageAnimApplyRequest(
+        inner = dict(cfg.get("params") or {})
+        preset_ids = list(cfg.get("preset_ids") or [])
+        if not preset_ids:
+            preset_ids = [str(inner.get("preset_id") or "pop_up")]
+        req = ImageAnimBatchApplyRequest(
             track_index=track_idx,
-            scope="marked_range" if use_mark else "entire_track",
-            clip_indices=list(cfg.get("clip_indices") or []),
+            preset_ids=preset_ids,  # type: ignore[arg-type]
+            direction=str(inner.get("direction") or "bottom"),  # type: ignore[arg-type]
+            motion_blur=bool(inner.get("motion_blur", False)),
+            exit_animation=str(inner.get("exit_animation") or "none"),  # type: ignore[arg-type]
+            exit_duration_sec=float(inner.get("exit_duration_sec") or 0.22),
+            sfx_enabled=bool(inner.get("sfx_enabled", True)),
+            sfx_gain_offset_db=float(inner.get("sfx_gain_offset_db") or 0.0),
+            audio_track_index=int(inner.get("audio_track_index") or 3),
             use_mark_in_out=use_mark,
             mark_in_sec=mark_in_sec if use_mark else None,
             mark_out_sec=mark_out_sec if use_mark else None,
-            sfx_enabled=bool(cfg.get("sfx_enabled", True)),
-            sfx_track_index=int(cfg.get("sfx_track_index") or 3),
-            sfx_volume_db=float(cfg.get("sfx_volume_db") if cfg.get("sfx_volume_db") is not None else -6.0),
-            timeline_fps=float(cfg.get("timeline_fps") or timeline_fps),
-            params=inner_params,
         )
-        res = await apply_image_anim(req)
-        return "completed", res.message, True, {"track_index": track_idx, "applied_clips": res.applied_clips}
+        res = await apply_image_anim_batch(req)
+        return "completed", res.message, True, {"track_index": track_idx, "applied_clips": res.applied_count}
 
     if step.feature_id == "speed":
         from app.api.speed_routes import apply_speed
@@ -749,19 +753,17 @@ async def _remove_single_step(
         return "completed", res.message, {"track_index": track_idx, "removed_clips": res.removed_clips}
 
     if step.feature_id == "image_anim":
-        from app.api.image_anim_routes import remove_image_anim
-        from app.core.image_anim_schemas import ImageAnimRemoveRequest
+        from app.api.image_anim_routes import remove_image_anim_batch
+        from app.core.image_anim_schemas import ImageAnimBatchRemoveRequest
 
-        res = await remove_image_anim(
-            ImageAnimRemoveRequest(
+        inner = dict(cfg.get("params") or {})
+        res = await remove_image_anim_batch(
+            ImageAnimBatchRemoveRequest(
                 track_index=track_idx,
-                scope="marked_range" if use_mark else "entire_track",
-                clip_indices=list(cfg.get("clip_indices") or []),
+                audio_track_index=int(inner.get("audio_track_index") or 3),
                 use_mark_in_out=use_mark,
                 mark_in_sec=mark_in_sec if use_mark else None,
                 mark_out_sec=mark_out_sec if use_mark else None,
-                remove_sfx=bool(cfg.get("sfx_enabled", True)),
-                sfx_track_index=int(cfg.get("sfx_track_index") or 3),
             )
         )
         return "completed", res.message, {"track_index": track_idx, "removed_clips": res.removed_clips}
