@@ -20,6 +20,7 @@ import {
   type SpeedFactor,
   type SpeedScope,
 } from "../speedApi";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface SpeedPacingPanelProps {
   resolveConnected: boolean;
@@ -90,6 +91,23 @@ export function SpeedPacingPanel({
   const [manualMarkIn, setManualMarkIn] = useState("");
   const [manualMarkOut, setManualMarkOut] = useState("");
   const [customTimelineName, setCustomTimelineName] = useState("");
+
+  useWorkflowStepBinding("speed", {
+    getConfig: () => ({
+      speed_factor: speedFactor,
+      video_track_index: videoTrack,
+      audio_track_index: audioTrack,
+      new_timeline_name: customTimelineName.trim() || null,
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.speed_factor === "number") setSpeedFactor(cfg.speed_factor as SpeedFactor);
+      if (typeof cfg.video_track_index === "number") setVideoTrack(cfg.video_track_index);
+      if (typeof cfg.audio_track_index === "number") setAudioTrack(cfg.audio_track_index);
+      if (typeof cfg.new_timeline_name === "string") setCustomTimelineName(cfg.new_timeline_name);
+    },
+    getSummary: () => `${speedFactor}× Speed (V${videoTrack} + A${audioTrack})`,
+    getTrackIndex: () => videoTrack,
+  });
 
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
