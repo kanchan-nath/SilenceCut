@@ -61,6 +61,7 @@ export interface FrameMaskClipInfo {
   in_marked_range: boolean;
   has_fusion_comp: boolean;
   has_frame_mask: boolean;
+  is_image?: boolean;
 }
 
 export interface FrameMaskContextResponse {
