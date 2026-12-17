@@ -1,5 +1,5 @@
 {
-  "version": "2.5.0",
+  "version": "2.5.1",
   "updated_at": "2026-12-17",
-  "summary": "FaceCam Pro: OBS 3840x2160 ROI presets & drag-box crop, Compound Clip & Frame & Mask live-still analysis, Mode A Color Page LUT support across single clip & entire track"
+  "summary": "Frame & Mask full image & macOS screenshot support (auto-fallback to Resolve stills on NSIRD_screencaptureui EPERM, no -ss seek on stills, Retina image auto-fit in Fusion)"
 }
