@@ -717,6 +717,8 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
 
   const tlW = ctx?.timeline_width ?? 1920;
   const tlH = ctx?.timeline_height ?? 1080;
+  const stageW = stageMediaDims?.w ?? tlW;
+  const stageH = stageMediaDims?.h ?? tlH;
 
   const startBoxDrag = (kind: BoxDragKind, e: React.PointerEvent) => {
     e.stopPropagation();
@@ -724,7 +726,7 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
     const rect = stageRef.current.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const wp = params.waypoints[activeWpIdx] ?? params.waypoints[0];
-    const vis = resolveWaypointVisual(wp, params, tlW, tlH);
+    const vis = resolveWaypointVisual(wp, params, stageW, stageH);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setBoxDrag({
       kind,
