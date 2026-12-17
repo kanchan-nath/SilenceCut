@@ -39,6 +39,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface ImageAnimPanelProps {
   bridgeConnected: boolean;
@@ -225,6 +226,28 @@ export function ImageAnimPanel({
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [undoAvailable, setUndoAvailable] = useState(false);
   const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
+
+  useWorkflowStepBinding("image_anim", {
+    getConfig: () => ({
+      track_index: batchTrackIndex,
+      preset_ids: mode === "batch" && batchPresetIds.length > 0 ? batchPresetIds : [params.preset_id],
+      params: { ...params },
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.track_index === "number") setBatchTrackIndex(cfg.track_index);
+      if (Array.isArray(cfg.preset_ids) && cfg.preset_ids.length > 0) {
+        setBatchPresetIds(cfg.preset_ids as ImageAnimPresetId[]);
+      }
+      if (cfg.params && typeof cfg.params === "object") {
+        setParams((prev) => ({ ...prev, ...(cfg.params as Partial<ImageAnimParams>) }));
+      }
+    },
+    getSummary: () =>
+      mode === "batch"
+        ? `V${batchTrackIndex} · ${batchPresetIds.length}-Style Cycle${params.sfx_enabled ? " + SFX" : ""}`
+        : `V${batchTrackIndex} · ${params.preset_id}${params.sfx_enabled ? " + SFX" : ""}`,
+    getTrackIndex: () => batchTrackIndex,
+  });
 
   const previewNodeRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
