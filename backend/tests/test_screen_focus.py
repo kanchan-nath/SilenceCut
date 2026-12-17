@@ -732,3 +732,155 @@ def test_lua_has_export_screen_focus_video_preview_handler() -> None:
     assert "DeleteRenderJob" in fn_block
     assert "SetTrackEnable" in fn_block
     assert "orig_enabled" in fn_block
+
+
+def test_preview_video_handles_odd_dimension_screenshot_without_500(tmp_path) -> None:
+    """Odd-width screenshots (e.g. 321x181 dragged macOS capture) must scale to even H.264 dimensions without HTTP 500."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not installed")
+
+    odd_img = tmp_path / "Screenshot_odd.png"
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x224466:s=321x181",
+            "-frames:v",
+            "1",
+            str(odd_img),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(
+            return_value={
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 0.5,
+                "has_mark_in_out": True,
+                "mark_in_sec": 0.0,
+                "mark_out_sec": 1.5,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "Screenshot_odd.png",
+                        "file_path": str(odd_img),
+                        "tl_start": 0.0,
+                        "tl_end": 4.0,
+                        "source_start_sec": 0.0,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        )
+
+        res = client.post(
+            "/api/screen-focus/preview-video",
+            json={"track_index": 2, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert ".mp4?v=" in body["video_url"]
+
+
+def test_preview_video_falls_back_to_resolve_still_loop_on_macos_eperm_screenshot(tmp_path) -> None:
+    """When a macOS NSIRD_screencaptureui screenshot is unreadable (EPERM) and Deliver fails, Tier 4 live-still fallback returns 200."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    if not Path(ffmpeg_bin).exists():
+        pytest.skip("ffmpeg not installed")
+
+    locked_img = tmp_path / "Screenshot 2026-12-17 at 13.01.23.png"
+    locked_img.write_bytes(b"placeholder")
+
+    async def fake_execute(action: str, payload: dict):
+        if action == "get_screen_focus_context":
+            return {
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 1.0,
+                "has_mark_in_out": True,
+                "mark_in_sec": 0.0,
+                "mark_out_sec": 2.0,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": locked_img.name,
+                        "file_path": str(locked_img),
+                        "tl_start": 0.0,
+                        "tl_end": 5.0,
+                        "source_start_sec": 0.0,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        if action == "export_screen_focus_video_preview":
+            raise RuntimeError("Resolve Deliver busy")
+        if action == "export_frame_mask_stills":
+            fg_out = Path(payload["fgPath"])
+            fg_out.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x115533:s=320x180",
+                    "-frames:v",
+                    "1",
+                    str(fg_out),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return {"fg_exported": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+        patch("app.api.screen_focus_routes.is_readable_local_file", return_value=False),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.post(
+            "/api/screen-focus/preview-video",
+            json={"track_index": 2, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert ".mp4?v=" in body["video_url"]
+        actions_called = [call.args[0] for call in mock_bm.execute_command.call_args_list]
+        assert "export_screen_focus_video_preview" in actions_called
+        assert "export_frame_mask_stills" in actions_called
+
+
+def test_screen_focus_panel_svg_polyline_uses_numeric_viewbox() -> None:
+    """ScreenFocusPanel.tsx must use viewBox='0 0 100 100' and numeric polyline points (no % units)."""
+    tsx = (REPO_ROOT / "frontend" / "src" / "components" / "ScreenFocusPanel.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert 'viewBox="0 0 100 100"' in tsx
+    assert 'vectorEffect="non-scaling-stroke"' in tsx
+    assert "${wp.x * 100}%,${wp.y * 100}%" not in tsx
