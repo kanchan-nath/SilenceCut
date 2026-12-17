@@ -3250,6 +3250,18 @@ local function handle_get_frame_mask_context(payload)
       end
     end
 
+    local clip_type_low = string.lower(safe_str(props["Type"], ""))
+    local fp_low = string.lower(file_path)
+    local is_still_img = (clip_type_low == "still")
+      or (fp_low:match("%.png$") ~= nil)
+      or (fp_low:match("%.jpe?g$") ~= nil)
+      or (fp_low:match("%.webp$") ~= nil)
+      or (fp_low:match("%.heic$") ~= nil)
+      or (fp_low:match("%.heif$") ~= nil)
+      or (fp_low:match("%.tiff?$") ~= nil)
+      or (fp_low:match("%.bmp$") ~= nil)
+      or (fp_low:match("%.gif$") ~= nil)
+
     items[#items + 1] = {
       clip_index = idx - 1,
       name = safe_str(it:GetName(), "Clip " .. idx),
@@ -3264,6 +3276,7 @@ local function handle_get_frame_mask_context(payload)
       in_marked_range = in_range,
       has_fusion_comp = comp_count > 0,
       has_frame_mask = has_fm,
+      is_image = is_still_img,
     }
   end
 
@@ -3950,11 +3963,23 @@ local function handle_apply_frame_mask(payload)
           -- Auto-fit RectangleMask & Merge scale to the cropped/source pixel dimensions so
           -- Fusion Merge scales the cropped screen cleanly into the timeline canvas and
           -- the 4 rounded corners hug the exact cropped edges on any timeline resolution.
+          local clip_type_low = type(props) == "table" and string.lower(safe_str(props["Type"], "")) or ""
+          local clip_fp_low = type(props) == "table" and string.lower(safe_str(props["File Path"], "")) or ""
+          local is_still_img = (clip_type_low == "still")
+            or (clip_fp_low:match("%.png$") ~= nil)
+            or (clip_fp_low:match("%.jpe?g$") ~= nil)
+            or (clip_fp_low:match("%.webp$") ~= nil)
+            or (clip_fp_low:match("%.heic$") ~= nil)
+            or (clip_fp_low:match("%.heif$") ~= nil)
+            or (clip_fp_low:match("%.tiff?$") ~= nil)
+            or (clip_fp_low:match("%.bmp$") ~= nil)
+            or (clip_fp_low:match("%.gif$") ~= nil)
+
           local eff_mask_w = mask_w
           local eff_mask_h = mask_h
           local fit_merge_scale = 1.0
           if eff_w and eff_h and eff_w > 0 and eff_h > 0 then
-            if clip_src_crop_enabled or (fit_to_source and mask_tool_id == "RectangleMask") then
+            if clip_src_crop_enabled or is_still_img or (fit_to_source and mask_tool_id == "RectangleMask") then
               fit_merge_scale = math.min(tl_width / eff_w, tl_height / eff_h)
             end
             if fit_to_source and mask_tool_id == "RectangleMask" then
