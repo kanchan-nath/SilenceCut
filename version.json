@@ -1,5 +1,5 @@
 {
-  "version": "2.5.7",
+  "version": "2.5.8",
   "updated_at": "2026-12-17",
-  "summary": "Sync Screen Focus SFX clip placement in DaVinci Resolve to actual waypoint zoom-in, pan, and zoom-out timestamps instead of clip start/end"
+  "summary": "Fix Audio Master over-attenuation of BGM and heterogeneous B-Roll SFX with ITU-R BS.1770 K-weighted loudness, audible mix targets, tighter vocal pocket EQ, and expanded B-Roll headroom"
 }
