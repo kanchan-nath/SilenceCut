@@ -62,8 +62,8 @@ class FrameMaskParams(BaseModel):
     # Optional smooth pop-in / pop-out animation
     animation_enabled: bool = Field(default=True)
     animation_style: PopAnimationStyle = Field(default="pop_scale")
-    pop_in_sec: float = Field(default=0.35, ge=0.05, le=2.0)
-    pop_out_sec: float = Field(default=0.30, ge=0.05, le=2.0)
+    pop_in_sec: float = Field(default=0.35, ge=0.0, le=2.0)
+    pop_out_sec: float = Field(default=0.30, ge=0.0, le=2.0)
 
 
 class FrameMaskPresetInfo(BaseModel):
