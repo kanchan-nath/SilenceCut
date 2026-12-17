@@ -1,5 +1,5 @@
 {
-  "version": "2.5.5",
+  "version": "2.5.6",
   "updated_at": "2026-12-17",
-  "summary": "Screen Focus 1:1 preview-to-Resolve coordinate parity: strip synthetic Resolve pillarbox/letterbox bars from preview stills/videos and size the Interactive Focus Stage to the exact loaded media aspect ratio"
+  "summary": "Set default Screen Focus waypoint zoom to 1.60x across schemas, all built-in presets, and frontend UI defaults"
 }
