@@ -960,3 +960,225 @@ def test_lua_export_screen_focus_video_preview_bypasses_frame_mask_and_screen_fo
     assert "SilenceCut_FM_InnerXF" in fn_block
     assert "_find_screen_focus_tools" in fn_block
     assert "_restore_bypassed" in fn_block
+
+
+def test_lua_screen_focus_context_exposes_source_dimensions() -> None:
+    """handle_get_screen_focus_context must expose source_width and source_height (honoring FM_SourceCrop)."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+    ctx_start = lua_src.index("local function handle_get_screen_focus_context")
+    ctx_end = lua_src.index("local function handle_export_screen_focus_video_preview", ctx_start)
+    ctx_block = lua_src[ctx_start:ctx_end]
+
+    assert "source_width" in ctx_block
+    assert "source_height" in ctx_block
+    assert 'FindTool("SilenceCut_FM_SourceCrop")' in ctx_block
+
+
+def test_preview_frame_strips_resolve_pillarbox_for_non_16x9_screenshot(tmp_path: Path) -> None:
+    """Pull Frame must strip synthetic Resolve 16:9 pillarbox bars from a 2940x1912 screenshot still
+    so the preview image matches Fusion MediaIn1 1:1 with zero horizontal offset."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    ffprobe_bin = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    if not Path(ffmpeg_bin).exists() or not Path(ffprobe_bin).exists():
+        pytest.skip("ffmpeg/ffprobe not installed")
+
+    async def fake_execute(action: str, payload: dict):
+        if action == "get_screen_focus_context":
+            return {
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 1.0,
+                "has_mark_in_out": False,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "Screenshot 2026-12-17 at 13.01.23.png",
+                        "file_path": "",
+                        "tl_start": 0.0,
+                        "tl_end": 5.0,
+                        "source_start_sec": 0.0,
+                        "source_width": 2940,
+                        "source_height": 1912,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        if action == "export_frame_mask_stills":
+            fg_out = Path(payload["fgPath"])
+            fg_out.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x1e293b:s=1920x1080",
+                    "-frames:v",
+                    "1",
+                    str(fg_out),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return {"fg_exported": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.post(
+            "/api/screen-focus/preview-frame",
+            json={"track_index": 2, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        stream_path = body["preview_url"].split("?")[0]
+        saved_jpg = tmp_path / "previews" / Path(stream_path).name
+        assert saved_jpg.is_file()
+
+        probe = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+                str(saved_jpg),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        w, h = [int(x) for x in probe.stdout.strip().split("x")]
+        assert abs((w / h) - (2940.0 / 1912.0)) < 0.02
+        assert w < 1900
+
+
+def test_preview_video_strips_resolve_pillarbox_in_tier3_deliver_render(tmp_path: Path) -> None:
+    """When Resolve Deliver renders a 1280x720 preview MP4 for a 2940x1912 screenshot,
+    /preview-video must crop out synthetic pillarbox bars so the MP4 matches MediaIn1 aspect 1:1."""
+    import shutil
+    import subprocess
+
+    ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    ffprobe_bin = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    if not Path(ffmpeg_bin).exists() or not Path(ffprobe_bin).exists():
+        pytest.skip("ffmpeg/ffprobe not installed")
+
+    async def fake_execute(action: str, payload: dict):
+        if action == "get_screen_focus_context":
+            return {
+                "timeline_fps": 24.0,
+                "timeline_width": 1920,
+                "timeline_height": 1080,
+                "playhead_sec": 1.0,
+                "has_mark_in_out": True,
+                "mark_in_sec": 0.0,
+                "mark_out_sec": 2.0,
+                "items": [
+                    {
+                        "clip_index": 0,
+                        "name": "Screenshot 2026-12-17 at 13.01.23.png",
+                        "file_path": "/var/folders/locked/NSIRD_screencaptureui/Screenshot.png",
+                        "tl_start": 0.0,
+                        "tl_end": 5.0,
+                        "source_start_sec": 0.0,
+                        "source_width": 2940,
+                        "source_height": 1912,
+                        "in_marked_range": True,
+                        "has_screen_focus": False,
+                    }
+                ],
+            }
+        if action == "export_screen_focus_video_preview":
+            out_dir = Path(payload["outputDir"])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            rendered = out_dir / f"{payload['customName']}.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=1280x720:rate=24:duration=1.0",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(rendered),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return {"video_path": str(rendered), "rendered": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    with (
+        patch("app.api.screen_focus_routes.bridge_manager") as mock_bm,
+        patch("app.api.screen_focus_routes.get_project_media_dir", return_value=tmp_path),
+        patch("app.api.screen_focus_routes.is_readable_local_file", return_value=False),
+    ):
+        mock_bm.is_connected.return_value = True
+        mock_bm.execute_command = AsyncMock(side_effect=fake_execute)
+
+        res = client.post(
+            "/api/screen-focus/preview-video",
+            json={"track_index": 2, "use_mark_in_out": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        stream_path = body["video_url"].split("?")[0]
+        saved_mp4 = tmp_path / "previews" / Path(stream_path).name
+        assert saved_mp4.is_file()
+
+        probe = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+                str(saved_mp4),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        w, h = [int(x) for x in probe.stdout.strip().split("x")]
+        assert abs((w / h) - (2940.0 / 1912.0)) < 0.02
+        assert w < 1260
+
+
+def test_screen_focus_panel_sizes_stage_to_loaded_media_aspect_ratio() -> None:
+    """ScreenFocusPanel.tsx must size stageRef to the loaded media's natural aspect ratio (stageW / stageH)
+    with no object-contain pillarboxing so interactive waypoint coordinates match Fusion 1:1."""
+    tsx = (REPO_ROOT / "frontend" / "src" / "components" / "ScreenFocusPanel.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "stageMediaDims" in tsx
+    assert "videoWidth" in tsx
+    assert "naturalWidth" in tsx
+    assert "aspectRatio: `${stageW} / ${stageH}`" in tsx
+    assert "object-contain" not in tsx
