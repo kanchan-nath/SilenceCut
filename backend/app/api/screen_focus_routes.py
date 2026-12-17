@@ -15,7 +15,11 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from app.bridge.manager import bridge_manager
-from app.core.frame_mask_engine import ensure_base_fusion_comp
+from app.core.frame_mask_engine import (
+    ensure_base_fusion_comp,
+    is_readable_local_file,
+    is_still_image_path,
+)
 from app.core.media_storage import get_project_media_dir
 from app.core.screen_focus_engine import (
     SCREEN_FOCUS_PRESETS,
