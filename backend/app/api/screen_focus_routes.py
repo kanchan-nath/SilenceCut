@@ -50,6 +50,76 @@ router = APIRouter(prefix="/api/screen-focus", tags=["screen-focus"])
 _ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
+def _build_unpad_crop_vf(
+    media_path: Path,
+    source_width: int | None,
+    source_height: int | None,
+    default_width: int = 1280,
+    default_height: int = 720,
+) -> str | None:
+    """Return an FFmpeg even-dimension crop filter to strip synthetic Resolve pillarbox/letterbox bars."""
+    if not source_width or not source_height or source_width <= 0 or source_height <= 0:
+        return None
+    if not media_path.is_file():
+        return None
+
+    img_w = max(16, int(default_width))
+    img_h = max(16, int(default_height))
+    ffprobe = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    if Path(ffprobe).exists():
+        probe = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height",
+                "-of",
+                "csv=s=x:p=0",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            raw_dims = probe.stdout.strip().splitlines()[0]
+            if "x" in raw_dims:
+                try:
+                    pw, ph = raw_dims.split("x", 1)
+                    if int(pw) > 0 and int(ph) > 0:
+                        img_w, img_h = int(pw), int(ph)
+                except ValueError:
+                    pass
+
+    img_aspect = img_w / max(1.0, float(img_h))
+    src_aspect = float(source_width) / max(1.0, float(source_height))
+    if abs(src_aspect - img_aspect) <= 0.01:
+        return None
+
+    if src_aspect < img_aspect:
+        crop_w = max(16, min(img_w, int(round(img_h * src_aspect))))
+        if crop_w > 16 and crop_w % 2 == 1:
+            crop_w -= 1
+        crop_h = img_h - (img_h % 2)
+        x_off = max(0, (img_w - crop_w) // 2)
+        y_off = 0
+    else:
+        crop_w = img_w - (img_w % 2)
+        crop_h = max(16, min(img_h, int(round(img_w / src_aspect))))
+        if crop_h > 16 and crop_h % 2 == 1:
+            crop_h -= 1
+        x_off = 0
+        y_off = max(0, (img_h - crop_h) // 2)
+
+    if crop_w >= img_w and crop_h >= img_h:
+        return None
+    return f"crop={crop_w}:{crop_h}:{x_off}:{y_off}"
+
+
 def _sf_media_dir() -> Path:
     return get_project_media_dir("screen_focus")
 
