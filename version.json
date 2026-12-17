@@ -1,5 +1,5 @@
 {
-  "version": "2.5.1",
+  "version": "2.5.2",
   "updated_at": "2026-12-17",
-  "summary": "Frame & Mask full image & macOS screenshot support (auto-fallback to Resolve stills on NSIRD_screencaptureui EPERM, no -ss seek on stills, Retina image auto-fit in Fusion)"
+  "summary": "Screen Focus fixes: numeric SVG viewBox polyline waypoints, even-dimension H.264 scaling, and macOS screenshot EPERM auto-fallback to Resolve video/still preview"
 }
