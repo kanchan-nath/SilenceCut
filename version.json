@@ -1,5 +1,5 @@
 {
-  "version": "2.5.8",
+  "version": "2.5.9",
   "updated_at": "2026-12-17",
-  "summary": "Fix Audio Master over-attenuation of BGM and heterogeneous B-Roll SFX with ITU-R BS.1770 K-weighted loudness, audible mix targets, tighter vocal pocket EQ, and expanded B-Roll headroom"
+  "summary": "Global Custom Workflows Studio with 2-way Timeline/Workflow toggle across all 20 features, dual-level Mark In/Out & Entire Track scope controls, Retry from Step N, reverse-order Undo/Redo/Remove recovery, and 0.00s Pop-Out support in Frame & Mask"
 }
