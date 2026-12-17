@@ -618,7 +618,7 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
         const last = prev.waypoints[prev.waypoints.length - 1] ?? {
           x: 0.5,
           y: 0.5,
-          zoom: 2.2,
+          zoom: 1.6,
           hold_sec: 0.3,
         };
         const tVal =
