@@ -3075,8 +3075,8 @@ local function _find_frame_mask_tail(comp)
   if not comp then return nil end
   local tail_candidates = {
     "SilenceCut_FM_RangeMix",
-    "SilenceCut_FM_PlaceXF",
     "SilenceCut_FM_Shadow",
+    "SilenceCut_FM_PlaceXF",
     "SilenceCut_FM_BorderMerge",
     "SilenceCut_FM_Cutout",
     "SilenceCut_FM_InnerXF",
@@ -3101,20 +3101,50 @@ local function _remove_frame_mask_nodes(comp)
 
   local upstream_out = _find_frame_mask_upstream(comp)
   local tail = _find_frame_mask_tail(comp)
-  local reconnected = false
+  local reconnect_out = upstream_out
 
-  if upstream_out and tail then
+  -- If Screen Focus (SilenceCut_SF_*) is spliced inside Frame & Mask (FM_InnerXF -> SF_* -> FM_Cutout),
+  -- preserve the Screen Focus chain cleanly: MediaIn1 -> SF_* -> downstream.
+  local sf_first = comp:FindTool("SilenceCut_SF_DimMerge")
+    or comp:FindTool("SilenceCut_SF_BorderMerge")
+    or comp:FindTool("SilenceCut_SF_ZoomXF")
+  local sf_tail = comp:FindTool("SilenceCut_SF_RangeMix")
+    or comp:FindTool("SilenceCut_SF_ZoomXF")
+    or comp:FindTool("SilenceCut_SF_BorderMerge")
+    or comp:FindTool("SilenceCut_SF_DimMerge")
+  if sf_first and sf_tail and upstream_out then
+    local sf_in = sf_first:FindMainInput(1)
+    local sf_up = sf_in and sf_in:GetConnectedOutput() or nil
+    local sf_up_tool = nil
+    if sf_up then
+      local ok_st, st = pcall(function() return sf_up:GetTool() end)
+      if ok_st then sf_up_tool = st end
+    end
+    if sf_up_tool and fm_set[sf_up_tool] then
+      pcall(function() sf_in:ConnectTo(upstream_out) end)
+      local sf_rmix = comp:FindTool("SilenceCut_SF_RangeMix")
+      if sf_rmix then
+        local rmix_in = sf_rmix:FindMainInput(1)
+        if rmix_in then pcall(function() rmix_in:ConnectTo(upstream_out) end) end
+      end
+      local sf_out = sf_tail:FindMainOutput(1)
+      if sf_out then reconnect_out = sf_out end
+    end
+  end
+
+  local reconnected = false
+  if reconnect_out and tail then
     local downstream_inputs = _find_downstream_inputs(comp, tail)
     for _, d_in in ipairs(downstream_inputs) do
       local ok_dt, d_tool = pcall(function() return d_in:GetTool() end)
       if not (ok_dt and d_tool and fm_set[d_tool]) then
-        pcall(function() d_in:ConnectTo(upstream_out) end)
+        pcall(function() d_in:ConnectTo(reconnect_out) end)
         reconnected = true
       end
     end
   end
 
-  if upstream_out and not reconnected then
+  if reconnect_out and not reconnected then
     local media_out = comp:FindTool("MediaOut1") or _find_fusion_tool_by_id(comp, "MediaOut")
     if media_out then
       local m_in = media_out:FindMainInput(1)
@@ -3126,7 +3156,7 @@ local function _remove_frame_mask_nodes(comp)
           if ok_ct then cur_tool = ct end
         end
         if (not cur_tool) or fm_set[cur_tool] then
-          m_in:ConnectTo(upstream_out)
+          m_in:ConnectTo(reconnect_out)
         end
       end
     end
