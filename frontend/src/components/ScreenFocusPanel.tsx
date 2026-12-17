@@ -325,6 +325,7 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
 
   const [previewLabel, setPreviewLabel] = useState<string>("");
   const [attachedImagePath, setAttachedImagePath] = useState<string | null>(null);
+  const [stageMediaDims, setStageMediaDims] = useState<{ w: number; h: number } | null>(null);
 
   const [activeWpIdx, setActiveWpIdx] = useState<number>(0);
   const [draggingWpIdx, setDraggingWpIdx] = useState<number | null>(null);
