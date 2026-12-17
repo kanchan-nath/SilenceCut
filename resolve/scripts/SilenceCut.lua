@@ -4072,7 +4072,19 @@ local function handle_apply_frame_mask(payload)
           if not cutout then error("Failed to add SilenceCut_FM_Cutout") end
           pcall(function() cutout:SetAttrs({ TOOLS_Name = "SilenceCut_FM_Cutout" }) end)
           cutout:FindMainInput(1):ConnectTo(clear_bg:FindMainOutput(1))
-          cutout:FindMainInput(2):ConnectTo(inner_xf:FindMainOutput(1))
+          if existing_sf_first and existing_sf_tail then
+            -- Splice existing Screen Focus chain inside Frame & Mask: FM_InnerXF -> [SF_*] -> FM_Cutout
+            local inner_out = inner_xf:FindMainOutput(1)
+            pcall(function() existing_sf_first:FindMainInput(1):ConnectTo(inner_out) end)
+            local sf_rmix = comp:FindTool("SilenceCut_SF_RangeMix")
+            if sf_rmix then
+              local rmix_in = sf_rmix:FindMainInput(1)
+              if rmix_in then pcall(function() rmix_in:ConnectTo(inner_out) end) end
+            end
+            cutout:FindMainInput(2):ConnectTo(existing_sf_tail:FindMainOutput(1))
+          else
+            cutout:FindMainInput(2):ConnectTo(inner_xf:FindMainOutput(1))
+          end
           pcall(function() cutout:SetInput("FilterMethod", "Lanczos") end)
           if math.abs(fit_merge_scale - 1.0) > 0.0005 then
             pcall(function() cutout:SetInput("Size", fit_merge_scale) end)
