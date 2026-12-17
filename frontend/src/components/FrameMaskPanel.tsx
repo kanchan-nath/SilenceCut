@@ -247,6 +247,7 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
   const prevTrackRef = useRef<number>(trackIndex);
   const hadPreviewRef = useRef<boolean>(false);
   const previewJobIdRef = useRef<string | null>(null);
+  const lastPreviewClipKeyRef = useRef<string>("");
 
   useEffect(() => {
     if (preview) {
@@ -313,6 +314,29 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
         });
         setPreview(res);
         setFgNaturalSize(null);
+        const clipKey = `${targetTrack}:${res.fg_clip_name}:${res.fg_source_width ?? 0}x${res.fg_source_height ?? 0}`;
+        const switchedClip =
+          lastPreviewClipKeyRef.current !== "" && lastPreviewClipKeyRef.current !== clipKey;
+        lastPreviewClipKeyRef.current = clipKey;
+        let cropResetNote = "";
+        if (switchedClip) {
+          setParams((prev) => {
+            const prevHasCrop =
+              (prev.source_crop_left ?? 0) > 0.0005 ||
+              (prev.source_crop_right ?? 0) > 0.0005 ||
+              (prev.source_crop_top ?? 0) > 0.0005 ||
+              (prev.source_crop_bottom ?? 0) > 0.0005;
+            if (!prevHasCrop) return prev;
+            cropResetNote = " · Reset previous clip's Step-1 crop";
+            return {
+              ...prev,
+              source_crop_left: 0,
+              source_crop_right: 0,
+              source_crop_top: 0,
+              source_crop_bottom: 0,
+            };
+          });
+        }
         const srcDimsNote =
           res.fg_source_width && res.fg_source_height
             ? ` (${res.fg_source_width}×${res.fg_source_height})`
@@ -320,7 +344,7 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
         setStatusMsg(
           `Loaded Track V${targetTrack} frame from "${res.fg_clip_name}"${srcDimsNote} at ${fmtTime(
             res.sample_time_sec
-          )}${res.bg_clip_name ? ` over "${res.bg_clip_name}"` : ""}.`
+          )}${res.bg_clip_name ? ` over "${res.bg_clip_name}"` : ""}${cropResetNote}.`
         );
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to extract live preview frame.");
@@ -1406,18 +1430,15 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
                         <Crop className="h-3 w-3" />
                         Source Cropped ({Math.round(cropWFrac * 100)}×{Math.round(cropHFrac * 100)}%)
                       </button>
-                      {rawSourceDims &&
-                        rawSourceDims.w / Math.max(1, rawSourceDims.h) < 2.4 &&
-                        cropWFrac <= 0.55 && (
-                          <button
-                            type="button"
-                            onClick={() => setSourceCrop(0, 0, 0, 0)}
-                            title="This clip is 16:9 (not 3840×1080). Click to reset the 50% OBS split-crop so it is not cut in half."
-                            className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-                          >
-                            Reset 50% Crop (16:9 Clip)
-                          </button>
-                        )}
+                      <button
+                        type="button"
+                        onClick={() => setSourceCrop(0, 0, 0, 0)}
+                        title="Reset Step-1 source crop back to 100% full frame"
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Reset Crop
+                      </button>
                     </div>
                   )}
                 </div>
