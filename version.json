@@ -1,5 +1,5 @@
 {
-  "version": "2.5.6",
+  "version": "2.5.7",
   "updated_at": "2026-12-17",
-  "summary": "Set default Screen Focus waypoint zoom to 1.60x across schemas, all built-in presets, and frontend UI defaults"
+  "summary": "Sync Screen Focus SFX clip placement in DaVinci Resolve to actual waypoint zoom-in, pan, and zoom-out timestamps instead of clip start/end"
 }
