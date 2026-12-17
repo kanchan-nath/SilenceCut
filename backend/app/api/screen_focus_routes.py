@@ -19,6 +19,7 @@ from app.core.frame_mask_engine import (
     ensure_base_fusion_comp,
     is_readable_local_file,
     is_still_image_path,
+    strip_timeline_letterbox_jpg,
 )
 from app.core.media_storage import get_project_media_dir
 from app.core.screen_focus_engine import (
