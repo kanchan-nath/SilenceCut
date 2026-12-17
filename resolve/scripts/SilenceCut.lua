@@ -7650,9 +7650,63 @@ local function handle_apply_screen_focus(payload)
         end
 
         local m_out_in = media_out:FindMainInput(1)
-        local upstream_out = m_out_in and m_out_in:GetConnectedOutput() or media_in:FindMainOutput(1)
+        -- Golden topology invariant with Frame & Mask:
+        -- MediaIn1 -> [FM_SourceCrop] -> FM_InnerXF -> [SilenceCut_SF_*] -> FM_Cutout(FG=input2, Mask=FM_Shape)
+        --   -> [FM_BorderMerge] -> FM_PlaceXF -> [FM_Shadow] -> [FM_RangeMix] -> MediaOut1.
+        -- Splicing Screen Focus UPSTREAM of SilenceCut_FM_Cutout guarantees that zoom, pan, spotlight dim,
+        -- and highlight borders are strictly clipped inside the rounded macOS screen frame and never bleed
+        -- onto the outer wallpaper or distort the frame border/shadow.
+        local fm_cutout = comp:FindTool("SilenceCut_FM_Cutout")
+        local fm_fg_in = fm_cutout and fm_cutout:FindMainInput(2) or nil
+        local target_downstream_in = fm_fg_in or m_out_in
+        if not target_downstream_in then
+          error("No downstream input found for Screen Focus in Fusion comp")
+        end
+
+        local upstream_out = target_downstream_in:GetConnectedOutput()
+        if not upstream_out and fm_fg_in then
+          local fm_inner = comp:FindTool("SilenceCut_FM_InnerXF")
+          if fm_inner then upstream_out = fm_inner:FindMainOutput(1) end
+        end
         if not upstream_out then upstream_out = media_in:FindMainOutput(1) end
         local current_out = upstream_out
+
+        -- Match DimBG & BorderBG pixel dimensions to the exact upstream image (e.g. cropped OBS region
+        -- or native 2940x1912 Retina screenshot) so spotlight dimming covers 100% of the screen edge-to-edge.
+        local sf_w, sf_h = tl_width, tl_height
+        local scrop = comp:FindTool("SilenceCut_FM_SourceCrop")
+        local resolved_sf_dim = false
+        if scrop then
+          local ok_cw, cw = pcall(function() return scrop:GetInput("XSize") end)
+          local ok_ch, ch = pcall(function() return scrop:GetInput("YSize") end)
+          if ok_cw and ok_ch and tonumber(cw) and tonumber(ch) and tonumber(cw) > 0 and tonumber(ch) > 0 then
+            sf_w = math.floor(tonumber(cw) + 0.5)
+            sf_h = math.floor(tonumber(ch) + 0.5)
+            resolved_sf_dim = true
+          end
+        end
+        if not resolved_sf_dim then
+          local mpi = item:GetMediaPoolItem()
+          local props = mpi and mpi:GetClipProperty() or nil
+          if type(props) == "table" and props["Resolution"] then
+            local rw, rh = tostring(props["Resolution"]):match("(%d+)%s*[xX×]%s*(%d+)")
+            local nw, nh = tonumber(rw), tonumber(rh)
+            if nw and nh and nw > 0 and nh > 0 then
+              sf_w, sf_h = math.floor(nw), math.floor(nh)
+              resolved_sf_dim = true
+            end
+          end
+        end
+        if not resolved_sf_dim then
+          local ok_ma, mattrs = pcall(function() return media_in:GetAttrs() end)
+          if ok_ma and type(mattrs) == "table" then
+            local nw = tonumber(mattrs.TOOLI_ImageWidth)
+            local nh = tonumber(mattrs.TOOLI_ImageHeight)
+            if nw and nh and nw > 0 and nh > 0 then
+              sf_w, sf_h = math.floor(nw), math.floor(nh)
+            end
+          end
+        end
 
         local has_spotlight = (payload.hasSpotlight == true) or (payload.hasSpotlight == nil and emphasis_mode == "spotlight_dim")
         local has_highlight = (payload.hasHighlight == true) or (payload.hasHighlight == nil and emphasis_mode == "highlight_box")
@@ -7668,8 +7722,8 @@ local function handle_apply_screen_focus(payload)
 
             pcall(function() dim_bg:SetInput("UseFrameFormatSettings", 0) end)
             pcall(function() dim_bg:SetInput("Depth", 4) end)
-            pcall(function() dim_bg:SetInput("Width", tl_width) end)
-            pcall(function() dim_bg:SetInput("Height", tl_height) end)
+            pcall(function() dim_bg:SetInput("Width", sf_w) end)
+            pcall(function() dim_bg:SetInput("Height", sf_h) end)
             pcall(function() dim_bg:SetInput("TopLeftRed", 0.0) end)
             pcall(function() dim_bg:SetInput("TopLeftGreen", 0.0) end)
             pcall(function() dim_bg:SetInput("TopLeftBlue", 0.0) end)
@@ -7714,8 +7768,8 @@ local function handle_apply_screen_focus(payload)
 
             pcall(function() b_bg:SetInput("UseFrameFormatSettings", 0) end)
             pcall(function() b_bg:SetInput("Depth", 4) end)
-            pcall(function() b_bg:SetInput("Width", tl_width) end)
-            pcall(function() b_bg:SetInput("Height", tl_height) end)
+            pcall(function() b_bg:SetInput("Width", sf_w) end)
+            pcall(function() b_bg:SetInput("Height", sf_h) end)
             pcall(function() b_bg:SetInput("TopLeftRed", tonumber(highlight_rgb[1]) or 0.96) end)
             pcall(function() b_bg:SetInput("TopLeftGreen", tonumber(highlight_rgb[2]) or 0.62) end)
             pcall(function() b_bg:SetInput("TopLeftBlue", tonumber(highlight_rgb[3]) or 0.04) end)
@@ -7780,7 +7834,7 @@ local function handle_apply_screen_focus(payload)
           end
         end
 
-        m_out_in:ConnectTo(final_out)
+        target_downstream_in:ConnectTo(final_out)
       end)
       pcall(function() comp:Unlock() end)
 
