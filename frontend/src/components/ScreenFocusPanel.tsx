@@ -1328,15 +1328,20 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
               {/* SVG Path Line + Draggable Waypoint Handles (Edit Mode) */}
               {!isLiveZoomRendered && (
                 <>
-                  <svg className="pointer-events-none absolute inset-0 h-full w-full">
+                  <svg
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="pointer-events-none absolute inset-0 h-full w-full"
+                  >
                     {params.waypoints.length > 1 && (
                       <polyline
                         fill="none"
                         stroke="#F59E0B"
                         strokeWidth="2"
                         strokeDasharray="5 4"
+                        vectorEffect="non-scaling-stroke"
                         points={params.waypoints
-                          .map((wp) => `${wp.x * 100}%,${wp.y * 100}%`)
+                          .map((wp) => `${(wp.x * 100).toFixed(2)},${(wp.y * 100).toFixed(2)}`)
                           .join(" ")}
                       />
                     )}
