@@ -403,6 +403,7 @@ def build_screen_focus_keyframes(
         pan_span = max(0.0, last_t - pan_start_sec) if len(timed_wps) > 1 else 0.0
         return {
             "total_frames": final_frame,
+            "zoom_in_start_sec": round(zoom_in_start_sec, 4),
             "zoom_in_sec": round(zoom_in_dur, 4),
             "pan_start_sec": round(pan_start_sec, 4),
             "pan_sec": round(pan_span, 4),
@@ -455,6 +456,7 @@ def build_screen_focus_keyframes(
 
     return {
         "total_frames": out_frame,
+        "zoom_in_start_sec": 0.0,
         "zoom_in_sec": round(t_zoom_in, 4),
         "pan_start_sec": round(pan_start_sec, 4),
         "pan_sec": round(t_pan_total, 4),
@@ -574,6 +576,9 @@ def ensure_screen_focus_sfx_files(
     total_duration_sec: float,
     volume_db: float = -6.0,
     muted: bool = False,
+    zoom_in_start_sec: float | None = None,
+    pan_start_sec: float | None = None,
+    zoom_out_start_sec: float | None = None,
 ) -> list[dict[str, Any]]:
     """Generate/reuse synced 48kHz stereo SFX WAV files and return timeline cue dicts."""
     if muted or preset_id == "none":
@@ -583,14 +588,19 @@ def ensure_screen_focus_sfx_files(
     vol_tag = f"{int(round(volume_db))}db".replace("-", "m")
 
     cues: list[dict[str, Any]] = []
-    # 1. Zoom In SFX at offset 0.0
+    # 1. Zoom In SFX synced to actual zoom-in start timestamp
     in_dur = _clamp(zoom_in_sec, 0.28, 0.95)
+    in_offset = (
+        _clamp(zoom_in_start_sec, 0.0, max(0.0, total_duration_sec - in_dur))
+        if zoom_in_start_sec is not None
+        else 0.0
+    )
     in_path = sfx_dir / f"sf_{preset_id}_zoom_in_{vol_tag}.wav"
     _synthesize_whoosh_wav(in_path, preset_id=preset_id, phase="zoom_in", duration_sec=in_dur, volume_db=volume_db)
     cues.append(
         {
             "phase": "zoom_in",
-            "offset_sec": 0.0,
+            "offset_sec": round(in_offset, 4),
             "duration_sec": round(in_dur, 4),
             "file_path": str(in_path),
             "volume_db": float(volume_db),
@@ -600,7 +610,11 @@ def ensure_screen_focus_sfx_files(
     # 2. Pan Glide SFX synced right when pan starts
     if pan_sec >= 0.25:
         pan_dur = _clamp(min(pan_sec, 1.1), 0.30, 1.1)
-        pan_offset = max(0.15, zoom_in_sec * 0.95)
+        pan_offset = (
+            _clamp(pan_start_sec, 0.0, max(0.0, total_duration_sec - pan_dur))
+            if pan_start_sec is not None
+            else max(0.15, zoom_in_sec * 0.95)
+        )
         pan_path = sfx_dir / f"sf_{preset_id}_pan_{vol_tag}.wav"
         _synthesize_whoosh_wav(pan_path, preset_id=preset_id, phase="pan", duration_sec=pan_dur, volume_db=volume_db - 2.0)
         cues.append(
@@ -613,9 +627,13 @@ def ensure_screen_focus_sfx_files(
             }
         )
 
-    # 3. Zoom Out SFX synced to final zoom-out
+    # 3. Zoom Out SFX synced to actual zoom-out start timestamp
     out_dur = _clamp(zoom_out_sec, 0.28, 0.95)
-    out_offset = max(0.2, total_duration_sec - out_dur)
+    out_offset = (
+        _clamp(zoom_out_start_sec, 0.0, max(0.0, total_duration_sec - out_dur))
+        if zoom_out_start_sec is not None
+        else max(0.2, total_duration_sec - out_dur)
+    )
     out_path = sfx_dir / f"sf_{preset_id}_zoom_out_{vol_tag}.wav"
     _synthesize_whoosh_wav(out_path, preset_id=preset_id, phase="zoom_out", duration_sec=out_dur, volume_db=volume_db)
     cues.append(
