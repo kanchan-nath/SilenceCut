@@ -3920,6 +3920,23 @@ local function handle_apply_frame_mask(payload)
           else
             if m_in then upstream_out = m_in:GetConnectedOutput() end
           end
+
+          -- Golden topology invariant with Screen Focus:
+          -- MediaIn1 -> [FM_SourceCrop] -> FM_InnerXF -> [SilenceCut_SF_*] -> FM_Cutout -> [FM_Border] -> FM_PlaceXF -> [FM_Shadow] -> [DynamicZoom] -> MediaOut1.
+          -- If Screen Focus already exists on this clip, unwrap its upstream so FM_SourceCrop/FM_InnerXF sit before SF_* and FM_Cutout clips SF_* inside the macOS screen box.
+          local existing_sf_first = comp:FindTool("SilenceCut_SF_DimMerge")
+            or comp:FindTool("SilenceCut_SF_BorderMerge")
+            or comp:FindTool("SilenceCut_SF_ZoomXF")
+          local existing_sf_tail = comp:FindTool("SilenceCut_SF_RangeMix")
+            or comp:FindTool("SilenceCut_SF_ZoomXF")
+            or comp:FindTool("SilenceCut_SF_BorderMerge")
+            or comp:FindTool("SilenceCut_SF_DimMerge")
+          if existing_sf_first and existing_sf_tail then
+            local sf_in = existing_sf_first:FindMainInput(1)
+            local sf_up = sf_in and sf_in:GetConnectedOutput() or nil
+            if sf_up then upstream_out = sf_up end
+          end
+
           if not upstream_out then
             local media_in = comp:FindTool("MediaIn1") or _find_fusion_tool_by_id(comp, "MediaIn")
             if media_in then upstream_out = media_in:FindMainOutput(1) end
