@@ -1153,19 +1153,20 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
               </div>
             </div>
 
-            {/* Interactive Preview Stage */}
-            <div
-              ref={stageRef}
-              onPointerMove={handleStagePointerMove}
-              onPointerUp={handleStagePointerUp}
-              onClick={(e) => {
-                if (!isLiveZoomRendered && draggingWpIdx === null && !boxDrag) {
-                  moveWaypointToEvent(activeWpIdx, e as unknown as React.PointerEvent);
-                }
-              }}
-              style={{ aspectRatio: `${tlW} / ${tlH}` }}
-              className="relative w-full select-none overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 cursor-crosshair"
-            >
+            {/* Interactive Preview Stage — sized 1:1 to loaded media aspect so zero black pillarbox bars shift coordinates */}
+            <div className="flex w-full justify-center rounded-lg border border-zinc-800/70 bg-zinc-950/60">
+              <div
+                ref={stageRef}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerUp}
+                onClick={(e) => {
+                  if (!isLiveZoomRendered && draggingWpIdx === null && !boxDrag) {
+                    moveWaypointToEvent(activeWpIdx, e as unknown as React.PointerEvent);
+                  }
+                }}
+                style={{ aspectRatio: `${stageW} / ${stageH}`, maxHeight: "520px" }}
+                className="relative w-full max-w-full select-none overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 cursor-crosshair"
+              >
               {/* Animated Camera Layer */}
               <div
                 style={{
@@ -1188,20 +1189,32 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
                       if (Number.isFinite(d) && d > 0) {
                         setVideoDuration(Number(d.toFixed(2)));
                       }
+                      const vw = e.currentTarget.videoWidth;
+                      const vh = e.currentTarget.videoHeight;
+                      if (vw > 0 && vh > 0) {
+                        setStageMediaDims({ w: vw, h: vh });
+                      }
                       e.currentTarget.playbackRate = playbackRate;
                     }}
                     onTimeUpdate={(e) => setVideoCurrentTime(e.currentTarget.currentTime)}
                     onEnded={() => {
                       if (!loopVideo) setVideoPlaying(false);
                     }}
-                    className="pointer-events-none h-full w-full object-contain"
+                    className="pointer-events-none h-full w-full"
                   />
                 ) : previewUrl ? (
                   <img
                     src={previewUrl}
                     alt="Screen Focus Target"
                     draggable={false}
-                    className="pointer-events-none h-full w-full object-contain"
+                    onLoad={(e) => {
+                      const nw = e.currentTarget.naturalWidth;
+                      const nh = e.currentTarget.naturalHeight;
+                      if (nw > 0 && nh > 0) {
+                        setStageMediaDims({ w: nw, h: nh });
+                      }
+                    }}
+                    className="pointer-events-none h-full w-full"
                   />
                 ) : (
                   <div
