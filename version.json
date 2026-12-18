@@ -1,5 +1,5 @@
 {
-  "version": "2.5.9",
-  "updated_at": "2026-12-17",
-  "summary": "Global Custom Workflows Studio with 2-way Timeline/Workflow toggle across all 20 features, dual-level Mark In/Out & Entire Track scope controls, Retry from Step N, reverse-order Undo/Redo/Remove recovery, and 0.00s Pop-Out support in Frame & Mask"
+  "version": "2.5.10",
+  "updated_at": "2026-12-18",
+  "summary": "Fixed Fusion screen-recording blur across Frame & Mask, Screen Focus, Dynamic Zoom, and Image Anim: numeric FilterMethod=8 (Lanczos) replacing silently ignored string, even-parity source crop alignment, and single-pass static Frame & Mask scaling"
 }
