@@ -2287,6 +2287,17 @@ local function _find_fusion_tool_by_id(comp, reg_id)
   return nil
 end
 
+-- DaVinci Resolve Fusion Transform/Merge FilterMethod is a 0-indexed integer ComboControl:
+-- 0=Nearest Neighbor, 1=Box, 2=Linear (default, soft), 3=Quadratic, 4=Cubic, 5=Catmull-Rom,
+-- 6=Gaussian, 7=Mitchell, 8=Lanczos (sharpest for UI/text), 9=Sinc, 10=Bessel.
+-- Passing the string "Lanczos" fails silently inside pcall and leaves nodes on blurry Linear (2).
+local FUSION_FILTER_LANCZOS = 8
+
+local function _set_lanczos_filter(tool)
+  if not tool then return end
+  pcall(function() tool:SetInput("FilterMethod", FUSION_FILTER_LANCZOS) end)
+end
+
 local _ensure_active_fusion_comp
 local _get_best_fusion_comp
 local _commit_fusion_comp
@@ -2673,7 +2684,7 @@ local function handle_apply_dynamic_zoom(payload)
           local effective_edge_mode = has_fm_in_comp and 0 or edge_mode
           pcall(function() xf:SetInput("Center", { 0.5, 0.5 }) end)
           pcall(function() xf:SetInput("Pivot", { center_x, center_y }) end)
-          pcall(function() xf:SetInput("FilterMethod", "Lanczos") end)
+          _set_lanczos_filter(xf)
           pcall(function() xf:SetInput("UseSizeAndAspect", 1) end)
           pcall(function() xf:SetInput("Edges", effective_edge_mode) end)
         end)
@@ -3979,8 +3990,26 @@ local function handle_apply_frame_mask(payload)
             local ch_frac = math.max(0.05, 1.0 - src_crop_t - src_crop_b)
             local x_off = math.max(0, math.floor(src_crop_l * eff_w + 0.5))
             local y_off = math.max(0, math.floor(src_crop_b * eff_h + 0.5))
+            -- Snap offsets to even pixels (preserves 4:2:0 chroma alignment) and match timeline parity
+            -- so centering on ClearBG never introduces a 0.5-pixel subpixel blur across UI text.
+            if eff_w >= 32 and (x_off % 2 ~= 0) then x_off = math.max(0, x_off - 1) end
+            if eff_h >= 32 and (y_off % 2 ~= 0) then y_off = math.max(0, y_off - 1) end
             local crop_w = math.max(16, math.min(eff_w - x_off, math.floor(cw_frac * eff_w + 0.5)))
             local crop_h = math.max(16, math.min(eff_h - y_off, math.floor(ch_frac * eff_h + 0.5)))
+            if crop_w % 2 ~= tl_width % 2 then
+              if x_off + crop_w + 1 <= eff_w then
+                crop_w = crop_w + 1
+              elseif crop_w > 16 then
+                crop_w = crop_w - 1
+              end
+            end
+            if crop_h % 2 ~= tl_height % 2 then
+              if y_off + crop_h + 1 <= eff_h then
+                crop_h = crop_h + 1
+              elseif crop_h > 16 then
+                crop_h = crop_h - 1
+              end
+            end
 
             local scrop = comp:AddTool("Crop", -32768, -32768)
             if not scrop then error("Failed to add SilenceCut_FM_SourceCrop") end
@@ -4005,7 +4034,7 @@ local function handle_apply_frame_mask(payload)
           pcall(function() inner_xf:SetInput("Center", { inner_cx, inner_cy }) end)
           pcall(function() inner_xf:SetInput("Size", inner_zoom) end)
           pcall(function() inner_xf:SetInput("Edges", 0) end)
-          pcall(function() inner_xf:SetInput("FilterMethod", "Lanczos") end)
+          _set_lanczos_filter(inner_xf)
 
           -- Auto-fit RectangleMask & Merge scale to the cropped/source pixel dimensions so
           -- Fusion Merge scales the cropped screen cleanly into the timeline canvas and
@@ -4041,21 +4070,34 @@ local function handle_apply_frame_mask(payload)
             end
           end
 
+          -- When Pop-In/Pop-Out animation is disabled, fold outer_scale & placement directly into
+          -- SilenceCut_FM_Cutout and keep SilenceCut_FM_PlaceXF at exact identity (1.0x @ 0.5, 0.5).
+          -- This eliminates the second resampling pass caused by Merge(EffectMask) breaking concatenation.
+          local is_static_placement = not (anim_enabled and anim_style ~= "none" and (active_end - active_start) >= 6)
+          local cutout_cx = is_static_placement and place_cx or 0.5
+          local cutout_cy = is_static_placement and place_cy or 0.5
+          local cutout_scale = is_static_placement and (fit_merge_scale * outer_scale) or fit_merge_scale
+          local shape_w = is_static_placement and (eff_mask_w * outer_scale) or eff_mask_w
+          local shape_h = is_static_placement and (eff_mask_h * outer_scale) or eff_mask_h
+          local shape_soft = is_static_placement and (soft_edge * outer_scale) or soft_edge
+          local border_w_eff = is_static_placement and (border_w * outer_scale) or border_w
+          local border_soft_eff = is_static_placement and (0.0008 * outer_scale) or 0.0008
+
           -- 2. Shape Mask (RectangleMask with CornerRadius or EllipseMask)
           local shape = comp:AddTool(mask_tool_id, -32768, -32768)
           if not shape then error("Failed to add " .. mask_tool_id) end
           pcall(function() shape:SetAttrs({ TOOLS_Name = "SilenceCut_FM_Shape" }) end)
-          pcall(function() shape:SetInput("Center", { 0.5, 0.5 }) end)
-          pcall(function() shape:SetInput("Width", eff_mask_w) end)
-          pcall(function() shape:SetInput("Height", eff_mask_h) end)
+          pcall(function() shape:SetInput("Center", { cutout_cx, cutout_cy }) end)
+          pcall(function() shape:SetInput("Width", shape_w) end)
+          pcall(function() shape:SetInput("Height", shape_h) end)
           if mask_tool_id == "RectangleMask" then
             pcall(function() shape:SetInput("CornerRadius", corner_r) end)
           end
-          pcall(function() shape:SetInput("SoftEdge", soft_edge) end)
+          pcall(function() shape:SetInput("SoftEdge", shape_soft) end)
           pcall(function() shape:SetInput("Solid", 1) end)
 
           -- 3. Transparent 32-bit float canvas pinned to exact timeline resolution + masked Merge cutout
-          -- (Depth=4 preserves full 10-bit/float color fidelity; Lanczos prevents scaling softness)
+          -- (Depth=4 preserves full 10-bit/float color fidelity; numeric Lanczos=8 prevents scaling softness)
           local clear_bg = comp:AddTool("Background", -32768, -32768)
           if not clear_bg then error("Failed to add SilenceCut_FM_ClearBG") end
           pcall(function() clear_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_ClearBG" }) end)
@@ -4085,9 +4127,12 @@ local function handle_apply_frame_mask(payload)
           else
             cutout:FindMainInput(2):ConnectTo(inner_xf:FindMainOutput(1))
           end
-          pcall(function() cutout:SetInput("FilterMethod", "Lanczos") end)
-          if math.abs(fit_merge_scale - 1.0) > 0.0005 then
-            pcall(function() cutout:SetInput("Size", fit_merge_scale) end)
+          _set_lanczos_filter(cutout)
+          if is_static_placement then
+            pcall(function() cutout:SetInput("Center", { cutout_cx, cutout_cy }) end)
+          end
+          if math.abs(cutout_scale - 1.0) > 0.0005 then
+            pcall(function() cutout:SetInput("Size", cutout_scale) end)
           end
           local cutout_mask_in = _find_tool_input(cutout, "EffectMask")
           if cutout_mask_in then
@@ -4106,15 +4151,15 @@ local function handle_apply_frame_mask(payload)
               pcall(function() border_bg:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderBG" }) end)
               pcall(function() b_merge:SetAttrs({ TOOLS_Name = "SilenceCut_FM_BorderMerge" }) end)
 
-              pcall(function() b_shape:SetInput("Center", { 0.5, 0.5 }) end)
-              pcall(function() b_shape:SetInput("Width", eff_mask_w) end)
-              pcall(function() b_shape:SetInput("Height", eff_mask_h) end)
+              pcall(function() b_shape:SetInput("Center", { cutout_cx, cutout_cy }) end)
+              pcall(function() b_shape:SetInput("Width", shape_w) end)
+              pcall(function() b_shape:SetInput("Height", shape_h) end)
               if mask_tool_id == "RectangleMask" then
                 pcall(function() b_shape:SetInput("CornerRadius", corner_r) end)
               end
               pcall(function() b_shape:SetInput("Solid", 0) end)
-              pcall(function() b_shape:SetInput("BorderWidth", border_w) end)
-              pcall(function() b_shape:SetInput("SoftEdge", 0.0008) end)
+              pcall(function() b_shape:SetInput("BorderWidth", border_w_eff) end)
+              pcall(function() b_shape:SetInput("SoftEdge", border_soft_eff) end)
 
               pcall(function() border_bg:SetInput("UseFrameFormatSettings", 0) end)
               pcall(function() border_bg:SetInput("Depth", 4) end)
@@ -4127,6 +4172,7 @@ local function handle_apply_frame_mask(payload)
 
               b_merge:FindMainInput(1):ConnectTo(current_out)
               b_merge:FindMainInput(2):ConnectTo(border_bg:FindMainOutput(1))
+              _set_lanczos_filter(b_merge)
               local bm_mask = _find_tool_input(b_merge, "EffectMask")
               if bm_mask then bm_mask:ConnectTo(b_shape:FindMainOutput(1)) end
               current_out = b_merge:FindMainOutput(1)
@@ -4138,12 +4184,17 @@ local function handle_apply_frame_mask(payload)
           if not place_xf then error("Failed to add SilenceCut_FM_PlaceXF") end
           pcall(function() place_xf:SetAttrs({ TOOLS_Name = "SilenceCut_FM_PlaceXF" }) end)
           place_xf:FindMainInput(1):ConnectTo(current_out)
-          pcall(function() place_xf:SetInput("Center", { place_cx, place_cy }) end)
-          pcall(function() place_xf:SetInput("Size", outer_scale) end)
+          if is_static_placement then
+            pcall(function() place_xf:SetInput("Center", { 0.5, 0.5 }) end)
+            pcall(function() place_xf:SetInput("Size", 1.0) end)
+          else
+            pcall(function() place_xf:SetInput("Center", { place_cx, place_cy }) end)
+            pcall(function() place_xf:SetInput("Size", outer_scale) end)
+          end
           pcall(function() place_xf:SetInput("Edges", 0) end)
-          pcall(function() place_xf:SetInput("FilterMethod", "Lanczos") end)
+          _set_lanczos_filter(place_xf)
 
-          if anim_enabled and anim_style ~= "none" and (active_end - active_start) >= 6 then
+          if not is_static_placement then
             local in_f = math.max(2, math.floor(pop_in_sec * tl_fps + 0.5))
             local out_f = math.max(2, math.floor(pop_out_sec * tl_fps + 0.5))
             local span = active_end - active_start
@@ -6628,6 +6679,7 @@ local function handle_apply_image_anim(payload)
 
         cmerge:FindMainInput(1):ConnectTo(cbg:FindMainOutput(1))
         cmerge:FindMainInput(2):ConnectTo(current_out)
+        _set_lanczos_filter(cmerge)
         local cm_in = _find_tool_input(cmerge, "EffectMask")
         if cm_in then cm_in:ConnectTo(cmask:FindMainOutput(1)) end
         current_out = cmerge:FindMainOutput(1)
@@ -6642,7 +6694,7 @@ local function handle_apply_image_anim(payload)
 
     pcall(function() xf:SetInput("Edges", 0) end)
     pcall(function() xf:SetInput("Pivot", { 0.5, 0.5 }) end)
-    pcall(function() xf:SetInput("FilterMethod", "Lanczos") end)
+    _set_lanczos_filter(xf)
 
     local use_aspect = (anim.use_size_and_aspect ~= false)
     pcall(function() xf:SetInput("UseSizeAndAspect", use_aspect and 1 or 0) end)
@@ -7787,7 +7839,7 @@ local function handle_apply_screen_focus(payload)
 
             dim_merge:FindMainInput(1):ConnectTo(current_out)
             dim_merge:FindMainInput(2):ConnectTo(dim_bg:FindMainOutput(1))
-            pcall(function() dim_merge:SetInput("FilterMethod", "Lanczos") end)
+            _set_lanczos_filter(dim_merge)
             local dm_mask = _find_tool_input(dim_merge, "EffectMask")
             if dm_mask then dm_mask:ConnectTo(spot_mask:FindMainOutput(1)) end
             current_out = dim_merge:FindMainOutput(1)
@@ -7834,7 +7886,7 @@ local function handle_apply_screen_focus(payload)
 
             b_merge:FindMainInput(1):ConnectTo(current_out)
             b_merge:FindMainInput(2):ConnectTo(b_bg:FindMainOutput(1))
-            pcall(function() b_merge:SetInput("FilterMethod", "Lanczos") end)
+            _set_lanczos_filter(b_merge)
             local bm_mask = _find_tool_input(b_merge, "EffectMask")
             if bm_mask then bm_mask:ConnectTo(b_mask:FindMainOutput(1)) end
             current_out = b_merge:FindMainOutput(1)
@@ -7847,7 +7899,7 @@ local function handle_apply_screen_focus(payload)
         zoom_xf:FindMainInput(1):ConnectTo(current_out)
         pcall(function() zoom_xf:SetInput("Pivot", { 0.5, 0.5 }) end)
         pcall(function() zoom_xf:SetInput("Edges", 0) end)
-        pcall(function() zoom_xf:SetInput("FilterMethod", "Lanczos") end)
+        _set_lanczos_filter(zoom_xf)
         _set_smooth_spline_keyframes(comp, zoom_xf, "Size", kfs.size_keyframes, active_start)
         _set_smooth_xy_keyframes(comp, zoom_xf, "Center", kfs.center_keyframes, active_start)
 
