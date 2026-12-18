@@ -255,7 +255,10 @@ def test_lua_screen_focus_handlers_quality_and_persistence() -> None:
     sf_start = lua_src.index("local function handle_apply_screen_focus")
     sf_end = lua_src.index("local function handle_remove_screen_focus", sf_start)
     sf_block = lua_src[sf_start:sf_end]
-    assert 'SetInput("FilterMethod", "Lanczos")' in sf_block
+    assert "_set_lanczos_filter(dim_merge)" in sf_block
+    assert "_set_lanczos_filter(b_merge)" in sf_block
+    assert "_set_lanczos_filter(zoom_xf)" in sf_block
+    assert 'SetInput("FilterMethod", "Lanczos")' not in sf_block
     assert 'SetInput("Depth", 4)' in sf_block
     assert "_commit_fusion_comp(" in sf_block
     assert "SilenceCut_SF_ZoomXF" in sf_block
