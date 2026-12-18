@@ -358,9 +358,9 @@ def test_wysiwyg_9x16_exact_params_and_lua_edit_transform_neutralization() -> No
     assert "local function _reset_edit_transform(item)" in lua_src
     assert "local function _set_edit_transform(item, tf)" in lua_src
     assert '"SilenceCut.FM.OrigEditTransform"' in lua_src
-    # Verify Fusion Merge scales native or cropped recordings into timeline canvas
+    # Verify Fusion Merge scales native or cropped recordings into timeline canvas (single-pass for static presets)
     assert "fit_merge_scale = math.min(tl_width / eff_w, tl_height / eff_h)" in lua_src
-    assert 'cutout:SetInput("Size", fit_merge_scale)' in lua_src
+    assert 'cutout:SetInput("Size", cutout_scale)' in lua_src
     assert 'clear_bg:SetInput("Width", tl_width)' in lua_src
     assert "local retime_ratio = render_span / math.max(1, clip_len_frames)" in lua_src
     # Verify Source Crop Fusion node, OBS 3840x1080 split-crop aspect guard, and clean undo upstream lookup
@@ -795,7 +795,7 @@ def test_bug1_preview_cache_busting_headers_and_lua_mark_in_out_sync(tmp_path) -
 
 
 def test_bug2_lua_frame_mask_preserves_32bit_depth_and_lanczos_filter() -> None:
-    """Bug 2: Frame & Mask Fusion nodes must use Depth=4 (32-bit float) and FilterMethod='Lanczos'."""
+    """Bug 2: Frame & Mask Fusion nodes must use Depth=4 (32-bit float) and numeric FilterMethod=8 (Lanczos)."""
     from pathlib import Path
 
     lua_path = Path(__file__).resolve().parents[2] / "resolve" / "scripts" / "SilenceCut.lua"
@@ -806,9 +806,11 @@ def test_bug2_lua_frame_mask_preserves_32bit_depth_and_lanczos_filter() -> None:
 
     assert 'clear_bg:SetInput("Depth", 4)' in fm_block
     assert 'border_bg:SetInput("Depth", 4)' in fm_block
-    assert 'inner_xf:SetInput("FilterMethod", "Lanczos")' in fm_block
-    assert 'cutout:SetInput("FilterMethod", "Lanczos")' in fm_block
-    assert 'place_xf:SetInput("FilterMethod", "Lanczos")' in fm_block
+    assert "_set_lanczos_filter(inner_xf)" in fm_block
+    assert "_set_lanczos_filter(cutout)" in fm_block
+    assert "_set_lanczos_filter(b_merge)" in fm_block
+    assert "_set_lanczos_filter(place_xf)" in fm_block
+    assert 'SetInput("FilterMethod", "Lanczos")' not in fm_block
 
 
 
