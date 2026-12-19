@@ -706,13 +706,16 @@ async def _execute_single_step(
 
         req = SpeedApplyRequest(
             speed_factor=float(cfg.get("speed_factor") or 1.25),
+            scope="marked_range" if use_mark else str(cfg.get("scope") or "entire_timeline"),  # type: ignore[arg-type]
+            video_track_index=int(cfg.get("video_track_index") or track_idx or 1),
+            audio_track_index=int(cfg.get("audio_track_index") or 1),
             new_timeline_name=cfg.get("new_timeline_name"),
             use_mark_in_out=use_mark,
             mark_in_sec=mark_in_sec if use_mark else None,
             mark_out_sec=mark_out_sec if use_mark else None,
         )
         res = await apply_speed(req)
-        return "completed", res.message, False, {"timeline_name": res.timeline_name}
+        return "completed", res.message, False, {"timeline_name": res.new_timeline_name}
 
     if step.feature_id == "wallpaper_bg":
         from app.api.wallpaper_routes import apply_wallpaper_bg
