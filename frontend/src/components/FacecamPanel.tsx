@@ -32,6 +32,7 @@ import {
   type ProColorGrade,
 } from "../facecamApi";
 import { ColorWheelControl } from "./ColorWheelControl";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface FacecamPanelProps {
   sourceMode: "resolve_timeline" | "file";
@@ -143,6 +144,40 @@ export function FacecamPanel({
 
   // FaceCam ROI Crop state (non-destructive: analysis & preview only)
   const [cropRegion, setCropRegion] = useState<FacecamCropRegion | null>(null);
+
+  useWorkflowStepBinding("facecam", {
+    getConfig: () => ({
+      source_track: sourceTrack,
+      target_overlay_track: targetOverlayTrack,
+      use_mark_in_out: useMarkInOut,
+      apply_scope: applyScope,
+      overrides,
+      pro_color: proColor,
+      pro_dirty: proDirty,
+      crop_region: cropRegion,
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.source_track === "number") setSourceTrack(cfg.source_track);
+      if (typeof cfg.target_overlay_track === "number") setTargetOverlayTrack(cfg.target_overlay_track);
+      if (typeof cfg.use_mark_in_out === "boolean") setUseMarkInOut(cfg.use_mark_in_out);
+      if (cfg.apply_scope === "entire_track" || cfg.apply_scope === "marked_range") {
+        setApplyScope(cfg.apply_scope);
+      }
+      if (cfg.overrides && typeof cfg.overrides === "object") {
+        setOverrides({ ...DEFAULT_OVERRIDES, ...(cfg.overrides as Partial<FacecamStyleOverrides>) });
+      }
+      if (cfg.pro_color && typeof cfg.pro_color === "object") {
+        setProColor({ ...createNeutralProColorGrade(), ...(cfg.pro_color as Partial<ProColorGrade>) });
+      }
+      if (typeof cfg.pro_dirty === "boolean") setProDirty(cfg.pro_dirty);
+      if (cfg.crop_region === null || (cfg.crop_region && typeof cfg.crop_region === "object")) {
+        setCropRegion(cfg.crop_region as FacecamCropRegion | null);
+      }
+    },
+    getSummary: () =>
+      `Facecam Pro · V${sourceTrack} · ${applyScope === "entire_track" ? "Entire Track" : "Marked"} · ${overrides.preset_id}`,
+    getTrackIndex: () => sourceTrack,
+  });
   const [previewView, setPreviewView] = useState<"split" | "crop">("split");
   const cropStageRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{
