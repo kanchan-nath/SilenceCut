@@ -37,6 +37,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface MarkingsPanelProps {
   fps: number;
@@ -289,6 +290,29 @@ export function MarkingsPanel({
   const [newTimeInput, setNewTimeInput] = useState("0:05.00");
   const [lastRender, setLastRender] = useState<MarkingRenderResponse | null>(null);
   const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
+
+  useWorkflowStepBinding("markings", {
+    getConfig: () => ({
+      settings,
+      video_track: videoTrack,
+      audio_track: audioTrack,
+      placements,
+      range,
+    }),
+    loadConfig: (cfg) => {
+      if (cfg.settings && typeof cfg.settings === "object") {
+        setSettings({ ...DEFAULT_SETTINGS, ...(cfg.settings as Partial<MarkingRenderSettings>) });
+      }
+      if (typeof cfg.video_track === "number") setVideoTrack(cfg.video_track);
+      if (typeof cfg.audio_track === "number") setAudioTrack(cfg.audio_track);
+      if (Array.isArray(cfg.placements)) setPlacements(cfg.placements as MarkingPlacementItem[]);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+    },
+    getSummary: () => `Markings · ${settings.style} · V${videoTrack}/A${audioTrack}`,
+    getTrackIndex: () => videoTrack,
+  });
 
   // Live canvas preview state
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
