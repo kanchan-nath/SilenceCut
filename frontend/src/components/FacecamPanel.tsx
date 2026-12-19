@@ -164,7 +164,7 @@ export function FacecamPanel({
         setApplyScope(cfg.apply_scope);
       }
       if (cfg.overrides && typeof cfg.overrides === "object") {
-        setOverrides({ ...DEFAULT_OVERRIDES, ...(cfg.overrides as Partial<FacecamStyleOverrides>) });
+        setOverrides({ ...DEFAULT_OVERRIDES, ...(cfg.overrides as Partial<FacecamOverrides>) });
       }
       if (cfg.pro_color && typeof cfg.pro_color === "object") {
         setProColor({ ...createNeutralProColorGrade(), ...(cfg.pro_color as Partial<ProColorGrade>) });
