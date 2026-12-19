@@ -127,13 +127,32 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
   const [scope, setScope] = useState<TargetScope>("marked_range");
   const [selectedClipIndices, setSelectedClipIndices] = useState<number[]>([]);
 
+  const workflowHydratedRef = useRef(false);
+
   useWorkflowStepBinding("frame_mask", {
     getConfig: () => ({
       track_index: trackIndex,
+      bg_track_index: bgTrackIndex,
+      include_bg: includeBg,
+      scope,
+      clip_indices: selectedClipIndices,
       params: { ...params },
     }),
     loadConfig: (cfg) => {
+      workflowHydratedRef.current = true;
       if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (typeof cfg.bg_track_index === "number") setBgTrackIndex(cfg.bg_track_index);
+      if (typeof cfg.include_bg === "boolean") setIncludeBg(cfg.include_bg);
+      if (
+        cfg.scope === "marked_range" ||
+        cfg.scope === "selected_clips" ||
+        cfg.scope === "entire_track"
+      ) {
+        setScope(cfg.scope);
+      }
+      if (Array.isArray(cfg.clip_indices)) {
+        setSelectedClipIndices(cfg.clip_indices.filter((n): n is number => typeof n === "number"));
+      }
       if (cfg.params && typeof cfg.params === "object") {
         setParams((prev) => ({ ...prev, ...(cfg.params as Partial<FrameMaskParams>) }));
       }
@@ -246,7 +265,7 @@ export function FrameMaskPanel({ resolveConnected }: FrameMaskPanelProps) {
         lastMarkKeyRef.current = markKey;
 
         const marked = res.clips.filter((c) => c.in_marked_range).map((c) => c.clip_index);
-        if (!silent || markChanged) {
+        if ((!silent || markChanged) && !workflowHydratedRef.current) {
           setSelectedClipIndices(marked.length > 0 ? marked : res.clips.map((c) => c.clip_index));
         }
         if (res.auto_restored_clips && res.auto_restored_clips > 0) {
