@@ -25,6 +25,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface MotionGraphicsPanelProps {
   style: MotionStyle;
@@ -100,6 +101,35 @@ export function MotionGraphicsPanel({
   const [rendered, setRendered] = useState<MotionRenderApplyResponse | null>(null);
   const [selectedClipIdx, setSelectedClipIdx] = useState(0);
   const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
+
+  useWorkflowStepBinding(style, {
+    getConfig: () => ({
+      aspect_ratio: aspectRatio,
+      theme,
+      density,
+      accent_color: accentColor,
+      video_track_index: videoTrackIndex,
+      add_markers: addMarkers,
+      replace_existing: replaceExisting,
+      script_text: scriptText,
+      range,
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.aspect_ratio === "string") setAspectRatio(cfg.aspect_ratio as AspectRatio);
+      if (typeof cfg.theme === "string") setTheme(cfg.theme as MotionTheme);
+      if (typeof cfg.density === "string") setDensity(cfg.density as MotionDensity);
+      if (typeof cfg.accent_color === "string") setAccentColor(cfg.accent_color);
+      if (typeof cfg.video_track_index === "number") setVideoTrackIndex(cfg.video_track_index);
+      if (typeof cfg.add_markers === "boolean") setAddMarkers(cfg.add_markers);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+      if (typeof cfg.script_text === "string") setScriptText(cfg.script_text);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+    },
+    getSummary: () => `${meta.title} · ${aspectRatio} · ${theme} · ${density} · V${videoTrackIndex}`,
+    getTrackIndex: () => videoTrackIndex,
+  });
 
   const captionWords = useMemo(
     () =>
