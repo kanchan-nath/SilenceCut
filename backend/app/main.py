@@ -27,6 +27,7 @@ from app.api.sfx_routes import router as sfx_router
 from app.api.speed_routes import router as speed_router
 from app.api.transitions_routes import router as transitions_router
 from app.api.voice_routes import router as voice_router
+from app.api.wallpaper_routes import router as wallpaper_router
 from app.api.workflow_routes import router as workflow_router
 from app.bridge.routes import router as bridge_router
 from app.core.ffmpeg_io import cleanup_stale_temp_dirs
@@ -67,6 +68,7 @@ app.include_router(frame_mask_router)
 app.include_router(screen_focus_router)
 app.include_router(image_anim_router)
 app.include_router(auto_images_router)
+app.include_router(wallpaper_router)
 app.include_router(workflow_router)
 app.include_router(bridge_router)
 
