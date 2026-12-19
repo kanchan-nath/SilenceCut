@@ -227,19 +227,28 @@ export function ImageAnimPanel({
   const [undoAvailable, setUndoAvailable] = useState(false);
   const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
 
+  const workflowHydratedRef = useRef(false);
+
   useWorkflowStepBinding("image_anim", {
     getConfig: () => ({
+      mode,
       track_index: batchTrackIndex,
       preset_ids: mode === "batch" && batchPresetIds.length > 0 ? batchPresetIds : [params.preset_id],
       params: { ...params },
+      range: { ...range },
     }),
     loadConfig: (cfg) => {
+      workflowHydratedRef.current = true;
+      if (cfg.mode === "single" || cfg.mode === "batch") setMode(cfg.mode);
       if (typeof cfg.track_index === "number") setBatchTrackIndex(cfg.track_index);
       if (Array.isArray(cfg.preset_ids) && cfg.preset_ids.length > 0) {
         setBatchPresetIds(cfg.preset_ids as ImageAnimPresetId[]);
       }
       if (cfg.params && typeof cfg.params === "object") {
         setParams((prev) => ({ ...prev, ...(cfg.params as Partial<ImageAnimParams>) }));
+      }
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange((prev) => ({ ...prev, ...(cfg.range as Partial<MarkInOutState>) }));
       }
     },
     getSummary: () =>
@@ -371,17 +380,19 @@ export function ImageAnimPanel({
           }
         }
         // Smart default for batch track: highest video track > 1 with clips, or active clip track
-        const overlayTracks = nextCtx.clips
-          .map((c) => c.track_index)
-          .filter((t) => t >= 2);
-        if (overlayTracks.length > 0) {
-          const highestOverlayTrack = Math.max(...overlayTracks);
-          setBatchTrackIndex((prev) => {
-            const prevHasClips = nextCtx.clips.some((c) => c.track_index === prev);
-            return prevHasClips ? prev : highestOverlayTrack;
-          });
-        } else if (picked) {
-          setBatchTrackIndex(picked.track_index);
+        if (!workflowHydratedRef.current) {
+          const overlayTracks = nextCtx.clips
+            .map((c) => c.track_index)
+            .filter((t) => t >= 2);
+          if (overlayTracks.length > 0) {
+            const highestOverlayTrack = Math.max(...overlayTracks);
+            setBatchTrackIndex((prev) => {
+              const prevHasClips = nextCtx.clips.some((c) => c.track_index === prev);
+              return prevHasClips ? prev : highestOverlayTrack;
+            });
+          } else if (picked) {
+            setBatchTrackIndex(picked.track_index);
+          }
         }
       } catch (err) {
         onError(err instanceof Error ? err.message : String(err));
