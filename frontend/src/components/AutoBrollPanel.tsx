@@ -36,6 +36,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface AutoBrollPanelProps {
   fps: number;
@@ -163,6 +164,39 @@ export function AutoBrollPanel({
 
   // Inline video preview modal
   const [previewVideo, setPreviewVideo] = useState<BrollVideoAsset | null>(null);
+
+  useWorkflowStepBinding("broll", {
+    getConfig: () => ({
+      folder_path: folderPathInput,
+      allow_order_fallback: allowOrderFallback,
+      trim_to_end: trimToEnd,
+      prevent_overlap: preventOverlap,
+      video_track_index: videoTrackIndex,
+      audio_track_index: audioTrackIndex,
+      audio_mode: audioMode,
+      bin_name: binName,
+      add_markers: addMarkers,
+      replace_existing: replaceExisting,
+      range,
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.folder_path === "string") setFolderPathInput(cfg.folder_path);
+      if (typeof cfg.allow_order_fallback === "boolean") setAllowOrderFallback(cfg.allow_order_fallback);
+      if (typeof cfg.trim_to_end === "boolean") setTrimToEnd(cfg.trim_to_end);
+      if (typeof cfg.prevent_overlap === "boolean") setPreventOverlap(cfg.prevent_overlap);
+      if (typeof cfg.video_track_index === "number") setVideoTrackIndex(cfg.video_track_index);
+      if (typeof cfg.audio_track_index === "number") setAudioTrackIndex(cfg.audio_track_index);
+      if (typeof cfg.audio_mode === "string") setAudioMode(cfg.audio_mode as BrollAudioMode);
+      if (typeof cfg.bin_name === "string") setBinName(cfg.bin_name);
+      if (typeof cfg.add_markers === "boolean") setAddMarkers(cfg.add_markers);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+    },
+    getSummary: () => `Auto B-Roll · V${videoTrackIndex} · ${audioMode === "include_sfx" ? `A${audioTrackIndex}` : "muted"}`,
+    getTrackIndex: () => videoTrackIndex,
+  });
 
   // Re-run matcher whenever manifest, videos, options, or manual overrides change
   useEffect(() => {
