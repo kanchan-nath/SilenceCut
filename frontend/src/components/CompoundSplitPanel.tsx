@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Boxes,
@@ -54,7 +54,7 @@ export function CompoundSplitPanel({
 }: CompoundSplitPanelProps) {
   const [context, setContext] = useState<CompoundSplitContextResponse | null>(null);
   const [loadingCtx, setLoadingCtx] = useState(false);
-  const [initialized, setInitialized] = useState(false);
+  const initializedRef = useRef(false);
 
   // Persisted defaults & active config
   const [sourceTrack, setSourceTrack] = useState(2);
@@ -76,7 +76,7 @@ export function CompoundSplitPanel({
     try {
       const res = await fetchCompoundSplitContext();
       setContext(res);
-      if (!initialized) {
+      if (!initializedRef.current) {
         setSourceTrack(res.settings.source_track);
         setTargetTrack(res.settings.target_track);
         setSourceName(res.settings.source_name);
@@ -86,14 +86,14 @@ export function CompoundSplitPanel({
         setWrapSource(res.settings.wrap_source);
         setWrapTarget(res.settings.wrap_target);
         setAppendTimelinePrefix(res.settings.append_timeline_prefix);
-        setInitialized(true);
+        initializedRef.current = true;
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoadingCtx(false);
     }
-  }, [initialized, onError]);
+  }, [onError]);
 
   useEffect(() => {
     void loadContext();
@@ -113,6 +113,7 @@ export function CompoundSplitPanel({
       append_timeline_prefix: appendTimelinePrefix,
     }),
     loadConfig: (cfg) => {
+      initializedRef.current = true;
       if (typeof cfg.source_track === "number") setSourceTrack(cfg.source_track);
       if (typeof cfg.target_track === "number") setTargetTrack(cfg.target_track);
       if (typeof cfg.source_name === "string") setSourceName(cfg.source_name);
