@@ -36,6 +36,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface TransitionsPanelProps {
   fps: number;
@@ -133,6 +134,61 @@ export function TransitionsPanel({
 
   const [lastResult, setLastResult] = useState<TransitionApplyResponse | null>(null);
   const sfxAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useWorkflowStepBinding("transitions", {
+    getConfig: () => ({
+      tier_filter: tierFilter,
+      selected_preset_id: selectedPresetId,
+      source_video_track: sourceVideoTrack,
+      detection_mode: detectionMode,
+      auto_mode: autoMode,
+      min_spacing_sec: minSpacingSec,
+      duration_frames: durationFrames,
+      alignment,
+      overlay_duration_sec: overlayDurationSec,
+      overlay_fps: overlayFps,
+      overlay_res: overlayRes,
+      sfx_style: sfxStyle,
+      sfx_volume_db: sfxVolumeDb,
+      overlay_video_track: overlayVideoTrack,
+      overlay_audio_track: overlayAudioTrack,
+      accent_hex: accentHex,
+      flash_direction: flashDirection,
+      flash_intensity: flashIntensity,
+      flash_softness: flashSoftness,
+      range,
+    }),
+    loadConfig: (cfg) => {
+      if (cfg.tier_filter === "all" || cfg.tier_filter === "overlay" || cfg.tier_filter === "native") {
+        setTierFilter(cfg.tier_filter);
+      }
+      if (typeof cfg.selected_preset_id === "string") setSelectedPresetId(cfg.selected_preset_id as TransitionPresetId);
+      if (typeof cfg.source_video_track === "number") setSourceVideoTrack(cfg.source_video_track);
+      if (typeof cfg.detection_mode === "string") setDetectionMode(cfg.detection_mode as CutDetectionMode);
+      if (typeof cfg.auto_mode === "string") setAutoMode(cfg.auto_mode as TransitionAutoMode);
+      if (typeof cfg.min_spacing_sec === "number") setMinSpacingSec(cfg.min_spacing_sec);
+      if (typeof cfg.duration_frames === "number") setDurationFrames(cfg.duration_frames);
+      if (cfg.alignment === "left" || cfg.alignment === "center" || cfg.alignment === "right") {
+        setAlignment(cfg.alignment);
+      }
+      if (typeof cfg.overlay_duration_sec === "number") setOverlayDurationSec(cfg.overlay_duration_sec);
+      if (typeof cfg.overlay_fps === "number") setOverlayFps(cfg.overlay_fps);
+      if (typeof cfg.overlay_res === "string") setOverlayRes(cfg.overlay_res as TransitionResolution);
+      if (typeof cfg.sfx_style === "string") setSfxStyle(cfg.sfx_style as TransitionSfxId);
+      if (typeof cfg.sfx_volume_db === "number") setSfxVolumeDb(cfg.sfx_volume_db);
+      if (typeof cfg.overlay_video_track === "number") setOverlayVideoTrack(cfg.overlay_video_track);
+      if (typeof cfg.overlay_audio_track === "number") setOverlayAudioTrack(cfg.overlay_audio_track);
+      if (typeof cfg.accent_hex === "string") setAccentHex(cfg.accent_hex);
+      if (typeof cfg.flash_direction === "string") setFlashDirection(cfg.flash_direction as FlashDirection);
+      if (typeof cfg.flash_intensity === "number") setFlashIntensity(cfg.flash_intensity);
+      if (typeof cfg.flash_softness === "number") setFlashSoftness(cfg.flash_softness);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+    },
+    getSummary: () => `Transitions · ${selectedPresetId} · V${sourceVideoTrack}→V${overlayVideoTrack}`,
+    getTrackIndex: () => overlayVideoTrack,
+  });
 
   useEffect(() => {
     fetchTransitionPresets()
