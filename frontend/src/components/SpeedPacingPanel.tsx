@@ -95,17 +95,20 @@ export function SpeedPacingPanel({
   useWorkflowStepBinding("speed", {
     getConfig: () => ({
       speed_factor: speedFactor,
+      scope,
       video_track_index: videoTrack,
       audio_track_index: audioTrack,
       new_timeline_name: customTimelineName.trim() || null,
     }),
     loadConfig: (cfg) => {
       if (typeof cfg.speed_factor === "number") setSpeedFactor(cfg.speed_factor as SpeedFactor);
+      if (cfg.scope === "entire_timeline" || cfg.scope === "marked_range") setScope(cfg.scope);
       if (typeof cfg.video_track_index === "number") setVideoTrack(cfg.video_track_index);
       if (typeof cfg.audio_track_index === "number") setAudioTrack(cfg.audio_track_index);
       if (typeof cfg.new_timeline_name === "string") setCustomTimelineName(cfg.new_timeline_name);
     },
-    getSummary: () => `${speedFactor}× Speed (V${videoTrack} + A${audioTrack})`,
+    getSummary: () =>
+      `${speedFactor}× Speed (V${videoTrack} + A${audioTrack} · ${scope === "marked_range" ? "Mark I/O" : "Entire Timeline"})`,
     getTrackIndex: () => videoTrack,
   });
 
