@@ -269,6 +269,18 @@ WORKFLOW_FEATURE_REGISTRY: list[WorkflowFeatureCatalogItem] = [
         supports_mark_in_out=True,
         default_track_index=2,
     ),
+    WorkflowFeatureCatalogItem(
+        feature_id="wallpaper_bg",
+        step=21,
+        short_title="Wallpaper V1",
+        title="Background Wallpaper (V1)",
+        phase="Visual Base",
+        description="Auto-shift video tracks +1, loop wallpaper video-only on V1 to timeline end, and lock V1.",
+        execution_mode="auto",
+        supports_remove=True,
+        supports_mark_in_out=False,
+        default_track_index=1,
+    ),
 ]
 
 FEATURE_BY_ID: dict[str, WorkflowFeatureCatalogItem] = {
@@ -690,6 +702,30 @@ async def _execute_single_step(
         res = await apply_speed(req)
         return "completed", res.message, False, {"timeline_name": res.timeline_name}
 
+    if step.feature_id == "wallpaper_bg":
+        from app.api.wallpaper_routes import apply_wallpaper_bg
+        from app.core.wallpaper_schemas import WallpaperApplyRequest
+
+        req = WallpaperApplyRequest(
+            clip_name=str(cfg.get("clip_name") or ""),
+            clip_media_id=str(cfg.get("clip_media_id") or ""),
+            smart_shift=bool(cfg.get("smart_shift", True)),
+            lock_v1=bool(cfg.get("lock_v1", True)),
+            save_as_default=False,
+        )
+        res = await apply_wallpaper_bg(req)
+        return (
+            "completed",
+            res.message,
+            True,
+            {
+                "clip_name": res.clip_name,
+                "tiles_placed": res.tiles_placed,
+                "shifted_tracks": res.shifted_tracks,
+                "v1_locked": res.v1_locked,
+            },
+        )
+
     # Interactive / asset-driven features pause cleanly with their saved config pre-loaded
     return (
         "paused_interactive",
@@ -783,6 +819,19 @@ async def _remove_single_step(
             )
         )
         return "completed", res.message, {"track_index": track_idx, "removed_clips": res.removed_clips}
+
+    if step.feature_id == "wallpaper_bg":
+        from app.api.wallpaper_routes import remove_wallpaper_bg
+        from app.core.wallpaper_schemas import WallpaperRemoveRequest
+
+        res = await remove_wallpaper_bg(
+            WallpaperRemoveRequest(
+                unshift_tracks=bool(cfg.get("smart_shift", True)),
+                unlock_v1=True,
+                clip_name=str(cfg.get("clip_name") or ""),
+            )
+        )
+        return "completed", res.message, {"removed_clips": res.removed_clips, "unshifted_tracks": res.unshifted_tracks}
 
     return "skipped", f"{step.label} does not support automated removal (use Resolve Undo).", {}
 
