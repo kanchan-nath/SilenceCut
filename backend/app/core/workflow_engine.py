@@ -281,6 +281,18 @@ WORKFLOW_FEATURE_REGISTRY: list[WorkflowFeatureCatalogItem] = [
         supports_mark_in_out=False,
         default_track_index=1,
     ),
+    WorkflowFeatureCatalogItem(
+        feature_id="compound_split",
+        step=22,
+        short_title="Split & Compound",
+        title="Track Split & Compound (V2 → V3)",
+        phase="Structure",
+        description="Duplicate V2 clips video-only to V3 and wrap each track into named native Compound or Fusion Clips (macOS_screen + facecam).",
+        execution_mode="auto",
+        supports_remove=True,
+        supports_mark_in_out=False,
+        default_track_index=2,
+    ),
 ]
 
 FEATURE_BY_ID: dict[str, WorkflowFeatureCatalogItem] = {
@@ -726,6 +738,36 @@ async def _execute_single_step(
             },
         )
 
+    if step.feature_id == "compound_split":
+        from app.api.compound_split_routes import apply_compound_split
+        from app.core.compound_split_schemas import CompoundSplitApplyRequest
+
+        req = CompoundSplitApplyRequest(
+            source_track=int(cfg.get("source_track") or track_idx or 2),
+            target_track=int(cfg.get("target_track") or 3),
+            source_name=str(cfg.get("source_name") or "macOS_screen"),
+            target_name=str(cfg.get("target_name") or "facecam"),
+            clip_type=str(cfg.get("clip_type") or "compound"),  # type: ignore[arg-type]
+            duplicate_to_target=bool(cfg.get("duplicate_to_target", True)),
+            wrap_source=bool(cfg.get("wrap_source", True)),
+            wrap_target=bool(cfg.get("wrap_target", True)),
+            append_timeline_prefix=bool(cfg.get("append_timeline_prefix", False)),
+            skip_if_already_compound=bool(cfg.get("skip_if_already_compound", True)),
+            save_as_default=False,
+        )
+        res = await apply_compound_split(req)
+        return (
+            "completed",
+            res.message,
+            True,
+            {
+                "duplicated_clips": res.duplicated_clips,
+                "source_compound_name": res.source_compound_name,
+                "target_compound_name": res.target_compound_name,
+                "clip_type": res.clip_type,
+            },
+        )
+
     # Interactive / asset-driven features pause cleanly with their saved config pre-loaded
     return (
         "paused_interactive",
@@ -832,6 +874,18 @@ async def _remove_single_step(
             )
         )
         return "completed", res.message, {"removed_clips": res.removed_clips, "unshifted_tracks": res.unshifted_tracks}
+
+    if step.feature_id == "compound_split":
+        from app.api.compound_split_routes import remove_compound_split
+        from app.core.compound_split_schemas import CompoundSplitRemoveRequest
+
+        res = await remove_compound_split(
+            CompoundSplitRemoveRequest(
+                target_track=int(cfg.get("target_track") or 3),
+                target_name=str(cfg.get("target_name") or ""),
+            )
+        )
+        return "completed", res.message, {"removed_clips": res.removed_clips, "target_track": res.target_track}
 
     return "skipped", f"{step.label} does not support automated removal (use Resolve Undo).", {}
 
