@@ -88,8 +88,10 @@ import {
 import {
   WorkflowCaptureProvider,
   useWorkflowCaptureContext,
+  useWorkflowStepBinding,
   type PausedWorkflowRun,
   type WorkflowCaptureSession,
+  type WorkflowStepBinding,
 } from "./workflowContext";
 import versionMeta from "../../version.json";
 import { applyCorrectedSrtToCues, exportCuesToSrt } from "./srtUtils";
@@ -213,6 +215,17 @@ function WorkflowReaderBridge({
       readerRef.current = null;
     };
   }, [readFeatureConfig, readerRef]);
+  return null;
+}
+
+function WorkflowStepBinder({
+  featureId,
+  binding,
+}: {
+  featureId: string;
+  binding: WorkflowStepBinding;
+}) {
+  useWorkflowStepBinding(featureId, binding);
   return null;
 }
 
@@ -1372,6 +1385,94 @@ ZERO CLOUD COST`;
       {/* Main Content */}
       <WorkflowCaptureProvider captureSession={captureSession} pausedRun={pausedRun}>
         <WorkflowReaderBridge readerRef={readFeatureConfigRef} />
+        <WorkflowStepBinder
+          featureId="silence"
+          binding={{
+            getConfig: () => ({
+              silence_params: silenceParams,
+              silence_range: silenceRange,
+              preserve_outside_range: preserveOutsideRange,
+              close_gaps_video_track: closeGapsVideoTrack,
+              close_gaps_audio_track: closeGapsAudioTrack,
+              new_timeline_name: newTimelineName,
+            }),
+            loadConfig: (cfg) => {
+              if (cfg.silence_params && typeof cfg.silence_params === "object") {
+                setSilenceParams({ ...SHORTS_TIGHT_PARAMS, ...(cfg.silence_params as Partial<SilenceParams>) });
+              }
+              if (cfg.silence_range && typeof cfg.silence_range === "object") {
+                setSilenceRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.silence_range as Partial<MarkInOutState>) });
+              }
+              if (typeof cfg.preserve_outside_range === "boolean") {
+                setPreserveOutsideRange(cfg.preserve_outside_range);
+              }
+              if (typeof cfg.close_gaps_video_track === "number") {
+                setCloseGapsVideoTrack(cfg.close_gaps_video_track);
+              }
+              if (typeof cfg.close_gaps_audio_track === "number") {
+                setCloseGapsAudioTrack(cfg.close_gaps_audio_track);
+              }
+              if (typeof cfg.new_timeline_name === "string") {
+                setNewTimelineName(cfg.new_timeline_name);
+              }
+            },
+            getSummary: () =>
+              `Silence · ${silenceParams.mode} · ${silenceParams.preset} · ${silenceParams.min_silence_ms}ms`,
+            getTrackIndex: () => closeGapsVideoTrack,
+          }}
+        />
+        <WorkflowStepBinder
+          featureId="captions"
+          binding={{
+            getConfig: () => ({
+              caption_mode: captionMode,
+              cool_cloud_srt_mode: coolCloudSrtMode,
+              model_key: modelKey,
+              language,
+              chunking,
+              style,
+              speech_clarity_filter: speechClarityFilter,
+              video_topic: videoTopic,
+              glossary_text: glossaryText,
+              enable_ai_proofread: enableAiProofread,
+              track_index: trackIndex,
+              captions_range: captionsRange,
+              enable_pop_sfx: enablePopSfx,
+              sfx_track_index: sfxTrackIndex,
+              sfx_style: sfxStyle,
+              sfx_volume_db: sfxVolumeDb,
+            }),
+            loadConfig: (cfg) => {
+              if (cfg.caption_mode === "full_asr" || cfg.caption_mode === "selective_srt") {
+                setCaptionMode(cfg.caption_mode);
+              }
+              if (typeof cfg.cool_cloud_srt_mode === "boolean") setCoolCloudSrtMode(cfg.cool_cloud_srt_mode);
+              if (typeof cfg.model_key === "string") setModelKey(cfg.model_key as WhisperModelKey);
+              if (typeof cfg.language === "string") setLanguage(cfg.language);
+              if (cfg.chunking && typeof cfg.chunking === "object") {
+                setChunking({ ...DEFAULT_CHUNKING, ...(cfg.chunking as Partial<ChunkingParams>) });
+              }
+              if (cfg.style && typeof cfg.style === "object") {
+                setStyle({ ...DEFAULT_STYLE, ...(cfg.style as Partial<CaptionStyle>) });
+              }
+              if (typeof cfg.speech_clarity_filter === "boolean") setSpeechClarityFilter(cfg.speech_clarity_filter);
+              if (typeof cfg.video_topic === "string") setVideoTopic(cfg.video_topic);
+              if (typeof cfg.glossary_text === "string") setGlossaryText(cfg.glossary_text);
+              if (typeof cfg.enable_ai_proofread === "boolean") setEnableAiProofread(cfg.enable_ai_proofread);
+              if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+              if (cfg.captions_range && typeof cfg.captions_range === "object") {
+                setCaptionsRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.captions_range as Partial<MarkInOutState>) });
+              }
+              if (typeof cfg.enable_pop_sfx === "boolean") setEnablePopSfx(cfg.enable_pop_sfx);
+              if (typeof cfg.sfx_track_index === "number") setSfxTrackIndex(cfg.sfx_track_index);
+              if (typeof cfg.sfx_style === "string") setSfxStyle(cfg.sfx_style as CaptionSfxStyle);
+              if (typeof cfg.sfx_volume_db === "number") setSfxVolumeDb(cfg.sfx_volume_db);
+            },
+            getSummary: () =>
+              `Captions · ${captionMode === "selective_srt" ? "Selective SRT" : modelKey} · ${style.preset} · V${trackIndex}`,
+            getTrackIndex: () => trackIndex,
+          }}
+        />
         <main className="mx-auto w-full max-w-7xl flex-1 space-y-5 px-5 py-5">
           {/* Stepped Workflow Order (1 → 20) + Source Selector */}
           {!showWorkflowsView && (
