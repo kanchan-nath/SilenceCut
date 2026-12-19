@@ -179,13 +179,28 @@ export function DynamicZoomPanel({
   const [scope, setScope] = useState<DynamicZoomScope>("marked_range");
   const [selectedClipIndices, setSelectedClipIndices] = useState<number[]>([]);
 
+  const workflowHydratedRef = useRef(false);
+
   useWorkflowStepBinding("dynamic_zoom", {
     getConfig: () => ({
       track_index: trackIndex,
+      scope,
+      clip_indices: selectedClipIndices,
       params: { ...params },
     }),
     loadConfig: (cfg) => {
+      workflowHydratedRef.current = true;
       if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (
+        cfg.scope === "marked_range" ||
+        cfg.scope === "selected_clips" ||
+        cfg.scope === "entire_track"
+      ) {
+        setScope(cfg.scope);
+      }
+      if (Array.isArray(cfg.clip_indices)) {
+        setSelectedClipIndices(cfg.clip_indices.filter((n): n is number => typeof n === "number"));
+      }
       if (cfg.params && typeof cfg.params === "object") {
         setParams((prev) => ({ ...prev, ...(cfg.params as Partial<DynamicZoomParams>) }));
       }
@@ -223,6 +238,7 @@ export function DynamicZoomPanel({
     try {
       const ctx = await fetchDynamicZoomContext(trackIndex);
       setContext(ctx);
+      if (workflowHydratedRef.current) return;
       if (ctx.has_mark_in_out) {
         setSelectedClipIndices(
           ctx.clips.filter((c) => c.in_marked_range).map((c) => c.clip_index)
