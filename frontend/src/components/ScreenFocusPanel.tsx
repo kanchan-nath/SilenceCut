@@ -44,6 +44,7 @@ import {
   type SfxPresetId,
   type TimingMode,
 } from "../screenFocusApi";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface ScreenFocusPanelProps {
   resolveConnected: boolean;
@@ -361,6 +362,40 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const workflowHydratedRef = useRef(false);
+
+  useWorkflowStepBinding("screen_focus", {
+    getConfig: () => ({
+      params,
+      source_mode: sourceMode,
+      track_index: trackIndex,
+      audio_track_index: audioTrackIndex,
+      use_mark_in_out: useMarkInOut,
+      duration_sec: durationSec,
+      selected_clip_indices: selectedClipIndices,
+    }),
+    loadConfig: (cfg) => {
+      workflowHydratedRef.current = true;
+      if (cfg.params && typeof cfg.params === "object") {
+        const incoming = cfg.params as Partial<ScreenFocusParams>;
+        setParams({
+          ...DEFAULT_PARAMS,
+          ...incoming,
+          waypoints: Array.isArray(incoming.waypoints) ? incoming.waypoints : DEFAULT_PARAMS.waypoints,
+        });
+      }
+      if (typeof cfg.source_mode === "string") setSourceMode(cfg.source_mode as ScreenFocusSourceMode);
+      if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (typeof cfg.audio_track_index === "number") setAudioTrackIndex(cfg.audio_track_index);
+      if (typeof cfg.use_mark_in_out === "boolean") setUseMarkInOut(cfg.use_mark_in_out);
+      if (typeof cfg.duration_sec === "number") setDurationSec(cfg.duration_sec);
+      if (Array.isArray(cfg.selected_clip_indices)) {
+        setSelectedClipIndices(cfg.selected_clip_indices.filter((n): n is number => typeof n === "number"));
+      }
+    },
+    getSummary: () => `Screen Focus · V${trackIndex} · ${params.waypoints.length} wp · ${params.emphasis_mode}`,
+    getTrackIndex: () => trackIndex,
+  });
 
   useEffect(() => {
     fetchScreenFocusPresets()
@@ -383,10 +418,12 @@ export function ScreenFocusPanel({ resolveConnected, onApplied }: ScreenFocusPan
         setCtx(res);
         if (res.has_mark_in_out && res.mark_in_sec !== null && res.mark_out_sec !== null) {
           const span = Math.max(0.5, Number((res.mark_out_sec - res.mark_in_sec).toFixed(2)));
-          setDurationSec(span);
+          if (!workflowHydratedRef.current) {
+            setDurationSec(span);
+          }
         }
         const marked = res.clips.filter((c) => c.in_marked_range).map((c) => c.clip_index);
-        if (!silent) {
+        if (!silent && !workflowHydratedRef.current) {
           setSelectedClipIndices(marked.length > 0 ? marked : res.clips.map((c) => c.clip_index));
         }
       } catch (err) {
