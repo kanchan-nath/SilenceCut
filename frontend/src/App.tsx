@@ -62,6 +62,7 @@ import { MarkingsPanel } from "./components/MarkingsPanel";
 import { MotionGraphicsPanel } from "./components/MotionGraphicsPanel";
 import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
 import { SpeedPacingPanel } from "./components/SpeedPacingPanel";
+import { CompoundSplitPanel } from "./components/CompoundSplitPanel";
 import { TransitionsPanel } from "./components/TransitionsPanel";
 import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
 import { WallpaperBgPanel } from "./components/WallpaperBgPanel";
@@ -3005,6 +3006,19 @@ ZERO CLOUD COST`;
             onSuccess={setSuccessMsg}
             onRefreshHealth={pollHealth}
             onApplied={() => markStepDone("wallpaper_bg")}
+          />
+        )}
+
+        {/* TAB 22: TRACK SPLIT & COMPOUND (V2 -> V3 + COMPOUND/FUSION CLIPS) */}
+        {tab === "compound_split" && (
+          <CompoundSplitPanel
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+            onApplied={() => markStepDone("compound_split")}
           />
         )}
             </>
