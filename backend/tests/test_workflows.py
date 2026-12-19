@@ -446,3 +446,100 @@ def test_fastapi_workflow_endpoints_end_to_end(tmp_path: Path, monkeypatch):
     list_res = client.get("/api/workflows")
     assert list_res.status_code == 200
     assert len(list_res.json()) == 1
+
+
+@pytest.mark.anyio
+async def test_run_workflow_speed_step_passes_tracks_scope_and_returns_new_timeline_name(
+    tmp_path: Path,
+):
+    from app.core.speed_schemas import SpeedApplyResponse
+
+    store_path = tmp_path / "workflows.json"
+    history_path = tmp_path / "workflow_history.json"
+    wf = create_workflow(
+        WorkflowCreateRequest(name="Speed Preset Run", range_mode="step_default"),
+        store_path=store_path,
+    )
+    wf = upsert_workflow_step(
+        wf.id,
+        WorkflowStepUpsertRequest(
+            feature_id="speed",
+            range_mode="entire_track",
+            track_index=2,
+            summary="1.5x · V2 / A2 · entire_timeline",
+            params={
+                "speed_factor": 1.5,
+                "scope": "entire_timeline",
+                "video_track_index": 2,
+                "audio_track_index": 2,
+                "new_timeline_name": "Fast Cut",
+            },
+        ),
+        store_path=store_path,
+    )
+
+    captured = {}
+
+    async def fake_apply_speed(req):
+        captured["req"] = req
+        return SpeedApplyResponse(
+            new_timeline_name="Fast Cut",
+            speed_factor=req.speed_factor,
+            original_duration_sec=60.0,
+            new_duration_sec=40.0,
+            clips_retimed=4,
+            message="Applied 1.5x speed",
+        )
+
+    with patch("app.api.speed_routes.apply_speed", side_effect=fake_apply_speed):
+        res = await run_workflow(
+            WorkflowRunRequest(workflow_id=wf.id),
+            store_path=store_path,
+            history_path=history_path,
+        )
+
+    assert res.status == "completed"
+    assert captured["req"].speed_factor == 1.5
+    assert captured["req"].scope == "entire_timeline"
+    assert captured["req"].video_track_index == 2
+    assert captured["req"].audio_track_index == 2
+    assert captured["req"].new_timeline_name == "Fast Cut"
+    assert res.steps[0].detail.get("timeline_name") == "Fast Cut"
+
+
+def test_all_22_features_step_presets_roundtrip_persist(tmp_path: Path):
+    store_path = tmp_path / "workflows.json"
+    assert len(WORKFLOW_FEATURE_REGISTRY) == 22
+
+    wf = create_workflow(
+        WorkflowCreateRequest(name="All 22 Presets", range_mode="step_default"),
+        store_path=store_path,
+    )
+
+    for idx, feat in enumerate(WORKFLOW_FEATURE_REGISTRY, start=1):
+        custom_params = {
+            "feature_marker": feat.feature_id,
+            "track_index": (idx % 4) + 1,
+            "nested": {"enabled": True, "strength": idx * 0.5},
+        }
+        wf = upsert_workflow_step(
+            wf.id,
+            WorkflowStepUpsertRequest(
+                feature_id=feat.feature_id,
+                range_mode="marked_range" if idx % 2 == 0 else "entire_track",
+                track_index=(idx % 4) + 1,
+                summary=f"Preset {feat.feature_id}",
+                params=custom_params,
+            ),
+            store_path=store_path,
+        )
+
+    reloaded = list_workflows(store_path=store_path)
+    assert len(reloaded) == 1
+    steps = reloaded[0].steps
+    assert len(steps) == 22
+    for idx, (feat, step) in enumerate(zip(WORKFLOW_FEATURE_REGISTRY, steps), start=1):
+        assert step.feature_id == feat.feature_id
+        assert step.track_index == (idx % 4) + 1
+        assert step.params["feature_marker"] == feat.feature_id
+        assert step.params["nested"] == {"enabled": True, "strength": idx * 0.5}
