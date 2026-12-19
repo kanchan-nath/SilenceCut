@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -74,6 +74,8 @@ export function WallpaperBgPanel({
   const [renderedPreviewUrl, setRenderedPreviewUrl] = useState<string | null>(null);
   const [renderingPreview, setRenderingPreview] = useState(false);
 
+  const workflowHydratedRef = useRef(false);
+
   const loadContext = useCallback(
     async (overrideClipName?: string) => {
       setLoadingCtx(true);
@@ -83,7 +85,9 @@ export function WallpaperBgPanel({
         setDefaultClipName((prev) =>
           prev === "" && res.settings.default_clip_name ? res.settings.default_clip_name : prev
         );
-        if (!overrideClipName && !selectedClipName) {
+        if (workflowHydratedRef.current) {
+          // Preserve workflow-loaded preset state
+        } else if (!overrideClipName && !selectedClipName) {
           if (res.matched_clip) {
             setSelectedClipName(res.matched_clip.name);
             setSelectedMediaId(res.matched_clip.media_id);
@@ -154,12 +158,15 @@ export function WallpaperBgPanel({
       clip_media_id: activeClip?.media_id || selectedMediaId,
       smart_shift: smartShift,
       lock_v1: lockV1,
+      unshift_on_remove: unshiftOnRemove,
     }),
     loadConfig: (cfg) => {
+      workflowHydratedRef.current = true;
       if (typeof cfg.clip_name === "string") setSelectedClipName(cfg.clip_name);
       if (typeof cfg.clip_media_id === "string") setSelectedMediaId(cfg.clip_media_id);
       if (typeof cfg.smart_shift === "boolean") setSmartShift(cfg.smart_shift);
       if (typeof cfg.lock_v1 === "boolean") setLockV1(cfg.lock_v1);
+      if (typeof cfg.unshift_on_remove === "boolean") setUnshiftOnRemove(cfg.unshift_on_remove);
     },
     getSummary: () => {
       const name = activeClip?.name || selectedClipName || defaultClipName || "Default Wallpaper";
