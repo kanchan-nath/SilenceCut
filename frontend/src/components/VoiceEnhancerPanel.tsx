@@ -39,6 +39,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface VoiceEnhancerPanelProps {
   sourceMode: "resolve_timeline" | "file";
@@ -135,6 +136,41 @@ export function VoiceEnhancerPanel({
   const [isPlaying, setIsPlaying] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useWorkflowStepBinding("voice", {
+    getConfig: () => ({
+      settings,
+      source_audio_track: sourceAudioTrack,
+      track_index: trackIndex,
+      mute_original_track: muteOriginalTrack,
+      replace_existing: replaceExisting,
+      range,
+    }),
+    loadConfig: (cfg) => {
+      if (cfg.settings && typeof cfg.settings === "object") {
+        const incoming = cfg.settings as Partial<VoiceEnhancerSettings>;
+        setSettings({
+          ...DEFAULT_VOICE_SETTINGS,
+          ...incoming,
+          graphic_eq_10: Array.isArray(incoming.graphic_eq_10)
+            ? [...incoming.graphic_eq_10]
+            : [...DEFAULT_VOICE_SETTINGS.graphic_eq_10],
+          custom_bands: Array.isArray(incoming.custom_bands)
+            ? incoming.custom_bands.map((b) => ({ ...b }))
+            : DEFAULT_VOICE_SETTINGS.custom_bands.map((b) => ({ ...b })),
+        });
+      }
+      if (typeof cfg.source_audio_track === "number") setSourceAudioTrack(cfg.source_audio_track);
+      if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (typeof cfg.mute_original_track === "boolean") setMuteOriginalTrack(cfg.mute_original_track);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+    },
+    getSummary: () => `Voice Clean · A${sourceAudioTrack}→A${trackIndex} · ${settings.preset}`,
+    getTrackIndex: () => trackIndex,
+  });
 
   useEffect(() => {
     fetchVoicePresets()
