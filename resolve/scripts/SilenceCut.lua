@@ -8768,6 +8768,418 @@ local function handle_remove_wallpaper_bg(payload)
   }
 end
 
+-- ==========================================================================
+-- Step 22: Track Split & Compound (V2 -> V3 Duplicate + Compound/Fusion Clips)
+-- ==========================================================================
+local function _classify_wrapper_type(clip_type_str)
+  local low = string.lower(safe_str(clip_type_str, ""))
+  if string.find(low, "compound", 1, true) ~= nil then
+    return "Compound"
+  end
+  if string.find(low, "fusion", 1, true) ~= nil then
+    return "Fusion"
+  end
+  return nil
+end
+
+local function _collect_pool_compound_clips(mp)
+  local out = {}
+  local existing_names = {}
+  if not mp then return out, existing_names end
+  local all_clips = _collect_wallpaper_media_pool_clips(mp) or {}
+  for _, info in ipairs(all_clips) do
+    local kind = _classify_wrapper_type(info.clip_type)
+    if kind then
+      out[#out + 1] = {
+        media_id = safe_str(info.media_id, ""),
+        name = safe_str(info.name, "Compound Clip"),
+        clip_type = kind,
+        location = "media_pool",
+        bin_path = safe_str(info.bin_path, "Master"),
+        track_index = nil,
+        duration_sec = safe_num(info.duration_sec, 0),
+        fps = safe_num(info.fps, 24.0),
+        width = math.floor(safe_num(info.width, 0)),
+        height = math.floor(safe_num(info.height, 0)),
+      }
+      existing_names[string.lower(safe_str(info.name, ""))] = true
+    end
+  end
+  return out, existing_names
+end
+
+local function _resolve_unique_compound_name(base_name, timeline_name, append_prefix, existing_set)
+  local cleaned = safe_str(base_name, ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if #cleaned == 0 then cleaned = "Compound_Clip" end
+  local candidate = cleaned
+  if append_prefix and timeline_name and #timeline_name > 0 then
+    local pref = safe_str(timeline_name, ""):gsub("[^%w_%-]+", "_"):gsub("_+", "_"):gsub("^_", ""):gsub("_$", ""):sub(1, 48)
+    if #pref > 0 then
+      candidate = pref .. "_" .. cleaned
+    end
+  end
+  if not existing_set[string.lower(candidate)] then
+    existing_set[string.lower(candidate)] = true
+    return candidate
+  end
+  local idx = 2
+  while existing_set[string.lower(candidate .. "_" .. tostring(idx))] and idx < 999 do
+    idx = idx + 1
+  end
+  local final_name = candidate .. "_" .. tostring(idx)
+  existing_set[string.lower(final_name)] = true
+  return final_name
+end
+
+local function _duplicate_video_track_items(tl, mp, from_track, to_track, tl_fps)
+  while math.floor(safe_num(tl:GetTrackCount("video"), 1)) < to_track do
+    local ok_add, res_add = pcall(function() return tl:AddTrack("video") end)
+    if not ok_add or not res_add then
+      error("Could not add Video Track V" .. tostring(to_track) .. " in Resolve.")
+    end
+  end
+
+  local was_from_locked = false
+  local was_to_locked = false
+  pcall(function() was_from_locked = (tl:GetIsTrackLocked("video", from_track) == true) end)
+  pcall(function() was_to_locked = (tl:GetIsTrackLocked("video", to_track) == true) end)
+  if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, false) end) end
+  if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, false) end) end
+
+  local src_items = tl:GetItemListInTrack("video", from_track) or {}
+  if #src_items == 0 then
+    if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, true) end) end
+    if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, true) end) end
+    return 0
+  end
+
+  local dup_count = 0
+  for _, item in ipairs(src_items) do
+    local ok_m, mpi = pcall(function() return item:GetMediaPoolItem() end)
+    if not ok_m or not mpi then
+      if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, true) end) end
+      if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, true) end) end
+      error("Track V" .. tostring(from_track) .. " contains a clip without a MediaPoolItem; cannot safely duplicate.")
+    end
+
+    local rec_start = math.floor(safe_num(item:GetStart(), 0) + 0.5)
+    local rec_end = math.floor(safe_num(item:GetEnd(), rec_start) + 0.5)
+    local dur_tl_frames = math.max(1, rec_end - rec_start)
+    local left_off = math.floor(safe_num(item.GetLeftOffset and item:GetLeftOffset(), 0) + 0.5)
+
+    local ok_cp, cprops = pcall(function() return mpi:GetClipProperty() end)
+    local clip_fps = (ok_cp and type(cprops) == "table") and safe_num(cprops["FPS"], tl_fps) or tl_fps
+    if clip_fps <= 0 then clip_fps = tl_fps end
+
+    local dur_src_frames = math.max(1, math.floor((dur_tl_frames / tl_fps) * clip_fps + 0.5))
+    local src_start = math.max(0, left_off)
+    local src_end = src_start + dur_src_frames - 1
+    local prop_snap = _snapshot_item_properties(item)
+
+    local appended = mp:AppendToTimeline({
+      {
+        mediaPoolItem = mpi,
+        startFrame = src_start,
+        endFrame = src_end,
+        trackIndex = to_track,
+        recordFrame = rec_start,
+        mediaType = 1,
+      },
+    })
+    local new_item = (type(appended) == "table" and appended[1]) or nil
+    if not new_item then
+      local check_items = tl:GetItemListInTrack("video", to_track) or {}
+      for _, ci in ipairs(check_items) do
+        if math.abs(safe_num(ci:GetStart(), -999999) - rec_start) <= 1 then
+          new_item = ci
+          break
+        end
+      end
+    end
+    if not new_item then
+      if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, true) end) end
+      if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, true) end) end
+      error("Failed to duplicate clip '" .. safe_str(item:GetName(), "clip") .. "' from V" .. tostring(from_track) .. " to V" .. tostring(to_track) .. ".")
+    end
+
+    _restore_item_properties(new_item, prop_snap)
+    dup_count = dup_count + 1
+  end
+
+  if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, true) end) end
+  if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, true) end) end
+  return dup_count
+end
+
+local function _wrap_track_items(tl, track_idx, clip_type, clip_name)
+  local was_locked = false
+  pcall(function() was_locked = (tl:GetIsTrackLocked("video", track_idx) == true) end)
+  if was_locked then pcall(function() tl:SetTrackLock("video", track_idx, false) end) end
+
+  local items = tl:GetItemListInTrack("video", track_idx) or {}
+  if #items == 0 then
+    if was_locked then pcall(function() tl:SetTrackLock("video", track_idx, true) end) end
+    return false, nil
+  end
+
+  local created = nil
+  if clip_type == "fusion" then
+    local ok_f, res_f = pcall(function() return tl:CreateFusionClip(items) end)
+    if ok_f and res_f then
+      created = res_f
+      pcall(function()
+        local mpi = created:GetMediaPoolItem()
+        if mpi and clip_name and #clip_name > 0 then
+          mpi:SetClipProperty("Clip Name", clip_name)
+        end
+      end)
+    end
+  else
+    local ok_c, res_c = pcall(function() return tl:CreateCompoundClip(items, { name = clip_name }) end)
+    if ok_c and res_c then
+      created = res_c
+    else
+      local ok_c2, res_c2 = pcall(function() return tl:CreateCompoundClip(items) end)
+      if ok_c2 and res_c2 then
+        created = res_c2
+        pcall(function()
+          local mpi = created:GetMediaPoolItem()
+          if mpi and clip_name and #clip_name > 0 then
+            mpi:SetClipProperty("Clip Name", clip_name)
+          end
+        end)
+      end
+    end
+  end
+
+  if was_locked then pcall(function() tl:SetTrackLock("video", track_idx, true) end) end
+  return (created ~= nil), created
+end
+
+local function _is_track_wrapped_like(tl, track_idx, expected_name)
+  local items = tl:GetItemListInTrack("video", track_idx) or {}
+  if #items ~= 1 then return false end
+  local it = items[1]
+  local ok_m, mpi = pcall(function() return it:GetMediaPoolItem() end)
+  local kind = nil
+  if ok_m and mpi then
+    local ok_cp, cprops = pcall(function() return mpi:GetClipProperty() end)
+    if ok_cp and type(cprops) == "table" then
+      kind = _classify_wrapper_type(cprops["Type"])
+    end
+  end
+  if not kind then return false end
+  if not expected_name or #expected_name == 0 then return true end
+  local nm = string.lower(safe_str(it:GetName(), ""))
+  return string.find(nm, string.lower(expected_name), 1, true) ~= nil
+end
+
+local function handle_get_compound_split_context(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+
+  local pool_compounds = _collect_pool_compound_clips(mp)
+  local compound_clips = {}
+  local tracks = {}
+
+  for i = 1, v_count do
+    local items = tl:GetItemListInTrack("video", i) or {}
+    local names = {}
+    local seen = {}
+    local has_compound = false
+    local has_fusion = false
+    for _, it in ipairs(items) do
+      local nm = safe_str(it:GetName(), "")
+      if #nm > 0 and not seen[nm] then
+        seen[nm] = true
+        names[#names + 1] = nm
+      end
+      local ok_m, mpi = pcall(function() return it:GetMediaPoolItem() end)
+      if ok_m and mpi then
+        local ok_cp, cprops = pcall(function() return mpi:GetClipProperty() end)
+        if ok_cp and type(cprops) == "table" then
+          local kind = _classify_wrapper_type(cprops["Type"])
+          if kind == "Compound" then has_compound = true end
+          if kind == "Fusion" then has_fusion = true end
+          if kind then
+            local mid = ""
+            pcall(function() mid = safe_str(mpi:GetMediaId(), "") end)
+            local sf = safe_num(it:GetStart(), 0)
+            local ef = safe_num(it:GetEnd(), sf)
+            local w, h = 0, 0
+            local res_str = safe_str(cprops["Resolution"], "")
+            local rw, rh = res_str:match("(%d+)%s*[xX]%s*(%d+)")
+            if rw and rh then w, h = tonumber(rw) or 0, tonumber(rh) or 0 end
+            compound_clips[#compound_clips + 1] = {
+              media_id = mid,
+              name = #nm > 0 and nm or safe_str(cprops["Clip Name"], kind .. " Clip"),
+              clip_type = kind,
+              location = "timeline",
+              bin_path = "Timeline V" .. tostring(i),
+              track_index = i,
+              duration_sec = math.max(0, (ef - sf) / tl_fps),
+              fps = safe_num(cprops["FPS"], tl_fps),
+              width = w,
+              height = h,
+            }
+          end
+        end
+      end
+    end
+    local locked = false
+    pcall(function() locked = (tl:GetIsTrackLocked("video", i) == true) end)
+    tracks[#tracks + 1] = {
+      track_index = i,
+      clip_count = #items,
+      clip_names = names,
+      is_locked = locked,
+      has_compound_clip = has_compound,
+      has_fusion_clip = has_fusion,
+    }
+  end
+
+  for _, pc in ipairs(pool_compounds) do
+    compound_clips[#compound_clips + 1] = pc
+  end
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    video_track_count = v_count,
+    tracks = tracks,
+    compound_clips = compound_clips,
+  }
+end
+
+local function handle_apply_compound_split(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+
+  local source_track = math.max(1, math.floor(safe_num(payload.sourceTrack, 2)))
+  local target_track = math.max(1, math.floor(safe_num(payload.targetTrack, 3)))
+  local source_name = safe_str(payload.sourceName, "macOS_screen")
+  local target_name = safe_str(payload.targetName, "facecam")
+  local clip_type = safe_str(payload.clipType, "compound")
+  local dup_to_target = (payload.duplicateToTarget ~= false)
+  local wrap_source = (payload.wrapSource ~= false)
+  local wrap_target = (payload.wrapTarget ~= false)
+  local append_prefix = (payload.appendTimelinePrefix == true)
+  local skip_if_already = (payload.skipIfAlreadyCompound ~= false)
+
+  if dup_to_target and source_track == target_track then
+    error("Source track and Target track must be different (e.g. V2 -> V3).")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_name = safe_str(tl:GetName(), "")
+
+  local src_items = tl:GetItemListInTrack("video", source_track) or {}
+  if #src_items == 0 then
+    error("Track V" .. tostring(source_track) .. " has no video clips to duplicate or wrap.")
+  end
+
+  local _, existing_names = _collect_pool_compound_clips(mp)
+  local src_already = skip_if_already and _is_track_wrapped_like(tl, source_track, source_name)
+  local dst_already = skip_if_already and _is_track_wrapped_like(tl, target_track, target_name)
+
+  local final_src_name = src_already and safe_str(src_items[1]:GetName(), source_name)
+    or _resolve_unique_compound_name(source_name, tl_name, append_prefix, existing_names)
+  local final_dst_name = target_name
+  if dst_already then
+    local dst_existing = tl:GetItemListInTrack("video", target_track) or {}
+    final_dst_name = (#dst_existing > 0) and safe_str(dst_existing[1]:GetName(), target_name) or target_name
+  else
+    final_dst_name = _resolve_unique_compound_name(target_name, tl_name, append_prefix, existing_names)
+  end
+
+  local duplicated_clips = 0
+  if dup_to_target and not dst_already then
+    local cur_dst_items = tl:GetItemListInTrack("video", target_track) or {}
+    if #cur_dst_items == 0 then
+      duplicated_clips = _duplicate_video_track_items(tl, mp, source_track, target_track, tl_fps)
+    end
+  end
+
+  local source_wrapped = false
+  if wrap_source and not src_already then
+    source_wrapped = _wrap_track_items(tl, source_track, clip_type, final_src_name)
+  end
+
+  local target_wrapped = false
+  if wrap_target and not dst_already then
+    local dst_after = tl:GetItemListInTrack("video", target_track) or {}
+    if #dst_after > 0 then
+      target_wrapped = _wrap_track_items(tl, target_track, clip_type, final_dst_name)
+    end
+  end
+
+  return {
+    duplicated_clips = duplicated_clips,
+    source_wrapped = source_wrapped,
+    target_wrapped = target_wrapped,
+    source_compound_name = final_src_name,
+    target_compound_name = final_dst_name,
+    skipped_existing = (src_already and (not dup_to_target or dst_already)),
+  }
+end
+
+local function handle_remove_compound_split(payload)
+  local _, proj, _, tl = get_context()
+  if not proj or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+
+  local target_track = math.max(1, math.floor(safe_num(payload.targetTrack, 3)))
+  local target_name = string.lower(safe_str(payload.targetName, ""))
+
+  local was_locked = false
+  pcall(function() was_locked = (tl:GetIsTrackLocked("video", target_track) == true) end)
+  if was_locked then pcall(function() tl:SetTrackLock("video", target_track, false) end) end
+
+  local items = tl:GetItemListInTrack("video", target_track) or {}
+  local to_delete = {}
+  for _, it in ipairs(items) do
+    if #target_name == 0 then
+      to_delete[#to_delete + 1] = it
+    else
+      local nm = string.lower(safe_str(it:GetName(), ""))
+      if string.find(nm, target_name, 1, true) ~= nil then
+        to_delete[#to_delete + 1] = it
+      end
+    end
+  end
+
+  local removed = 0
+  if #to_delete > 0 then
+    local ok_del, del_res = pcall(function() return tl:DeleteClips(to_delete, false) end)
+    if ok_del and del_res then
+      removed = #to_delete
+    else
+      for _, it in ipairs(to_delete) do
+        local ok_one = pcall(function() return tl:DeleteClips({ it }, false) end)
+        if ok_one then removed = removed + 1 end
+      end
+    end
+  end
+
+  if was_locked then pcall(function() tl:SetTrackLock("video", target_track, true) end) end
+
+  return {
+    removed_clips = removed,
+    target_track = target_track,
+  }
+end
+
 local _MUTATING_ACTIONS = {
   create_cut_timeline = true,
   duplicate_timeline = true,
@@ -8799,6 +9211,8 @@ local _MUTATING_ACTIONS = {
   import_wallpaper_local = true,
   apply_wallpaper_bg = true,
   remove_wallpaper_bg = true,
+  apply_compound_split = true,
+  remove_compound_split = true,
 }
 
 local function _save_current_project()
@@ -8915,6 +9329,12 @@ local function _run_action(action, payload)
     return handle_apply_wallpaper_bg(payload)
   elseif action == "remove_wallpaper_bg" then
     return handle_remove_wallpaper_bg(payload)
+  elseif action == "get_compound_split_context" then
+    return handle_get_compound_split_context(payload)
+  elseif action == "apply_compound_split" then
+    return handle_apply_compound_split(payload)
+  elseif action == "remove_compound_split" then
+    return handle_remove_compound_split(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end
