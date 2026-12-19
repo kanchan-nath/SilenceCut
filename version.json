@@ -1,5 +1,5 @@
 {
-  "version": "2.7.0",
+  "version": "2.7.1",
   "updated_at": "2026-12-19",
-  "summary": "Added Track Split & Compound (V2 -> V3 video-only duplicate + native macOS_screen & facecam Compound/Fusion Clips + live Compound/Fusion Clip Inspector + Workflow Studio Step 22)."
+  "summary": "Fixed Custom Workflow step preset save/reload across all 22 SilenceCut features, mount hydration guards, and backend Speed & Pacing workflow execution."
 }
