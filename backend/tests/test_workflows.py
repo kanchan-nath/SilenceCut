@@ -483,15 +483,24 @@ async def test_run_workflow_speed_step_passes_tracks_scope_and_returns_new_timel
     async def fake_apply_speed(req):
         captured["req"] = req
         return SpeedApplyResponse(
+            source_timeline="Timeline 1",
             new_timeline_name="Fast Cut",
             speed_factor=req.speed_factor,
+            scope=req.scope,
+            video_track_index=req.video_track_index,
+            audio_track_index=req.audio_track_index,
             original_duration_sec=60.0,
             new_duration_sec=40.0,
-            clips_retimed=4,
+            time_saved_sec=20.0,
+            retimed_video_clips=4,
+            retimed_audio_clips=4,
+            split_clips=0,
+            scoped_to_mark_in_out=False,
+            otio_path="/tmp/test.otio",
             message="Applied 1.5x speed",
         )
 
-    with patch("app.api.speed_routes.apply_speed", side_effect=fake_apply_speed):
+    with patch("app.api.speed_routes.apply_speed_change", side_effect=fake_apply_speed):
         res = await run_workflow(
             WorkflowRunRequest(workflow_id=wf.id),
             store_path=store_path,
