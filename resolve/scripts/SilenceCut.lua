@@ -8091,6 +8091,683 @@ local function handle_remove_screen_focus(payload)
   }
 end
 
+-- ===========================================================================
+-- Background Wallpaper (V1 Auto-Loop + Smart Track Shift + Compound Preview)
+-- ===========================================================================
+
+local _WALLPAPER_ITEM_PROPS = {
+  "Pan", "Tilt", "ZoomX", "ZoomY", "ZoomGang", "RotationAngle",
+  "AnchorPointX", "AnchorPointY", "Pitch", "Yaw", "FlipX", "FlipY",
+  "CropLeft", "CropRight", "CropTop", "CropBottom", "CropSoftness", "CropRetain",
+  "DynamicZoomEase", "CompositeMode", "Opacity", "Distortion",
+  "RetimeProcess", "MotionEstimation",
+}
+
+local function _parse_tc_to_frames(tc_str, fps)
+  if type(tc_str) ~= "string" or #tc_str == 0 then return 0 end
+  local hh, mm, ss, ff = tc_str:match("(%d+):(%d+):(%d+)[:;](%d+)")
+  if not hh then return 0 end
+  local f = math.max(1, math.floor(safe_num(fps, 24) + 0.5))
+  return ((tonumber(hh) * 3600 + tonumber(mm) * 60 + tonumber(ss)) * f) + tonumber(ff)
+end
+
+local function _parse_resolution_wh(res_str)
+  if type(res_str) ~= "string" then return 0, 0 end
+  local w, h = res_str:match("(%d+)%s*[xX]%s*(%d+)")
+  if w and h then
+    return tonumber(w) or 0, tonumber(h) or 0
+  end
+  return 0, 0
+end
+
+local function _mpi_to_wallpaper_info(mpi, bin_path)
+  if not mpi then return nil end
+  local ok_p, props = pcall(function() return mpi:GetClipProperty() end)
+  if not ok_p or type(props) ~= "table" then props = {} end
+
+  local clip_type = safe_str(props["Type"], "")
+  local type_lower = string.lower(clip_type)
+  if type_lower == "audio" or type_lower == "timeline" then
+    return nil
+  end
+
+  local name = safe_str(mpi.GetName and mpi:GetName(), safe_str(props["Clip Name"], ""))
+  if #name == 0 then return nil end
+
+  local file_path = safe_str(props["File Path"], "")
+  local w, h = _parse_resolution_wh(safe_str(props["Resolution"], ""))
+  local is_compound = (string.find(type_lower, "compound", 1, true) ~= nil)
+    or (string.find(type_lower, "fusion", 1, true) ~= nil)
+    or (#file_path == 0)
+
+  -- Skip non-compound items that have neither video resolution nor video type
+  if not is_compound and w == 0 and h == 0 and string.find(type_lower, "video", 1, true) == nil then
+    return nil
+  end
+
+  local fps = safe_num(props["FPS"], 0)
+  if fps <= 0 then fps = 24.0 end
+
+  local frames = safe_num(props["Frames"], 0)
+  if frames <= 0 then
+    frames = _parse_tc_to_frames(safe_str(props["Duration"], ""), fps)
+  end
+  local duration_sec = (frames > 0 and fps > 0) and (frames / fps) or 0
+
+  local media_id = ""
+  if mpi.GetMediaId then
+    local ok_id, mid = pcall(function() return mpi:GetMediaId() end)
+    if ok_id and mid then media_id = tostring(mid) end
+  end
+
+  return {
+    media_id = media_id,
+    name = name,
+    bin_path = bin_path or "Master",
+    file_path = file_path,
+    duration_sec = duration_sec,
+    fps = fps,
+    frames = math.floor(frames + 0.5),
+    width = w,
+    height = h,
+    is_compound = is_compound,
+    clip_type = clip_type,
+  }
+end
+
+local function _collect_wallpaper_media_pool_clips(mp)
+  local clips = {}
+  local mpi_list = {}
+  if not mp then return clips, mpi_list end
+  local root = mp:GetRootFolder()
+  if not root then return clips, mpi_list end
+
+  local function walk(folder, prefix)
+    if not folder then return end
+    local fname = safe_str(folder.GetName and folder:GetName(), "Master")
+    local cur_path = (prefix and #prefix > 0) and (prefix .. "/" .. fname) or fname
+
+    local ok_cl, items = pcall(function() return folder:GetClipList() end)
+    if ok_cl and type(items) == "table" then
+      for _, mpi in ipairs(items) do
+        local info = _mpi_to_wallpaper_info(mpi, cur_path)
+        if info then
+          clips[#clips + 1] = info
+          mpi_list[#mpi_list + 1] = { mpi = mpi, info = info }
+        end
+      end
+    end
+
+    local ok_sf, subs = pcall(function() return folder:GetSubFolderList() end)
+    if ok_sf and type(subs) == "table" then
+      for _, sub in ipairs(subs) do
+        walk(sub, cur_path)
+      end
+    end
+  end
+
+  walk(root, "")
+  return clips, mpi_list
+end
+
+local function _find_wallpaper_mpi(mp, clip_name, clip_media_id)
+  local _, entries = _collect_wallpaper_media_pool_clips(mp)
+  local target_id = safe_str(clip_media_id, "")
+  local target_name = safe_str(clip_name, "")
+  local target_lower = string.lower(target_name)
+
+  if #target_id > 0 then
+    for _, e in ipairs(entries) do
+      if e.info.media_id == target_id then
+        return e.mpi, e.info
+      end
+    end
+  end
+
+  if #target_name > 0 then
+    for _, e in ipairs(entries) do
+      if e.info.name == target_name then
+        return e.mpi, e.info
+      end
+    end
+    for _, e in ipairs(entries) do
+      if string.lower(e.info.name) == target_lower then
+        return e.mpi, e.info
+      end
+    end
+    local best = nil
+    for _, e in ipairs(entries) do
+      if string.find(string.lower(e.info.name), target_lower, 1, true) ~= nil then
+        if best == nil or #e.info.name < #best.info.name then
+          best = e
+        end
+      end
+    end
+    if best then
+      return best.mpi, best.info
+    end
+  end
+
+  return nil, nil
+end
+
+local function _snapshot_item_properties(item)
+  local snap = { props = {}, clip_color = nil }
+  for _, key in ipairs(_WALLPAPER_ITEM_PROPS) do
+    local ok_v, val = pcall(function() return item:GetProperty(key) end)
+    if ok_v and val ~= nil then
+      snap.props[key] = val
+    end
+  end
+  local ok_c, col = pcall(function() return item:GetClipColor() end)
+  if ok_c and type(col) == "string" and #col > 0 then
+    snap.clip_color = col
+  end
+  return snap
+end
+
+local function _restore_item_properties(item, snap)
+  if not item or not snap then return end
+  for key, val in pairs(snap.props or {}) do
+    pcall(function() item:SetProperty(key, val) end)
+  end
+  if snap.clip_color then
+    pcall(function() item:SetClipColor(snap.clip_color) end)
+  end
+end
+
+local function _compute_timeline_max_end_frame(tl)
+  local tl_start = safe_num(tl:GetStartFrame(), 0)
+  local tl_end = safe_num(tl:GetEndFrame(), tl_start)
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local a_count = math.max(0, math.floor(safe_num(tl:GetTrackCount("audio"), 0)))
+  for i = 1, v_count do
+    local items = tl:GetItemListInTrack("video", i) or {}
+    for _, it in ipairs(items) do
+      local ef = safe_num(it:GetEnd(), tl_start)
+      if ef > tl_end then tl_end = ef end
+    end
+  end
+  for i = 1, a_count do
+    local items = tl:GetItemListInTrack("audio", i) or {}
+    for _, it in ipairs(items) do
+      local ef = safe_num(it:GetEnd(), tl_start)
+      if ef > tl_end then tl_end = ef end
+    end
+  end
+  return math.floor(tl_start + 0.5), math.floor(tl_end + 0.5)
+end
+
+local function _shift_video_track_items(tl, mp, from_track, to_track, tl_fps)
+  while math.floor(safe_num(tl:GetTrackCount("video"), 1)) < to_track do
+    local ok_add, res_add = pcall(function() return tl:AddTrack("video") end)
+    if not ok_add or not res_add then
+      error("Could not add Video Track V" .. tostring(to_track) .. " in Resolve.")
+    end
+  end
+
+  local was_from_locked = false
+  local was_to_locked = false
+  pcall(function() was_from_locked = (tl:GetIsTrackLocked("video", from_track) == true) end)
+  pcall(function() was_to_locked = (tl:GetIsTrackLocked("video", to_track) == true) end)
+  if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, false) end) end
+  if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, false) end) end
+
+  local src_items = tl:GetItemListInTrack("video", from_track) or {}
+  if #src_items == 0 then
+    if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, true) end) end
+    if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, true) end) end
+    return 0
+  end
+
+  local moved_count = 0
+  for _, item in ipairs(src_items) do
+    local ok_m, mpi = pcall(function() return item:GetMediaPoolItem() end)
+    if not ok_m or not mpi then
+      error("Track V" .. tostring(from_track) .. " contains a generator/item without a MediaPoolItem; cannot safely shift without losing it.")
+    end
+
+    local rec_start = math.floor(safe_num(item:GetStart(), 0) + 0.5)
+    local rec_end = math.floor(safe_num(item:GetEnd(), rec_start) + 0.5)
+    local dur_tl_frames = math.max(1, rec_end - rec_start)
+    local left_off = math.floor(safe_num(item.GetLeftOffset and item:GetLeftOffset(), 0) + 0.5)
+
+    local ok_cp, cprops = pcall(function() return mpi:GetClipProperty() end)
+    local clip_fps = (ok_cp and type(cprops) == "table") and safe_num(cprops["FPS"], tl_fps) or tl_fps
+    if clip_fps <= 0 then clip_fps = tl_fps end
+
+    local dur_src_frames = math.max(1, math.floor((dur_tl_frames / tl_fps) * clip_fps + 0.5))
+    local src_start = math.max(0, left_off)
+    local src_end = src_start + dur_src_frames - 1
+    local prop_snap = _snapshot_item_properties(item)
+
+    local appended = mp:AppendToTimeline({
+      {
+        mediaPoolItem = mpi,
+        startFrame = src_start,
+        endFrame = src_end,
+        trackIndex = to_track,
+        recordFrame = rec_start,
+        mediaType = 1,
+      },
+    })
+    local new_item = (type(appended) == "table" and appended[1]) or nil
+    if not new_item then
+      -- Fallback: locate the newly placed item on to_track at rec_start
+      local check_items = tl:GetItemListInTrack("video", to_track) or {}
+      for _, ci in ipairs(check_items) do
+        if math.abs(safe_num(ci:GetStart(), -999999) - rec_start) <= 1 then
+          new_item = ci
+          break
+        end
+      end
+    end
+    if not new_item then
+      error("Failed to move clip '" .. safe_str(item:GetName(), "clip") .. "' from V" .. tostring(from_track) .. " to V" .. tostring(to_track) .. ". Original clip was preserved.")
+    end
+
+    _restore_item_properties(new_item, prop_snap)
+    pcall(function() tl:DeleteClips({ item }, false) end)
+    moved_count = moved_count + 1
+  end
+
+  if was_from_locked then pcall(function() tl:SetTrackLock("video", from_track, true) end) end
+  if was_to_locked then pcall(function() tl:SetTrackLock("video", to_track, true) end) end
+  return moved_count
+end
+
+local function handle_get_wallpaper_context(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start, tl_end = _compute_timeline_max_end_frame(tl)
+  local dur_sec = math.max(0, (tl_end - tl_start) / tl_fps)
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+
+  local tracks = {}
+  for i = 1, v_count do
+    local items = tl:GetItemListInTrack("video", i) or {}
+    local names = {}
+    local seen = {}
+    for _, it in ipairs(items) do
+      local nm = safe_str(it:GetName(), "")
+      if #nm > 0 and not seen[nm] then
+        seen[nm] = true
+        names[#names + 1] = nm
+      end
+    end
+    local locked = false
+    pcall(function() locked = (tl:GetIsTrackLocked("video", i) == true) end)
+    tracks[#tracks + 1] = {
+      track_index = i,
+      clip_count = #items,
+      clip_names = names,
+      is_locked = locked,
+    }
+  end
+
+  local clips = _collect_wallpaper_media_pool_clips(mp)
+
+  return {
+    project_name = safe_str(proj:GetName(), ""),
+    timeline_name = safe_str(tl:GetName(), ""),
+    timeline_fps = tl_fps,
+    timeline_start_frame = tl_start,
+    timeline_end_frame = tl_end,
+    timeline_duration_sec = dur_sec,
+    video_track_count = v_count,
+    tracks = tracks,
+    clips = clips,
+  }
+end
+
+local function handle_import_wallpaper_local(payload)
+  local _, proj, mp = get_context()
+  if not proj or not mp then
+    error("No active project open in DaVinci Resolve.")
+  end
+  local file_path = safe_str(payload.filePath, "")
+  if #file_path == 0 or not _safe_file_exists(file_path) then
+    error("Local wallpaper file does not exist: " .. file_path)
+  end
+
+  local bin_name = safe_str(payload.binName, "SilenceCut Wallpaper")
+  local root = mp:GetRootFolder()
+  local target_folder = root
+  if root and #bin_name > 0 then
+    local found = nil
+    local ok_sf, subs = pcall(function() return root:GetSubFolderList() end)
+    if ok_sf and type(subs) == "table" then
+      for _, sf in ipairs(subs) do
+        if safe_str(sf:GetName(), "") == bin_name then
+          found = sf
+          break
+        end
+      end
+    end
+    if not found then
+      local ok_add, created = pcall(function() return mp:AddSubFolder(root, bin_name) end)
+      if ok_add and created then found = created end
+    end
+    if found then
+      pcall(function() mp:SetCurrentFolder(found) end)
+      target_folder = found
+    end
+  end
+
+  local imported = mp:ImportMedia({ file_path })
+  local mpi = (type(imported) == "table" and imported[1]) or nil
+  if not mpi then
+    error("Resolve failed to import local file into Media Pool: " .. file_path)
+  end
+
+  local bin_path = "Master"
+  if target_folder and target_folder ~= root then
+    bin_path = "Master/" .. safe_str(target_folder:GetName(), bin_name)
+  end
+  local info = _mpi_to_wallpaper_info(mpi, bin_path)
+  return {
+    clip = info,
+  }
+end
+
+local function handle_render_wallpaper_preview(payload)
+  local _, proj, mp, orig_tl = get_context()
+  if not proj or not mp then
+    error("No active project open in DaVinci Resolve.")
+  end
+  local clip_name = safe_str(payload.clipName, "")
+  local clip_media_id = safe_str(payload.clipMediaId, "")
+  local output_dir = safe_str(payload.outputDir, "")
+  local custom_name = safe_str(payload.customName, "wallpaper_preview")
+  local max_dur = safe_num(payload.maxDurationSec, 20.0)
+  local out_w = math.floor(safe_num(payload.width, 640))
+  local out_h = math.floor(safe_num(payload.height, 360))
+
+  local mpi, info = _find_wallpaper_mpi(mp, clip_name, clip_media_id)
+  if not mpi or not info then
+    error("Could not find wallpaper clip '" .. clip_name .. "' in Media Pool.")
+  end
+
+  local orig_page = nil
+  pcall(function() orig_page = resolve:GetCurrentPage() end)
+  local tmp_name = "__SilenceCut_WP_Prev_" .. tostring(os.time())
+  local tmp_tl = nil
+  local pid = nil
+  local rendered_path = ""
+  local preview_dur = math.min(max_dur, info.duration_sec > 0 and info.duration_sec or max_dur)
+
+  local ok_run, run_err = pcall(function()
+    tmp_tl = mp:CreateEmptyTimeline(tmp_name)
+    if not tmp_tl then
+      error("Could not create temporary preview timeline in Resolve.")
+    end
+    proj:SetCurrentTimeline(tmp_tl)
+
+    local clip_fps = (info.fps and info.fps > 0) and info.fps or 24.0
+    local src_frames = math.max(1, math.floor(preview_dur * clip_fps + 0.5))
+    local tl_start = safe_num(tmp_tl:GetStartFrame(), 0)
+    local appended = mp:AppendToTimeline({
+      {
+        mediaPoolItem = mpi,
+        startFrame = 0,
+        endFrame = src_frames - 1,
+        trackIndex = 1,
+        recordFrame = math.floor(tl_start + 0.5),
+        mediaType = 1,
+      },
+    })
+    if not appended then
+      error("Could not append Compound Clip to preview timeline.")
+    end
+
+    local ext = "mp4"
+    local ok_fmt, fmt_res = pcall(function() return proj:SetCurrentRenderFormatAndCodec("mp4", "H264") end)
+    if not (ok_fmt and fmt_res == true) then
+      local ok_qt, qt_res = pcall(function() return proj:SetCurrentRenderFormatAndCodec("QuickTime", "H264") end)
+      if ok_qt and qt_res == true then ext = "mov" end
+    end
+
+    local ok_set, set_res = pcall(function()
+      return proj:SetRenderSettings({
+        SelectAllFrames = true,
+        TargetDir = output_dir,
+        CustomName = custom_name,
+        ExportVideo = true,
+        ExportAudio = false,
+        FormatWidth = out_w,
+        FormatHeight = out_h,
+      })
+    end)
+    if not (ok_set and set_res == true) then
+      error("Resolve SetRenderSettings failed for wallpaper preview.")
+    end
+
+    local ok_add, job_id = pcall(function() return proj:AddRenderJob() end)
+    if not ok_add or not job_id or tostring(job_id) == "" then
+      error("Resolve AddRenderJob returned empty job ID.")
+    end
+    pid = tostring(job_id)
+
+    local ok_start, start_res = pcall(function() return proj:StartRendering(pid) end)
+    if not (ok_start and start_res == true) then
+      error("Resolve StartRendering failed for wallpaper preview.")
+    end
+
+    local guard = 0
+    while guard < 600 do
+      local ok_prog, in_prog = pcall(function() return proj:IsRenderingInProgress() end)
+      if not ok_prog or in_prog ~= true then break end
+      wait_sec(0.2)
+      guard = guard + 1
+    end
+
+    local cand_mp4 = output_dir .. "/" .. custom_name .. ".mp4"
+    local cand_mov = output_dir .. "/" .. custom_name .. ".mov"
+    if _safe_file_exists(cand_mp4) then
+      rendered_path = cand_mp4
+    elseif _safe_file_exists(cand_mov) then
+      rendered_path = cand_mov
+    else
+      rendered_path = output_dir .. "/" .. custom_name .. "." .. ext
+    end
+  end)
+
+  if pid and #pid > 0 then pcall(function() proj:DeleteRenderJob(pid) end) end
+  if orig_tl then pcall(function() proj:SetCurrentTimeline(orig_tl) end) end
+  if tmp_tl then pcall(function() mp:DeleteTimelines({ tmp_tl }) end) end
+  if orig_page and #tostring(orig_page) > 0 then pcall(function() resolve:OpenPage(orig_page) end) end
+
+  if not ok_run then error(tostring(run_err)) end
+  return {
+    clip_name = info.name,
+    rendered_path = rendered_path,
+    duration_sec = preview_dur,
+  }
+end
+
+local function handle_apply_wallpaper_bg(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+
+  local clip_name = safe_str(payload.clipName, "")
+  local clip_media_id = safe_str(payload.clipMediaId, "")
+  local smart_shift = (payload.smartShift ~= false)
+  local lock_v1 = (payload.lockV1 ~= false)
+  local force_replace = payload.replaceExistingV1
+
+  local mpi, info = _find_wallpaper_mpi(mp, clip_name, clip_media_id)
+  if not mpi or not info then
+    error("Wallpaper clip '" .. clip_name .. "' was not found in Resolve Media Pool.")
+  end
+  if not info.duration_sec or info.duration_sec <= 0 then
+    error("Wallpaper clip '" .. info.name .. "' has 0s duration.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_start, tl_end = _compute_timeline_max_end_frame(tl)
+  local total_tl_frames = math.max(0, tl_end - tl_start)
+  if total_tl_frames <= 0 then
+    error("Active timeline is empty (0 frames). Add your clips before applying Background Wallpaper.")
+  end
+
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local v1_items = tl:GetItemListInTrack("video", 1) or {}
+  local target_lower = string.lower(info.name)
+
+  local v1_is_wallpaper = false
+  if #v1_items > 0 then
+    v1_is_wallpaper = true
+    for _, it in ipairs(v1_items) do
+      local nm = string.lower(safe_str(it:GetName(), ""))
+      if nm ~= target_lower and string.find(nm, target_lower, 1, true) == nil then
+        v1_is_wallpaper = false
+        break
+      end
+    end
+  end
+
+  local shifted_tracks = false
+  local shifted_clips = 0
+  local replaced_existing_v1 = false
+
+  if force_replace == true or v1_is_wallpaper then
+    pcall(function() tl:SetTrackLock("video", 1, false) end)
+    if #v1_items > 0 then
+      pcall(function() tl:DeleteClips(v1_items, false) end)
+      replaced_existing_v1 = true
+    end
+  elseif #v1_items > 0 and smart_shift then
+    -- Shift highest video track first (e.g. V3->V4, V2->V3, V1->V2) so nothing is overwritten
+    for idx = v_count, 1, -1 do
+      local moved = _shift_video_track_items(tl, mp, idx, idx + 1, tl_fps)
+      shifted_clips = shifted_clips + moved
+    end
+    shifted_tracks = (shifted_clips > 0)
+  end
+
+  pcall(function() tl:SetTrackLock("video", 1, false) end)
+
+  local clip_fps = (info.fps and info.fps > 0) and info.fps or tl_fps
+  local full_clip_tl_frames = math.max(1, math.floor(info.duration_sec * tl_fps + 0.5))
+  local full_clip_src_frames = math.max(1, math.floor(info.duration_sec * clip_fps + 0.5))
+
+  local tiles = {}
+  local placed_tl_frames = 0
+  local max_tiles = 2000
+  while placed_tl_frames < total_tl_frames and #tiles < max_tiles do
+    local rem = total_tl_frames - placed_tl_frames
+    local tile_tl_frames = full_clip_tl_frames
+    local src_end = full_clip_src_frames - 1
+    if rem < full_clip_tl_frames then
+      tile_tl_frames = rem
+      local rem_src = math.max(1, math.min(full_clip_src_frames, math.floor((rem / tl_fps) * clip_fps + 0.5)))
+      src_end = rem_src - 1
+    end
+    tiles[#tiles + 1] = {
+      mediaPoolItem = mpi,
+      startFrame = 0,
+      endFrame = math.max(0, src_end),
+      trackIndex = 1,
+      recordFrame = tl_start + placed_tl_frames,
+      mediaType = 1,
+    }
+    placed_tl_frames = placed_tl_frames + tile_tl_frames
+  end
+
+  local placed_count = 0
+  local batch_size = 40
+  for start_i = 1, #tiles, batch_size do
+    local chunk = {}
+    for j = start_i, math.min(#tiles, start_i + batch_size - 1) do
+      chunk[#chunk + 1] = tiles[j]
+    end
+    local ok_a, res_a = pcall(function() return mp:AppendToTimeline(chunk) end)
+    if not ok_a or not res_a then
+      error("Resolve AppendToTimeline failed while tiling wallpaper onto Track V1.")
+    end
+    placed_count = placed_count + #chunk
+  end
+
+  local locked_ok = false
+  if lock_v1 then
+    local ok_l, res_l = pcall(function() return tl:SetTrackLock("video", 1, true) end)
+    locked_ok = (ok_l and res_l == true)
+  end
+
+  return {
+    clip_name = info.name,
+    tiles_placed = placed_count,
+    shifted_tracks = shifted_tracks,
+    shifted_clips = shifted_clips,
+    replaced_existing_v1 = replaced_existing_v1,
+    v1_locked = locked_ok,
+    timeline_duration_sec = total_tl_frames / tl_fps,
+  }
+end
+
+local function handle_remove_wallpaper_bg(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+  local unshift = (payload.unshiftTracks ~= false)
+  local unlock_v1 = (payload.unlockV1 ~= false)
+  local clip_name = string.lower(safe_str(payload.clipName, ""))
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
+
+  pcall(function() tl:SetTrackLock("video", 1, false) end)
+  local v1_items = tl:GetItemListInTrack("video", 1) or {}
+  local to_delete = {}
+  for _, it in ipairs(v1_items) do
+    if #clip_name == 0 then
+      to_delete[#to_delete + 1] = it
+    else
+      local nm = string.lower(safe_str(it:GetName(), ""))
+      if nm == clip_name or string.find(nm, clip_name, 1, true) ~= nil then
+        to_delete[#to_delete + 1] = it
+      end
+    end
+  end
+
+  local removed = 0
+  if #to_delete > 0 then
+    local ok_d, res_d = pcall(function() return tl:DeleteClips(to_delete, false) end)
+    if ok_d and res_d ~= false then
+      removed = #to_delete
+    end
+  end
+
+  local unshifted_tracks = false
+  local remaining_v1 = tl:GetItemListInTrack("video", 1) or {}
+  local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  if unshift and removed > 0 and #remaining_v1 == 0 and v_count >= 2 then
+    local total_moved = 0
+    for idx = 2, v_count do
+      total_moved = total_moved + _shift_video_track_items(tl, mp, idx, idx - 1, tl_fps)
+    end
+    unshifted_tracks = (total_moved > 0)
+  end
+
+  if not unlock_v1 then
+    pcall(function() tl:SetTrackLock("video", 1, true) end)
+  end
+
+  return {
+    removed_clips = removed,
+    unshifted_tracks = unshifted_tracks,
+    v1_unlocked = unlock_v1,
+  }
+end
+
 local _MUTATING_ACTIONS = {
   create_cut_timeline = true,
   duplicate_timeline = true,
@@ -8119,6 +8796,9 @@ local _MUTATING_ACTIONS = {
   remove_image_anim = true,
   apply_audio_master = true,
   clean_project = true,
+  import_wallpaper_local = true,
+  apply_wallpaper_bg = true,
+  remove_wallpaper_bg = true,
 }
 
 local function _save_current_project()
@@ -8225,6 +8905,16 @@ local function _run_action(action, payload)
     return handle_inspect_project_cleanup()
   elseif action == "clean_project" then
     return handle_clean_project(payload)
+  elseif action == "get_wallpaper_context" then
+    return handle_get_wallpaper_context(payload)
+  elseif action == "import_wallpaper_local" then
+    return handle_import_wallpaper_local(payload)
+  elseif action == "render_wallpaper_preview" then
+    return handle_render_wallpaper_preview(payload)
+  elseif action == "apply_wallpaper_bg" then
+    return handle_apply_wallpaper_bg(payload)
+  elseif action == "remove_wallpaper_bg" then
+    return handle_remove_wallpaper_bg(payload)
   else
     error("Unsupported bridge action: " .. tostring(action))
   end
