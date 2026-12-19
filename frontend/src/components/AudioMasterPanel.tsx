@@ -36,6 +36,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface AudioMasterPanelProps {
   fps: number;
@@ -205,6 +206,38 @@ export function AudioMasterPanel({
   const [duplicateTimeline, setDuplicateTimeline] = useState(true);
   const [muteSourceTracks, setMuteSourceTracks] = useState(true);
   const [replaceExisting, setReplaceExisting] = useState(true);
+
+  useWorkflowStepBinding("audio_master", {
+    getConfig: () => ({
+      settings: { ...settings },
+      range: { ...range },
+      output_mode: outputMode,
+      duplicate_timeline: duplicateTimeline,
+      mute_source_tracks: muteSourceTracks,
+      replace_existing: replaceExisting,
+    }),
+    loadConfig: (cfg) => {
+      if (cfg.settings && typeof cfg.settings === "object") {
+        setSettings((prev) => ({ ...prev, ...(cfg.settings as Partial<AudioMasterMixSettings>) }));
+      }
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange((prev) => ({ ...prev, ...(cfg.range as Partial<MarkInOutState>) }));
+      }
+      if (
+        cfg.output_mode === "in_place_duplicated_timeline" ||
+        cfg.output_mode === "per_role_stems" ||
+        cfg.output_mode === "single_master"
+      ) {
+        setOutputMode(cfg.output_mode);
+      }
+      if (typeof cfg.duplicate_timeline === "boolean") setDuplicateTimeline(cfg.duplicate_timeline);
+      if (typeof cfg.mute_source_tracks === "boolean") setMuteSourceTracks(cfg.mute_source_tracks);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+    },
+    getSummary: () =>
+      `${settings.preset} · ${outputMode === "in_place_duplicated_timeline" ? "In-Place Dup" : outputMode} (BGM ${settings.bgm_rel_db} dB)`,
+    getTrackIndex: () => 1,
+  });
 
   useEffect(() => {
     fetchAudioMasterPresets()
