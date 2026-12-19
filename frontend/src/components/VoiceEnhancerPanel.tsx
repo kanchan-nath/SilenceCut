@@ -148,13 +148,14 @@ export function VoiceEnhancerPanel({
     }),
     loadConfig: (cfg) => {
       if (cfg.settings && typeof cfg.settings === "object") {
-        const incoming = cfg.settings as Partial<VoiceEnhancerSettings>;
+        const incoming = cfg.settings as Partial<VoiceEnhanceSettings>;
         setSettings({
           ...DEFAULT_VOICE_SETTINGS,
           ...incoming,
-          graphic_eq_10: Array.isArray(incoming.graphic_eq_10)
-            ? [...incoming.graphic_eq_10]
-            : [...DEFAULT_VOICE_SETTINGS.graphic_eq_10],
+          graphic_eq_10:
+            incoming.graphic_eq_10 && typeof incoming.graphic_eq_10 === "object"
+              ? { ...DEFAULT_VOICE_SETTINGS.graphic_eq_10, ...incoming.graphic_eq_10 }
+              : { ...DEFAULT_VOICE_SETTINGS.graphic_eq_10 },
           custom_bands: Array.isArray(incoming.custom_bands)
             ? incoming.custom_bands.map((b) => ({ ...b }))
             : DEFAULT_VOICE_SETTINGS.custom_bands.map((b) => ({ ...b })),
