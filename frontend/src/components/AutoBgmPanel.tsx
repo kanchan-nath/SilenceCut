@@ -33,6 +33,7 @@ import {
 import { fetchResolveSfxContext } from "../sfxApi";
 import type { SilenceAnalyzeResponse } from "../types";
 import { BgmSceneDirectorPanel } from "./BgmSceneDirectorPanel";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface AutoBgmPanelProps {
   fps: number;
@@ -182,6 +183,36 @@ export function AutoBgmPanel({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const autoPulledRef = useRef(false);
+
+  useWorkflowStepBinding("bgm", {
+    getConfig: () => ({
+      bgm_mode: bgmMode,
+      range: { ...range },
+      settings: { ...settings },
+      track_index: trackIndex,
+      replace_existing: replaceExisting,
+      add_markers: addMarkers,
+      manual_anchors: manualAnchors,
+    }),
+    loadConfig: (cfg) => {
+      if (cfg.bgm_mode === "director" || cfg.bgm_mode === "single") setBgmMode(cfg.bgm_mode);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange((prev) => ({ ...prev, ...(cfg.range as Partial<MarkInOutState>) }));
+      }
+      if (cfg.settings && typeof cfg.settings === "object") {
+        setSettings((prev) => ({ ...prev, ...(cfg.settings as Partial<BgmMixSettings>) }));
+      }
+      if (typeof cfg.track_index === "number") setTrackIndex(cfg.track_index);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+      if (typeof cfg.add_markers === "boolean") setAddMarkers(cfg.add_markers);
+      if (Array.isArray(cfg.manual_anchors)) {
+        setManualAnchors(cfg.manual_anchors as BgmAnchorInput[]);
+      }
+    },
+    getSummary: () =>
+      `A${trackIndex} · ${bgmMode === "director" ? "Scene Director" : "Single Track"} · ${settings.preset} (${settings.base_level_db.toFixed(1)} dB)`,
+    getTrackIndex: () => trackIndex,
+  });
 
   // Auto-pull real Resolve timeline length & speech intervals when Tab 4 opens
   useEffect(() => {
