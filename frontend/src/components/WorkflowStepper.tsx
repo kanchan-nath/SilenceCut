@@ -1,6 +1,7 @@
 import type { ComponentType } from "react";
 import {
   ArrowRight,
+  Boxes,
   Camera,
   Captions,
   Check,
@@ -47,7 +48,8 @@ export type TabId =
   | "image_anim"
   | "auto_images"
   | "screen_focus"
-  | "wallpaper_bg";
+  | "wallpaper_bg"
+  | "compound_split";
 
 export interface WorkflowStepDef {
   id: TabId;
@@ -269,6 +271,16 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
     whyNow:
       "Auto-detects your macOS wallpaper clip or Compound Clip in Resolve Media Pool, shifts existing video tracks up (+1) preserving properties & audio, tiles video-only to timeline end, and locks Track V1.",
     icon: Layers,
+  },
+  {
+    id: "compound_split",
+    step: 22,
+    shortTitle: "Split & Compound",
+    title: "Track Split & Compound (V2 → V3)",
+    phase: "Visual Base",
+    whyNow:
+      "Duplicates all V2 clips to V3 (video only, zero duplicate audio), merges V2 into 'macOS_screen' and V3 into 'facecam' native Compound/Fusion clips, and inspects all Compound & Fusion clips in Resolve.",
+    icon: Boxes,
   },
 ] as const;
 
