@@ -15,6 +15,7 @@ from app.api.auto_images_routes import router as auto_images_router
 from app.api.bgm_routes import router as bgm_router
 from app.api.broll_routes import router as broll_router
 from app.api.cleanup_routes import router as cleanup_router
+from app.api.compound_split_routes import router as compound_split_router
 from app.api.dynamic_zoom_routes import router as dynamic_zoom_router
 from app.api.facecam_routes import router as facecam_router
 from app.api.frame_mask_routes import router as frame_mask_router
@@ -52,6 +53,7 @@ app = FastAPI(
 
 app.include_router(api_router)
 app.include_router(cleanup_router)
+app.include_router(compound_split_router)
 app.include_router(speed_router)
 app.include_router(sfx_router)
 app.include_router(bgm_router)
