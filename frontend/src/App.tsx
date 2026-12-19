@@ -64,6 +64,7 @@ import { SilenceEmotionCard } from "./components/SilenceEmotionCard";
 import { SpeedPacingPanel } from "./components/SpeedPacingPanel";
 import { TransitionsPanel } from "./components/TransitionsPanel";
 import { VoiceEnhancerPanel } from "./components/VoiceEnhancerPanel";
+import { WallpaperBgPanel } from "./components/WallpaperBgPanel";
 import { WaveformViewer } from "./components/WaveformViewer";
 import { FeatureConnectionBar } from "./components/FeatureConnectionBar";
 import { WorkflowsPanel } from "./components/WorkflowsPanel";
@@ -2991,6 +2992,19 @@ ZERO CLOUD COST`;
           <ScreenFocusPanel
             resolveConnected={bridgeConnected}
             onApplied={() => markStepDone("screen_focus")}
+          />
+        )}
+
+        {/* TAB 21: BACKGROUND WALLPAPER (V1 AUTO-LOOP + SMART TRACK SHIFT) */}
+        {tab === "wallpaper_bg" && (
+          <WallpaperBgPanel
+            bridgeConnected={bridgeConnected}
+            busyLabel={busyLabel}
+            onBusyChange={setBusyLabel}
+            onError={setErrorMsg}
+            onSuccess={setSuccessMsg}
+            onRefreshHealth={pollHealth}
+            onApplied={() => markStepDone("wallpaper_bg")}
           />
         )}
             </>

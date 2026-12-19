@@ -46,7 +46,8 @@ export type TabId =
   | "eclipse"
   | "image_anim"
   | "auto_images"
-  | "screen_focus";
+  | "screen_focus"
+  | "wallpaper_bg";
 
 export interface WorkflowStepDef {
   id: TabId;
@@ -258,6 +259,16 @@ export const WORKFLOW_STEPS: readonly WorkflowStepDef[] = [
     whyNow:
       "Smoothly zoom into any macOS screenshot or timeline clip, pan left-to-right across waypoints with spotlight/highlight emphasis and synced whoosh SFX, plus 1-click Undo/Remove.",
     icon: ZoomIn,
+  },
+  {
+    id: "wallpaper_bg",
+    step: 21,
+    shortTitle: "Wallpaper V1",
+    title: "Background Wallpaper (V1)",
+    phase: "Visual Base",
+    whyNow:
+      "Auto-detects your macOS wallpaper clip or Compound Clip in Resolve Media Pool, shifts existing video tracks up (+1) preserving properties & audio, tiles video-only to timeline end, and locks Track V1.",
+    icon: Layers,
   },
 ] as const;
 
