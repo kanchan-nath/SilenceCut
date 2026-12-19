@@ -33,6 +33,7 @@ import {
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
 import type { SilenceAnalyzeResponse, WordTiming } from "../types";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface AutoSfxPanelProps {
   sourceMode: "resolve_timeline" | "file";
@@ -93,6 +94,36 @@ export function AutoSfxPanel({
   const [range, setRange] = useState<MarkInOutState>(DEFAULT_MARK_IN_OUT);
   const [playingAssetId, setPlayingAssetId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useWorkflowStepBinding("sfx", {
+    getConfig: () => ({
+      provider,
+      density,
+      dialogue_lufs: dialogueLufs,
+      global_gain_offset_db: globalGainOffsetDb,
+      scene_threshold: sceneThreshold,
+      script_notes: scriptNotes,
+      range: { ...range },
+    }),
+    loadConfig: (cfg) => {
+      if (cfg.provider === "heuristic" || cfg.provider === "gemini" || cfg.provider === "ollama") {
+        setProvider(cfg.provider);
+      }
+      if (cfg.density === "subtle" || cfg.density === "balanced" || cfg.density === "energetic") {
+        setDensity(cfg.density);
+      }
+      if (typeof cfg.dialogue_lufs === "number") setDialogueLufs(cfg.dialogue_lufs);
+      if (typeof cfg.global_gain_offset_db === "number") setGlobalGainOffsetDb(cfg.global_gain_offset_db);
+      if (typeof cfg.scene_threshold === "number") setSceneThreshold(cfg.scene_threshold);
+      if (typeof cfg.script_notes === "string") setScriptNotes(cfg.script_notes);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange((prev) => ({ ...prev, ...(cfg.range as Partial<MarkInOutState>) }));
+      }
+    },
+    getSummary: () =>
+      `${density} · ${provider} · ${dialogueLufs} LUFS (${globalGainOffsetDb >= 0 ? `+${globalGainOffsetDb}` : globalGainOffsetDb} dB)`,
+    getTrackIndex: () => 3,
+  });
 
   useEffect(() => {
     if (referenceScript && !scriptNotes) {
