@@ -701,7 +701,7 @@ async def _execute_single_step(
         return "completed", res.message, True, {"track_index": track_idx, "applied_clips": res.applied_count}
 
     if step.feature_id == "speed":
-        from app.api.speed_routes import apply_speed
+        from app.api.speed_routes import apply_speed_change
         from app.core.speed_schemas import SpeedApplyRequest
 
         req = SpeedApplyRequest(
@@ -714,7 +714,7 @@ async def _execute_single_step(
             mark_in_sec=mark_in_sec if use_mark else None,
             mark_out_sec=mark_out_sec if use_mark else None,
         )
-        res = await apply_speed(req)
+        res = await apply_speed_change(req)
         return "completed", res.message, False, {"timeline_name": res.new_timeline_name}
 
     if step.feature_id == "wallpaper_bg":
