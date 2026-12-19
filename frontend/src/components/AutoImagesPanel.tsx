@@ -35,6 +35,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface AutoImagesPanelProps {
   fps: number;
@@ -130,6 +131,41 @@ export function AutoImagesPanel({
 
   // Preview lightbox
   const [previewItem, setPreviewItem] = useState<AutoImageMatchedItem | null>(null);
+
+  useWorkflowStepBinding("auto_images", {
+    getConfig: () => ({
+      folder_path: folderPathInput,
+      allow_order_fallback: allowOrderFallback,
+      prevent_overlap: preventOverlap,
+      video_track_index: videoTrackIndex,
+      range,
+      bin_name: binName,
+      add_markers: addMarkers,
+      replace_existing: replaceExisting,
+      green_screen_mode: greenScreenMode,
+      chroma_key_hex: chromaKeyHex,
+      key_similarity: keySimilarity,
+      key_blend: keyBlend,
+    }),
+    loadConfig: (cfg) => {
+      if (typeof cfg.folder_path === "string") setFolderPathInput(cfg.folder_path);
+      if (typeof cfg.allow_order_fallback === "boolean") setAllowOrderFallback(cfg.allow_order_fallback);
+      if (typeof cfg.prevent_overlap === "boolean") setPreventOverlap(cfg.prevent_overlap);
+      if (typeof cfg.video_track_index === "number") setVideoTrackIndex(cfg.video_track_index);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+      if (typeof cfg.bin_name === "string") setBinName(cfg.bin_name);
+      if (typeof cfg.add_markers === "boolean") setAddMarkers(cfg.add_markers);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+      if (typeof cfg.green_screen_mode === "string") setGreenScreenMode(cfg.green_screen_mode as GreenScreenMode);
+      if (typeof cfg.chroma_key_hex === "string") setChromaKeyHex(cfg.chroma_key_hex);
+      if (typeof cfg.key_similarity === "number") setKeySimilarity(cfg.key_similarity);
+      if (typeof cfg.key_blend === "number") setKeyBlend(cfg.key_blend);
+    },
+    getSummary: () => `Auto Images · V${videoTrackIndex} · ${greenScreenMode}`,
+    getTrackIndex: () => videoTrackIndex,
+  });
 
   // Auto-run matching whenever manifest, scanned images, or options change
   const runMatch = useCallback(
