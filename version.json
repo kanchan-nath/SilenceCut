@@ -1,5 +1,5 @@
 {
-  "version": "2.5.10",
-  "updated_at": "2026-12-18",
-  "summary": "Fixed Fusion screen-recording blur across Frame & Mask, Screen Focus, Dynamic Zoom, and Image Anim: numeric FilterMethod=8 (Lanczos) replacing silently ignored string, even-parity source crop alignment, and single-pass static Frame & Mask scaling"
+  "version": "2.6.0",
+  "updated_at": "2026-12-19",
+  "summary": "Added Background Wallpaper (V1 Auto-Loop + Smart Track Shift + Compound Clip Preview + Workflow Studio integration) with zero re-encoding."
 }
