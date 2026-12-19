@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CheckSquare,
   Headphones,
@@ -29,6 +29,7 @@ import {
   toRangePayload,
   type MarkInOutState,
 } from "./MarkInOutRangeBar";
+import { useWorkflowStepBinding } from "../workflowContext";
 
 interface AudioFxPanelProps {
   sourceMode: "resolve_timeline" | "file";
@@ -93,6 +94,53 @@ export function AudioFxPanel({
 
   const [result, setResult] = useState<AudioFxProcessResponse | null>(null);
   const [abMode, setAbMode] = useState<"fx" | "raw">("fx");
+  const workflowHydratedRef = useRef(false);
+
+  useWorkflowStepBinding("audio_fx", {
+    getConfig: () => ({
+      fx_mode: fxMode,
+      source_track: sourceTrack,
+      target_track: targetTrack,
+      range,
+      range_start: rangeStart,
+      range_end: rangeEnd,
+      preset_id: presetId,
+      steps,
+      fade_in_ms: fadeInMs,
+      fade_out_ms: fadeOutMs,
+      output_gain_db: outputGainDb,
+      mute_original_clips: muteOriginalClips,
+      replace_existing: replaceExisting,
+      selected_indices: selectedIndices,
+    }),
+    loadConfig: (cfg) => {
+      workflowHydratedRef.current = true;
+      if (cfg.fx_mode === "resolve_clips" || cfg.fx_mode === "resolve_range" || cfg.fx_mode === "file") {
+        setFxMode(cfg.fx_mode);
+      }
+      if (typeof cfg.source_track === "number") setSourceTrack(cfg.source_track);
+      if (typeof cfg.target_track === "number") setTargetTrack(cfg.target_track);
+      if (cfg.range && typeof cfg.range === "object") {
+        setRange({ ...DEFAULT_MARK_IN_OUT, ...(cfg.range as Partial<MarkInOutState>) });
+      }
+      if (typeof cfg.range_start === "number") setRangeStart(cfg.range_start);
+      if (typeof cfg.range_end === "number") setRangeEnd(cfg.range_end);
+      if (typeof cfg.preset_id === "string") setPresetId(cfg.preset_id as AudioFxId);
+      if (Array.isArray(cfg.steps)) {
+        setSteps((cfg.steps as AudioFxStep[]).map((s) => ({ ...s })));
+      }
+      if (typeof cfg.fade_in_ms === "number") setFadeInMs(cfg.fade_in_ms);
+      if (typeof cfg.fade_out_ms === "number") setFadeOutMs(cfg.fade_out_ms);
+      if (typeof cfg.output_gain_db === "number") setOutputGainDb(cfg.output_gain_db);
+      if (typeof cfg.mute_original_clips === "boolean") setMuteOriginalClips(cfg.mute_original_clips);
+      if (typeof cfg.replace_existing === "boolean") setReplaceExisting(cfg.replace_existing);
+      if (Array.isArray(cfg.selected_indices)) {
+        setSelectedIndices(cfg.selected_indices.filter((n): n is number => typeof n === "number"));
+      }
+    },
+    getSummary: () => `Audio FX · ${presetId} · A${sourceTrack}→A${targetTrack}`,
+    getTrackIndex: () => targetTrack,
+  });
 
   useEffect(() => {
     if (sourceMode === "file") {
@@ -106,7 +154,7 @@ export function AudioFxPanel({
     fetchAudioFxPresets()
       .then((list) => {
         setPresets(list);
-        if (list.length > 0) {
+        if (list.length > 0 && !workflowHydratedRef.current) {
           setPresetId(list[0].id);
           setSteps([{ ...list[0].default_step }]);
         }
@@ -121,7 +169,9 @@ export function AudioFxPanel({
       const data = await fetchResolveAudioClips(sourceTrack, toRangePayload(range));
       setClips(data.clips);
       setAudioTrackCount(data.audio_track_count);
-      setSelectedIndices(data.clips.length > 0 ? [data.clips[0].clip_index] : []);
+      if (!workflowHydratedRef.current) {
+        setSelectedIndices(data.clips.length > 0 ? [data.clips[0].clip_index] : []);
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     }
