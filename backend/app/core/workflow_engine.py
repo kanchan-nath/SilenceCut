@@ -756,6 +756,7 @@ async def _execute_single_step(
             wrap_target=bool(cfg.get("wrap_target", True)),
             append_timeline_prefix=bool(cfg.get("append_timeline_prefix", False)),
             skip_if_already_compound=bool(cfg.get("skip_if_already_compound", True)),
+            dual_stream_split_mode=str(cfg.get("dual_stream_split_mode") or "auto"),  # type: ignore[arg-type]
             save_as_default=False,
         )
         res = await apply_compound_split(req)
