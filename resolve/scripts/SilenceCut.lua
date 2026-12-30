@@ -4026,13 +4026,15 @@ local function handle_apply_frame_mask(payload)
             eff_h = crop_h
           end
 
-          -- 1. Inner pan & zoom Transform (shifts face/screen inside fixed shape mask)
+          -- 1. Inner pan & zoom Transform (shifts face/screen inside fixed shape mask).
+          -- Kept as topological anchor for Screen Focus; snap exact identity when untouched to prevent sub-pixel drift.
           local inner_xf = comp:AddTool("Transform", -32768, -32768)
           if not inner_xf then error("Failed to add SilenceCut_FM_InnerXF") end
           pcall(function() inner_xf:SetAttrs({ TOOLS_Name = "SilenceCut_FM_InnerXF" }) end)
           inner_xf:FindMainInput(1):ConnectTo(inner_input_out)
-          pcall(function() inner_xf:SetInput("Center", { inner_cx, inner_cy }) end)
-          pcall(function() inner_xf:SetInput("Size", inner_zoom) end)
+          local is_inner_identity = (math.abs(inner_cx - 0.5) < 0.0001) and (math.abs(inner_cy - 0.5) < 0.0001) and (math.abs(inner_zoom - 1.0) < 0.0001)
+          pcall(function() inner_xf:SetInput("Center", is_inner_identity and { 0.5, 0.5 } or { inner_cx, inner_cy }) end)
+          pcall(function() inner_xf:SetInput("Size", is_inner_identity and 1.0 or inner_zoom) end)
           pcall(function() inner_xf:SetInput("Edges", 0) end)
           _set_lanczos_filter(inner_xf)
 
@@ -4070,18 +4072,19 @@ local function handle_apply_frame_mask(payload)
             end
           end
 
-          -- When Pop-In/Pop-Out animation is disabled, fold outer_scale & placement directly into
-          -- SilenceCut_FM_Cutout and keep SilenceCut_FM_PlaceXF at exact identity (1.0x @ 0.5, 0.5).
-          -- This eliminates the second resampling pass caused by Merge(EffectMask) breaking concatenation.
+          -- ALWAYS fold outer_scale & placement directly into SilenceCut_FM_Cutout / Shape / Border
+          -- and keep SilenceCut_FM_PlaceXF at exact identity (1.0x @ 0.5, 0.5, Pivot={place_cx, place_cy})
+          -- during the entire static hold phase. Because Merge(EffectMask) breaks Fusion concatenation,
+          -- this eliminates double-resampling blur on 1px macOS UI text EVEN when Pop-In/Pop-Out is enabled.
           local is_static_placement = not (anim_enabled and anim_style ~= "none" and (active_end - active_start) >= 6)
-          local cutout_cx = is_static_placement and place_cx or 0.5
-          local cutout_cy = is_static_placement and place_cy or 0.5
-          local cutout_scale = is_static_placement and (fit_merge_scale * outer_scale) or fit_merge_scale
-          local shape_w = is_static_placement and (eff_mask_w * outer_scale) or eff_mask_w
-          local shape_h = is_static_placement and (eff_mask_h * outer_scale) or eff_mask_h
-          local shape_soft = is_static_placement and (soft_edge * outer_scale) or soft_edge
-          local border_w_eff = is_static_placement and (border_w * outer_scale) or border_w
-          local border_soft_eff = is_static_placement and (0.0008 * outer_scale) or 0.0008
+          local cutout_cx = place_cx
+          local cutout_cy = place_cy
+          local cutout_scale = fit_merge_scale * outer_scale
+          local shape_w = eff_mask_w * outer_scale
+          local shape_h = eff_mask_h * outer_scale
+          local shape_soft = soft_edge * outer_scale
+          local border_w_eff = border_w * outer_scale
+          local border_soft_eff = 0.0008 * outer_scale
 
           -- 2. Shape Mask (RectangleMask with CornerRadius or EllipseMask)
           local shape = comp:AddTool(mask_tool_id, -32768, -32768)
@@ -4128,9 +4131,7 @@ local function handle_apply_frame_mask(payload)
             cutout:FindMainInput(2):ConnectTo(inner_xf:FindMainOutput(1))
           end
           _set_lanczos_filter(cutout)
-          if is_static_placement then
-            pcall(function() cutout:SetInput("Center", { cutout_cx, cutout_cy }) end)
-          end
+          pcall(function() cutout:SetInput("Center", { cutout_cx, cutout_cy }) end)
           if math.abs(cutout_scale - 1.0) > 0.0005 then
             pcall(function() cutout:SetInput("Size", cutout_scale) end)
           end
@@ -4180,17 +4181,15 @@ local function handle_apply_frame_mask(payload)
           end
 
           -- 5. Outer Screen Placement Transform (+ optional smooth Pop-In / Pop-Out)
+          -- Placement & outer_scale are already baked into Cutout, so PlaceXF stays at exact identity
+          -- (Center={0.5, 0.5}, Size=1.0) during the entire hold phase and pivots around {place_cx, place_cy}.
           local place_xf = comp:AddTool("Transform", -32768, -32768)
           if not place_xf then error("Failed to add SilenceCut_FM_PlaceXF") end
           pcall(function() place_xf:SetAttrs({ TOOLS_Name = "SilenceCut_FM_PlaceXF" }) end)
           place_xf:FindMainInput(1):ConnectTo(current_out)
-          if is_static_placement then
-            pcall(function() place_xf:SetInput("Center", { 0.5, 0.5 }) end)
-            pcall(function() place_xf:SetInput("Size", 1.0) end)
-          else
-            pcall(function() place_xf:SetInput("Center", { place_cx, place_cy }) end)
-            pcall(function() place_xf:SetInput("Size", outer_scale) end)
-          end
+          pcall(function() place_xf:SetInput("Center", { 0.5, 0.5 }) end)
+          pcall(function() place_xf:SetInput("Pivot", { place_cx, place_cy }) end)
+          pcall(function() place_xf:SetInput("Size", 1.0) end)
           pcall(function() place_xf:SetInput("Edges", 0) end)
           _set_lanczos_filter(place_xf)
 
@@ -4203,14 +4202,14 @@ local function handle_apply_frame_mask(payload)
               out_f = math.max(1, math.floor(span * 0.4))
             end
 
-            local start_val = (anim_style == "smooth_zoom") and (outer_scale * 0.82) or 0.0
+            local start_ratio = (anim_style == "smooth_zoom") and 0.82 or 0.0
             local h_in = in_f * 0.42
             local h_out = out_f * 0.42
             local kf = {}
-            kf[active_start] = { start_val, RH = { h_in, 0.0 } }
-            kf[active_start + in_f] = { outer_scale, LH = { -h_in, 0.0 }, RH = { 0.0, 0.0 } }
-            kf[active_end - out_f] = { outer_scale, LH = { 0.0, 0.0 }, RH = { h_out, 0.0 } }
-            kf[active_end] = { start_val, LH = { -h_out, 0.0 } }
+            kf[active_start] = { start_ratio, RH = { h_in, 0.0 } }
+            kf[active_start + in_f] = { 1.0, LH = { -h_in, 0.0 }, RH = { 0.0, 0.0 } }
+            kf[active_end - out_f] = { 1.0, LH = { 0.0, 0.0 }, RH = { h_out, 0.0 } }
+            kf[active_end] = { start_ratio, LH = { -h_out, 0.0 } }
 
             pcall(function()
               local sp = comp:BezierSpline()
@@ -8099,6 +8098,7 @@ local _WALLPAPER_ITEM_PROPS = {
   "Pan", "Tilt", "ZoomX", "ZoomY", "ZoomGang", "RotationAngle",
   "AnchorPointX", "AnchorPointY", "Pitch", "Yaw", "FlipX", "FlipY",
   "CropLeft", "CropRight", "CropTop", "CropBottom", "CropSoftness", "CropRetain",
+  "Scaling", "ResizeFilter",
   "DynamicZoomEase", "CompositeMode", "Opacity", "Distortion",
   "RetimeProcess", "MotionEstimation",
 }
