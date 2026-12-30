@@ -1,5 +1,5 @@
 {
-  "version": "2.7.1",
-  "updated_at": "2026-12-19",
-  "summary": "Fixed Custom Workflow step preset save/reload across all 22 SilenceCut features, mount hydration guards, and backend Speed & Pacing workflow execution."
+  "version": "2.7.2",
+  "updated_at": "2026-12-30",
+  "summary": "Fix 3840x1080 macOS screen blur: 1:1 native Scaling=Crop + Pan=±960 dual-stream pre-framing in Compound Split, single-pass Frame & Mask hold phase (zero double-resampling with animations), and Scaling/ResizeFilter preservation on track shifts"
 }
