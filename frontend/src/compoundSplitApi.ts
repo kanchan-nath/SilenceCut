@@ -1,4 +1,9 @@
 export type ClipWrapperType = "compound" | "fusion";
+export type DualStreamSplitMode =
+  | "auto"
+  | "right_on_source_left_on_target"
+  | "left_on_source_right_on_target"
+  | "off";
 
 export interface CompoundSplitSettings {
   source_track: number;
@@ -10,6 +15,7 @@ export interface CompoundSplitSettings {
   wrap_source: boolean;
   wrap_target: boolean;
   append_timeline_prefix: boolean;
+  dual_stream_split_mode: DualStreamSplitMode;
 }
 
 export interface CompoundTrackSummary {
@@ -19,6 +25,8 @@ export interface CompoundTrackSummary {
   is_locked: boolean;
   has_compound_clip: boolean;
   has_fusion_clip: boolean;
+  ultrawide_clip_count: number;
+  has_legacy_compound: boolean;
 }
 
 export interface CompoundClipEntry {
@@ -32,6 +40,7 @@ export interface CompoundClipEntry {
   fps: number;
   width: number;
   height: number;
+  is_lossless_split: boolean;
 }
 
 export interface CompoundSplitPlan {
@@ -41,6 +50,9 @@ export interface CompoundSplitPlan {
   will_wrap_target: boolean;
   source_already_compound: boolean;
   target_already_compound: boolean;
+  detected_dual_stream: boolean;
+  ultrawide_clip_count: number;
+  legacy_crushed_warning: boolean;
   resolved_source_name: string;
   resolved_target_name: string;
   summary: string;
@@ -51,6 +63,8 @@ export interface CompoundSplitContextResponse {
   project_name: string;
   timeline_name: string;
   timeline_fps: number;
+  timeline_width: number;
+  timeline_height: number;
   video_track_count: number;
   tracks: CompoundTrackSummary[];
   compound_clips: CompoundClipEntry[];
@@ -66,6 +80,8 @@ export interface CompoundSplitApplyResponse {
   target_compound_name: string;
   clip_type: ClipWrapperType;
   skipped_existing: boolean;
+  preframed_source_clips: number;
+  preframed_target_clips: number;
   bridge_result: Record<string, unknown>;
   message: string;
 }
@@ -122,6 +138,7 @@ export function applyCompoundSplit(payload: {
   wrap_target: boolean;
   append_timeline_prefix: boolean;
   skip_if_already_compound?: boolean;
+  dual_stream_split_mode?: DualStreamSplitMode;
   save_as_default?: boolean;
 }): Promise<CompoundSplitApplyResponse> {
   return reqJson<CompoundSplitApplyResponse>("/api/compound-split/apply", {
