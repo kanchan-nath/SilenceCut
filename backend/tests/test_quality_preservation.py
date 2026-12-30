@@ -74,3 +74,34 @@ def test_motion_renderer_uses_visually_lossless_crf14_and_lanczos() -> None:
     src = MOTION_RENDERER_PATH.read_text(encoding="utf-8")
     assert '"-crf", "14"' in src
     assert "flags=lanczos" in src
+
+
+def test_lua_compound_split_preframes_3840x1080_and_frame_mask_avoids_double_resample() -> None:
+    """Compound Split must 1:1 native-crop ultrawide clips before compounding, and Frame & Mask must not double-resample on hold."""
+    lua_src = LUA_PATH.read_text(encoding="utf-8")
+
+    # Wallpaper / Duplicate property snapshot must preserve Scaling and ResizeFilter
+    wp_start = lua_src.index("local _WALLPAPER_ITEM_PROPS = {")
+    wp_end = lua_src.index("}", wp_start)
+    wp_block = lua_src[wp_start:wp_end]
+    assert '"Scaling"' in wp_block
+    assert '"ResizeFilter"' in wp_block
+
+    # Compound Split 1:1 lossless dual-stream pre-framing before CreateCompoundClip
+    cs_start = lua_src.index("local _LOSSLESS_SPLIT_TAG =")
+    cs_end = lua_src.index("local function handle_remove_compound_split", cs_start)
+    cs_block = lua_src[cs_start:cs_end]
+    assert "local function _preframe_dual_stream_track" in cs_block
+    assert 'SetProperty("Scaling", scale_crop)' in cs_block
+    assert 'SetProperty("Pan", pan_val)' in cs_block
+    assert "_stamp_lossless_compound" in cs_block
+    assert "_rollback_preframe_snaps" in cs_block
+
+    # Frame & Mask folds outer_scale into Cutout even when animation is enabled (PlaceXF holds at exact 1.0)
+    fm_start = lua_src.index("local function handle_apply_frame_mask")
+    fm_end = lua_src.index("local function handle_remove_frame_mask", fm_start)
+    fm_block = lua_src[fm_start:fm_end]
+    assert "local cutout_scale = fit_merge_scale * outer_scale" in fm_block
+    assert 'place_xf:SetInput("Pivot", { place_cx, place_cy })' in fm_block
+    assert 'local start_ratio = (anim_style == "smooth_zoom") and 0.82 or 0.0' in fm_block
+
