@@ -50,6 +50,7 @@ def save_compound_split_settings(settings: CompoundSplitSettings) -> CompoundSpl
         wrap_source=bool(settings.wrap_source),
         wrap_target=bool(settings.wrap_target),
         append_timeline_prefix=bool(settings.append_timeline_prefix),
+        dual_stream_split_mode=settings.dual_stream_split_mode,
     )
     path = get_compound_split_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +137,9 @@ def compute_compound_split_plan(
 
     source_already = _is_track_already_wrapped(src, settings.source_name)
     target_already = _is_track_already_wrapped(dst, settings.target_name)
+    ultrawide_count = max(0, int(src.ultrawide_clip_count or 0))
+    detected_dual_stream = ultrawide_count > 0
+    legacy_crushed_warning = bool(src.has_legacy_compound or (dst is not None and dst.has_legacy_compound))
 
     will_duplicate = bool(settings.duplicate_to_target) and not target_already and (dst is None or dst.clip_count == 0)
     will_wrap_source = bool(settings.wrap_source) and not source_already
@@ -154,6 +158,11 @@ def compute_compound_split_plan(
             actions.append(
                 f"duplicate {src.clip_count} clip(s) V{settings.source_track}→V{settings.target_track} (video only)"
             )
+        if detected_dual_stream and settings.dual_stream_split_mode != "off":
+            if settings.dual_stream_split_mode == "left_on_source_right_on_target":
+                actions.append(f"1:1 native-crop {ultrawide_count} ultrawide clip(s) (V{settings.source_track}=Left, V{settings.target_track}=Right)")
+            else:
+                actions.append(f"1:1 native-crop {ultrawide_count} ultrawide clip(s) (V{settings.source_track}=Right, V{settings.target_track}=Left)")
         if will_wrap_source:
             actions.append(f"wrap V{settings.source_track} as {kind_label} '{resolved_source}'")
         if will_wrap_target:
@@ -171,6 +180,9 @@ def compute_compound_split_plan(
         will_wrap_target=will_wrap_target,
         source_already_compound=source_already,
         target_already_compound=target_already,
+        detected_dual_stream=detected_dual_stream,
+        ultrawide_clip_count=ultrawide_count,
+        legacy_crushed_warning=legacy_crushed_warning,
         resolved_source_name=resolved_source,
         resolved_target_name=resolved_target,
         summary=summary,
