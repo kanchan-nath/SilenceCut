@@ -22,6 +22,7 @@ import {
   updateCompoundSplitSettings,
   type ClipWrapperType,
   type CompoundSplitContextResponse,
+  type DualStreamSplitMode,
 } from "../compoundSplitApi";
 import { useWorkflowStepBinding } from "../workflowContext";
 
@@ -66,6 +67,7 @@ export function CompoundSplitPanel({
   const [wrapSource, setWrapSource] = useState(true);
   const [wrapTarget, setWrapTarget] = useState(true);
   const [appendTimelinePrefix, setAppendTimelinePrefix] = useState(false);
+  const [dualStreamSplitMode, setDualStreamSplitMode] = useState<DualStreamSplitMode>("auto");
 
   // Compound & Fusion Clips Inventory filter
   const [clipSearch, setClipSearch] = useState("");
@@ -86,6 +88,7 @@ export function CompoundSplitPanel({
         setWrapSource(res.settings.wrap_source);
         setWrapTarget(res.settings.wrap_target);
         setAppendTimelinePrefix(res.settings.append_timeline_prefix);
+        setDualStreamSplitMode(res.settings.dual_stream_split_mode || "auto");
         initializedRef.current = true;
       }
     } catch (err) {
@@ -111,6 +114,7 @@ export function CompoundSplitPanel({
       wrap_source: wrapSource,
       wrap_target: wrapTarget,
       append_timeline_prefix: appendTimelinePrefix,
+      dual_stream_split_mode: dualStreamSplitMode,
     }),
     loadConfig: (cfg) => {
       initializedRef.current = true;
@@ -125,6 +129,14 @@ export function CompoundSplitPanel({
       if (typeof cfg.wrap_target === "boolean") setWrapTarget(cfg.wrap_target);
       if (typeof cfg.append_timeline_prefix === "boolean")
         setAppendTimelinePrefix(cfg.append_timeline_prefix);
+      if (
+        cfg.dual_stream_split_mode === "auto" ||
+        cfg.dual_stream_split_mode === "right_on_source_left_on_target" ||
+        cfg.dual_stream_split_mode === "left_on_source_right_on_target" ||
+        cfg.dual_stream_split_mode === "off"
+      ) {
+        setDualStreamSplitMode(cfg.dual_stream_split_mode);
+      }
     },
     getSummary: () => {
       const kind = clipType === "fusion" ? "Fusion" : "Compound";
@@ -173,6 +185,7 @@ export function CompoundSplitPanel({
         wrap_source: wrapSource,
         wrap_target: wrapTarget,
         append_timeline_prefix: appendTimelinePrefix,
+        dual_stream_split_mode: dualStreamSplitMode,
       });
       setSourceName(saved.source_name);
       setTargetName(saved.target_name);
@@ -208,6 +221,7 @@ export function CompoundSplitPanel({
         wrap_target: wrapTarget,
         append_timeline_prefix: appendTimelinePrefix,
         skip_if_already_compound: true,
+        dual_stream_split_mode: dualStreamSplitMode,
         save_as_default: false,
       });
       onSuccess(res.message);
@@ -425,6 +439,24 @@ export function CompoundSplitPanel({
               </span>
             </span>
           </label>
+          <div className="space-y-1 pt-1">
+            <label className="block text-[11px] font-medium text-zinc-300">
+              3840×1080 Dual-Stream 1:1 Native Pre-Frame
+            </label>
+            <select
+              value={dualStreamSplitMode}
+              onChange={(e) => setDualStreamSplitMode(e.target.value as DualStreamSplitMode)}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-white focus:border-emerald-500 focus:outline-none"
+            >
+              <option value="auto">Auto (V{sourceTrack} = Right Screen · V{targetTrack} = Left Facecam)</option>
+              <option value="right_on_source_left_on_target">Force V{sourceTrack} = Right Half · V{targetTrack} = Left Half</option>
+              <option value="left_on_source_right_on_target">Swap V{sourceTrack} = Left Half · V{targetTrack} = Right Half</option>
+              <option value="off">Off (Do not pre-frame ultrawide clips)</option>
+            </select>
+            <span className="block text-[10px] text-zinc-400">
+              Sets Scaling=Crop (1:1) + Pan=±960 before compounding so Resolve never crushes 3840×1080 to 960×540.
+            </span>
+          </div>
         </div>
 
         {/* Apply & Remove Buttons */}
@@ -475,9 +507,15 @@ export function CompoundSplitPanel({
             </div>
             <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2.5 py-0.5 text-[10px] font-medium text-sky-300">
               <ShieldCheck className="h-3 w-3" />
-              100% Native Resolve API · Zero Quality Loss
+              100% Native Resolve API · 1:1 Pixel-Lossless Split
             </span>
           </div>
+
+          {context?.plan.legacy_crushed_warning && (
+            <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <strong className="font-semibold">Legacy Compound Clip detected:</strong> Existing Compound Clips created before v2.7.2 may have baked 3840×1080 footage at 960×540 (blurry). Open the Compound Clip in Timeline and set inner clips to <code>Scaling = Crop</code>, <code>Zoom = 1.0</code>, <code>Pan = -960</code> (screen) / <code>+960</code> (facecam), or decompose &amp; re-split.
+            </div>
+          )}
 
           {context?.plan.summary && (
             <div
