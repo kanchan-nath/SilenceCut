@@ -8982,7 +8982,107 @@ local function handle_get_compound_split_context(payload)
 
   local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
   if tl_fps <= 0 then tl_fps = 24.0 end
+local _LOSSLESS_SPLIT_TAG = "silencecut_split_v2=lossless_crop"
+
+local function _is_lossless_split_compound(cprops)
+  if type(cprops) ~= "table" then return false end
+  local comments = safe_str(cprops["Comments"], "")
+  return string.find(comments, _LOSSLESS_SPLIT_TAG, 1, true) ~= nil
+end
+
+local function _get_item_source_dims(it)
+  if not it then return 0, 0, false, nil end
+  local ok_m, mpi = pcall(function() return it:GetMediaPoolItem() end)
+  if not ok_m or not mpi then return 0, 0, false, nil end
+  local ok_cp, cprops = pcall(function() return mpi:GetClipProperty() end)
+  if not ok_cp or type(cprops) ~= "table" then return 0, 0, false, nil end
+  local kind = _classify_wrapper_type(cprops["Type"])
+  if kind then
+    return 0, 0, false, kind
+  end
+  local res_str = safe_str(cprops["Resolution"], "")
+  local rw, rh = res_str:match("(%d+)%s*[xX×]%s*(%d+)")
+  local w, h = tonumber(rw) or 0, tonumber(rh) or 0
+  local is_uw = (w > 0 and h > 0 and (w / h) >= 2.4)
+  return w, h, is_uw, nil
+end
+
+local function _preframe_dual_stream_track(tl, track_idx, side, tl_width, tl_height)
+  if side ~= "right" and side ~= "left" then return 0, {} end
+  local was_locked = false
+  pcall(function() was_locked = (tl:GetIsTrackLocked("video", track_idx) == true) end)
+  if was_locked then pcall(function() tl:SetTrackLock("video", track_idx, false) end) end
+
+  local items = tl:GetItemListInTrack("video", track_idx) or {}
+  local scale_crop = (resolve and resolve.SCALE_CROP) or 1
+  local sharp_filter = (resolve and (resolve.RESIZE_FILTER_LANCZOS or resolve.RESIZE_FILTER_CATMULL_ROM or resolve.RESIZE_FILTER_SHARPER)) or nil
+  local framed_count = 0
+  local rollback_snaps = {}
+
+  for _, it in ipairs(items) do
+    local src_w, src_h, is_uw = _get_item_source_dims(it)
+    if is_uw and src_w > 0 and src_h > 0 then
+      rollback_snaps[#rollback_snaps + 1] = { item = it, snap = _snapshot_item_properties(it) }
+      local fit_h = tl_height / src_h
+      if math.abs(fit_h - 1.0) < 0.0001 then fit_h = 1.0 end
+      local offset = ((src_w * fit_h) - tl_width) / 2.0
+      if math.abs(offset - math.floor(offset + 0.5)) < 0.001 then
+        offset = math.floor(offset + 0.5)
+      end
+      local pan_val = (side == "right") and (-offset) or offset
+
+      pcall(function() it:SetProperty("Scaling", scale_crop) end)
+      pcall(function() it:SetProperty("ZoomGang", true) end)
+      pcall(function() it:SetProperty("ZoomX", fit_h) end)
+      pcall(function() it:SetProperty("ZoomY", fit_h) end)
+      pcall(function() it:SetProperty("Pan", pan_val) end)
+      pcall(function() it:SetProperty("Tilt", 0.0) end)
+      pcall(function() it:SetProperty("CropLeft", 0.0) end)
+      pcall(function() it:SetProperty("CropRight", 0.0) end)
+      pcall(function() it:SetProperty("CropTop", 0.0) end)
+      pcall(function() it:SetProperty("CropBottom", 0.0) end)
+      if sharp_filter ~= nil then
+        pcall(function() it:SetProperty("ResizeFilter", sharp_filter) end)
+      end
+      framed_count = framed_count + 1
+    end
+  end
+
+  if was_locked then pcall(function() tl:SetTrackLock("video", track_idx, true) end) end
+  return framed_count, rollback_snaps
+end
+
+local function _stamp_lossless_compound(created_item, side)
+  if not created_item then return end
+  local sharp_filter = (resolve and (resolve.RESIZE_FILTER_LANCZOS or resolve.RESIZE_FILTER_CATMULL_ROM or resolve.RESIZE_FILTER_SHARPER)) or nil
+  if sharp_filter ~= nil then
+    pcall(function() created_item:SetProperty("ResizeFilter", sharp_filter) end)
+  end
+  pcall(function()
+    local mpi = created_item:GetMediaPoolItem()
+    if mpi then
+      local existing = safe_str(mpi:GetClipProperty("Comments"), "")
+      if string.find(existing, _LOSSLESS_SPLIT_TAG, 1, true) == nil then
+        local tag = _LOSSLESS_SPLIT_TAG .. ";side=" .. tostring(side or "native")
+        local merged = (#existing > 0) and (existing .. " | " .. tag) or tag
+        mpi:SetClipProperty("Comments", merged)
+      end
+    end
+  end)
+end
+
+local function _rollback_preframe_snaps(snaps)
+  if type(snaps) ~= "table" then return end
+  for _, entry in ipairs(snaps) do
+    if entry.item and entry.snap then
+      _restore_item_properties(entry.item, entry.snap)
+    end
+  end
+end
+
   local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
 
   local pool_compounds = _collect_pool_compound_clips(mp)
   local compound_clips = {}
@@ -8994,12 +9094,16 @@ local function handle_get_compound_split_context(payload)
     local seen = {}
     local has_compound = false
     local has_fusion = false
+    local ultrawide_count = 0
+    local has_legacy_compound = false
     for _, it in ipairs(items) do
       local nm = safe_str(it:GetName(), "")
       if #nm > 0 and not seen[nm] then
         seen[nm] = true
         names[#names + 1] = nm
       end
+      local _, _, is_uw = _get_item_source_dims(it)
+      if is_uw then ultrawide_count = ultrawide_count + 1 end
       local ok_m, mpi = pcall(function() return it:GetMediaPoolItem() end)
       if ok_m and mpi then
         local ok_cp, cprops = pcall(function() return mpi:GetClipProperty() end)
@@ -9008,6 +9112,8 @@ local function handle_get_compound_split_context(payload)
           if kind == "Compound" then has_compound = true end
           if kind == "Fusion" then has_fusion = true end
           if kind then
+            local is_lossless = _is_lossless_split_compound(cprops)
+            if not is_lossless then has_legacy_compound = true end
             local mid = ""
             pcall(function() mid = safe_str(mpi:GetMediaId(), "") end)
             local sf = safe_num(it:GetStart(), 0)
@@ -9027,6 +9133,7 @@ local function handle_get_compound_split_context(payload)
               fps = safe_num(cprops["FPS"], tl_fps),
               width = w,
               height = h,
+              is_lossless_split = is_lossless,
             }
           end
         end
@@ -9041,6 +9148,8 @@ local function handle_get_compound_split_context(payload)
       is_locked = locked,
       has_compound_clip = has_compound,
       has_fusion_clip = has_fusion,
+      ultrawide_clip_count = ultrawide_count,
+      has_legacy_compound = has_legacy_compound,
     }
   end
 
@@ -9052,6 +9161,8 @@ local function handle_get_compound_split_context(payload)
     project_name = safe_str(proj:GetName(), ""),
     timeline_name = safe_str(tl:GetName(), ""),
     timeline_fps = tl_fps,
+    timeline_width = tl_width,
+    timeline_height = tl_height,
     video_track_count = v_count,
     tracks = tracks,
     compound_clips = compound_clips,
@@ -9074,6 +9185,7 @@ local function handle_apply_compound_split(payload)
   local wrap_target = (payload.wrapTarget ~= false)
   local append_prefix = (payload.appendTimelinePrefix == true)
   local skip_if_already = (payload.skipIfAlreadyCompound ~= false)
+  local dual_mode = safe_str(payload.dualStreamSplitMode, "auto")
 
   if dup_to_target and source_track == target_track then
     error("Source track and Target track must be different (e.g. V2 -> V3).")
@@ -9081,6 +9193,8 @@ local function handle_apply_compound_split(payload)
 
   local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
   if tl_fps <= 0 then tl_fps = 24.0 end
+  local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
+  local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
   local tl_name = safe_str(tl:GetName(), "")
 
   local src_items = tl:GetItemListInTrack("video", source_track) or {}
@@ -9102,6 +9216,7 @@ local function handle_apply_compound_split(payload)
     final_dst_name = _resolve_unique_compound_name(target_name, tl_name, append_prefix, existing_names)
   end
 
+  -- Step 1: Duplicate V2 -> V3 FIRST while source clips are still unmodified.
   local duplicated_clips = 0
   if dup_to_target and not dst_already then
     local cur_dst_items = tl:GetItemListInTrack("video", target_track) or {}
@@ -9110,16 +9225,52 @@ local function handle_apply_compound_split(payload)
     end
   end
 
+  -- Step 2: Determine 1:1 lossless dual-stream pre-framing sides for ultrawide (e.g. 3840x1080) clips.
+  -- Without Scaling=SCALE_CROP + Pan=+-960 before CreateCompoundClip, Resolve bakes 3840x1080 into
+  -- a 1920x540 letterboxed Compound Clip (crushing each half to 960x540 = permanent 75% pixel loss!).
+  local src_side, dst_side = nil, nil
+  if dual_mode == "left_on_source_right_on_target" then
+    src_side, dst_side = "left", "right"
+  elseif dual_mode ~= "off" then
+    -- "auto" or "right_on_source_left_on_target": V2 = macOS_screen (right half), V3 = facecam (left half)
+    src_side, dst_side = "right", "left"
+  end
+
+  local preframed_source = 0
+  local preframed_target = 0
+
   local source_wrapped = false
   if wrap_source and not src_already then
-    source_wrapped = _wrap_track_items(tl, source_track, clip_type, final_src_name)
+    local src_snaps = {}
+    if src_side then
+      preframed_source, src_snaps = _preframe_dual_stream_track(tl, source_track, src_side, tl_width, tl_height)
+    end
+    local ok_w, created_src = _wrap_track_items(tl, source_track, clip_type, final_src_name)
+    source_wrapped = ok_w
+    if ok_w and created_src and preframed_source > 0 then
+      _stamp_lossless_compound(created_src, src_side)
+    elseif not ok_w and #src_snaps > 0 then
+      _rollback_preframe_snaps(src_snaps)
+      preframed_source = 0
+    end
   end
 
   local target_wrapped = false
   if wrap_target and not dst_already then
     local dst_after = tl:GetItemListInTrack("video", target_track) or {}
     if #dst_after > 0 then
-      target_wrapped = _wrap_track_items(tl, target_track, clip_type, final_dst_name)
+      local dst_snaps = {}
+      if dst_side then
+        preframed_target, dst_snaps = _preframe_dual_stream_track(tl, target_track, dst_side, tl_width, tl_height)
+      end
+      local ok_w, created_dst = _wrap_track_items(tl, target_track, clip_type, final_dst_name)
+      target_wrapped = ok_w
+      if ok_w and created_dst and preframed_target > 0 then
+        _stamp_lossless_compound(created_dst, dst_side)
+      elseif not ok_w and #dst_snaps > 0 then
+        _rollback_preframe_snaps(dst_snaps)
+        preframed_target = 0
+      end
     end
   end
 
@@ -9130,6 +9281,9 @@ local function handle_apply_compound_split(payload)
     source_compound_name = final_src_name,
     target_compound_name = final_dst_name,
     skipped_existing = (src_already and (not dup_to_target or dst_already)),
+    preframed_source_clips = preframed_source,
+    preframed_target_clips = preframed_target,
+    effective_dual_stream_mode = (preframed_source > 0 or preframed_target > 0) and dual_mode or "off",
   }
 end
 
