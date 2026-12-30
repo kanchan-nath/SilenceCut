@@ -57,6 +57,11 @@ async def update_compound_split_settings(
             if payload.append_timeline_prefix is not None
             else cur.append_timeline_prefix
         ),
+        dual_stream_split_mode=(
+            payload.dual_stream_split_mode
+            if payload.dual_stream_split_mode is not None
+            else cur.dual_stream_split_mode
+        ),
     )
     return save_compound_split_settings(updated)
 
@@ -90,6 +95,8 @@ async def get_compound_split_context() -> CompoundSplitContextResponse:
                 is_locked=bool(raw_t.get("is_locked", False)),
                 has_compound_clip=bool(raw_t.get("has_compound_clip", False)),
                 has_fusion_clip=bool(raw_t.get("has_fusion_clip", False)),
+                ultrawide_clip_count=max(0, int(raw_t.get("ultrawide_clip_count") or 0)),
+                has_legacy_compound=bool(raw_t.get("has_legacy_compound", False)),
             )
         )
 
@@ -111,6 +118,7 @@ async def get_compound_split_context() -> CompoundSplitContextResponse:
                 fps=round(float(raw_c.get("fps") or 24.0), 3),
                 width=max(0, int(raw_c.get("width") or 0)),
                 height=max(0, int(raw_c.get("height") or 0)),
+                is_lossless_split=bool(raw_c.get("is_lossless_split", False)),
             )
         )
 
@@ -128,6 +136,8 @@ async def get_compound_split_context() -> CompoundSplitContextResponse:
         project_name=str(snap.get("project_name") or ""),
         timeline_name=timeline_name,
         timeline_fps=float(snap.get("timeline_fps") or 24.0),
+        timeline_width=max(320, int(snap.get("timeline_width") or 1920)),
+        timeline_height=max(240, int(snap.get("timeline_height") or 1080)),
         video_track_count=max(1, int(snap.get("video_track_count") or len(tracks) or 1)),
         tracks=tracks,
         compound_clips=compound_clips,
@@ -167,6 +177,7 @@ async def apply_compound_split(
         "wrapTarget": bool(payload.wrap_target),
         "appendTimelinePrefix": bool(payload.append_timeline_prefix),
         "skipIfAlreadyCompound": bool(payload.skip_if_already_compound),
+        "dualStreamSplitMode": payload.dual_stream_split_mode,
         "videoOnly": True,
     }
 
@@ -189,12 +200,15 @@ async def apply_compound_split(
                 wrap_source=payload.wrap_source,
                 wrap_target=payload.wrap_target,
                 append_timeline_prefix=payload.append_timeline_prefix,
+                dual_stream_split_mode=payload.dual_stream_split_mode,
             )
         )
 
     dup_count = int(res.get("duplicated_clips") or 0)
     src_wrapped = bool(res.get("source_wrapped", False))
     dst_wrapped = bool(res.get("target_wrapped", False))
+    preframed_src = int(res.get("preframed_source_clips") or 0)
+    preframed_dst = int(res.get("preframed_target_clips") or 0)
     final_src_name = str(res.get("source_compound_name") or src_name)
     final_dst_name = str(res.get("target_compound_name") or dst_name)
     skipped = bool(res.get("skipped_existing", False))
@@ -205,6 +219,8 @@ async def apply_compound_split(
         parts.append(
             f"Duplicated {dup_count} clip(s) V{payload.source_track}→V{payload.target_track} (video only)"
         )
+    if preframed_src > 0 or preframed_dst > 0:
+        parts.append("1:1 native-cropped ultrawide dual-stream clips (zero pixel loss)")
     if src_wrapped:
         parts.append(f"created {kind_label} '{final_src_name}' on V{payload.source_track}")
     if dst_wrapped:
@@ -216,7 +232,7 @@ async def apply_compound_split(
             else "No changes applied."
         )
     else:
-        msg = ", ".join(parts) + " (zero re-encoding, saved in Resolve)."
+        msg = ", ".join(parts) + " (saved in Resolve)."
 
     return CompoundSplitApplyResponse(
         duplicated_clips=dup_count,
@@ -226,6 +242,8 @@ async def apply_compound_split(
         target_compound_name=final_dst_name,
         clip_type=payload.clip_type,
         skipped_existing=skipped,
+        preframed_source_clips=preframed_src,
+        preframed_target_clips=preframed_dst,
         bridge_result=res,
         message=msg,
     )
