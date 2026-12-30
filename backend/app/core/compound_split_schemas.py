@@ -7,6 +7,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 ClipWrapperType = Literal["compound", "fusion"]
+DualStreamSplitMode = Literal[
+    "auto",
+    "right_on_source_left_on_target",
+    "left_on_source_right_on_target",
+    "off",
+]
 
 
 class CompoundSplitSettings(BaseModel):
@@ -21,6 +27,7 @@ class CompoundSplitSettings(BaseModel):
     wrap_source: bool = True
     wrap_target: bool = True
     append_timeline_prefix: bool = False
+    dual_stream_split_mode: DualStreamSplitMode = "auto"
 
 
 class CompoundSplitSettingsUpdate(BaseModel):
@@ -33,6 +40,7 @@ class CompoundSplitSettingsUpdate(BaseModel):
     wrap_source: bool | None = None
     wrap_target: bool | None = None
     append_timeline_prefix: bool | None = None
+    dual_stream_split_mode: DualStreamSplitMode | None = None
 
 
 class CompoundTrackSummary(BaseModel):
@@ -44,6 +52,8 @@ class CompoundTrackSummary(BaseModel):
     is_locked: bool = False
     has_compound_clip: bool = False
     has_fusion_clip: bool = False
+    ultrawide_clip_count: int = 0
+    has_legacy_compound: bool = False
 
 
 class CompoundClipEntry(BaseModel):
@@ -59,6 +69,7 @@ class CompoundClipEntry(BaseModel):
     fps: float = 24.0
     width: int = 0
     height: int = 0
+    is_lossless_split: bool = False
 
 
 class CompoundSplitPlan(BaseModel):
@@ -70,6 +81,9 @@ class CompoundSplitPlan(BaseModel):
     will_wrap_target: bool = False
     source_already_compound: bool = False
     target_already_compound: bool = False
+    detected_dual_stream: bool = False
+    ultrawide_clip_count: int = 0
+    legacy_crushed_warning: bool = False
     resolved_source_name: str = "macOS_screen"
     resolved_target_name: str = "facecam"
     summary: str = ""
@@ -80,6 +94,8 @@ class CompoundSplitContextResponse(BaseModel):
     project_name: str = ""
     timeline_name: str = ""
     timeline_fps: float = 24.0
+    timeline_width: int = 1920
+    timeline_height: int = 1080
     video_track_count: int = 1
     tracks: list[CompoundTrackSummary] = Field(default_factory=list)
     compound_clips: list[CompoundClipEntry] = Field(default_factory=list)
@@ -98,6 +114,7 @@ class CompoundSplitApplyRequest(BaseModel):
     wrap_target: bool = True
     append_timeline_prefix: bool = False
     skip_if_already_compound: bool = True
+    dual_stream_split_mode: DualStreamSplitMode = "auto"
     save_as_default: bool = False
 
 
@@ -109,6 +126,8 @@ class CompoundSplitApplyResponse(BaseModel):
     target_compound_name: str = ""
     clip_type: ClipWrapperType = "compound"
     skipped_existing: bool = False
+    preframed_source_clips: int = 0
+    preframed_target_clips: int = 0
     bridge_result: dict[str, Any] = Field(default_factory=dict)
     message: str = ""
 
