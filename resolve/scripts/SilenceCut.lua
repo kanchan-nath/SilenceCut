@@ -8974,14 +8974,6 @@ local function _is_track_wrapped_like(tl, track_idx, expected_name)
   return string.find(nm, string.lower(expected_name), 1, true) ~= nil
 end
 
-local function handle_get_compound_split_context(payload)
-  local _, proj, mp, tl = get_context()
-  if not proj or not mp or not tl then
-    error("No active project/timeline open in DaVinci Resolve.")
-  end
-
-  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
-  if tl_fps <= 0 then tl_fps = 24.0 end
 local _LOSSLESS_SPLIT_TAG = "silencecut_split_v2=lossless_crop"
 
 local function _is_lossless_split_compound(cprops)
@@ -9080,6 +9072,14 @@ local function _rollback_preframe_snaps(snaps)
   end
 end
 
+local function handle_get_compound_split_context(payload)
+  local _, proj, mp, tl = get_context()
+  if not proj or not mp or not tl then
+    error("No active project/timeline open in DaVinci Resolve.")
+  end
+
+  local tl_fps = safe_num(tl:GetSetting("timelineFrameRate"), 24.0)
+  if tl_fps <= 0 then tl_fps = 24.0 end
   local v_count = math.max(1, math.floor(safe_num(tl:GetTrackCount("video"), 1)))
   local tl_width = math.max(320, math.floor(safe_num(tl:GetSetting("timelineResolutionWidth"), 1920)))
   local tl_height = math.max(240, math.floor(safe_num(tl:GetSetting("timelineResolutionHeight"), 1080)))
